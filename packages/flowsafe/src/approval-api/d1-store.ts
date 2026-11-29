@@ -81,9 +81,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     status TEXT NOT NULL,
     requested_by TEXT,
     requested_by_kind TEXT,
+    on_behalf_of TEXT,
     claimed_by TEXT,
     decided_by TEXT,
     decision TEXT,
+    superseded INTEGER,
     comment TEXT,
     answers_schema TEXT,
     answers TEXT,
@@ -144,9 +146,11 @@ interface ApprovalRow {
   status: string;
   requested_by: string | null;
   requested_by_kind: string | null;
+  on_behalf_of: string | null;
   claimed_by: string | null;
   decided_by: string | null;
   decision: string | null;
+  superseded: number | null;
   comment: string | null;
   answers_schema: string | null;
   answers: string | null;
@@ -165,6 +169,7 @@ const PATCH_COLUMNS: Record<keyof ApprovalPatch, string> = {
   claimedBy: 'claimed_by',
   decidedBy: 'decided_by',
   decision: 'decision',
+  superseded: 'superseded',
   comment: 'comment',
   answers: 'answers',
   delegatedTo: 'delegated_to',
@@ -326,7 +331,9 @@ function buildPatchSets(patch: ApprovalPatch): {
     const value = patch[field];
     if (value !== undefined) {
       sets.push(`${column} = ?`);
-      values.push(field === 'answers' ? JSON.stringify(value) : value);
+      if (field === 'answers') values.push(JSON.stringify(value));
+      else if (field === 'superseded') values.push(Number(value));
+      else values.push(value);
     }
   }
   return { sets, values };
@@ -348,6 +355,10 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
   ) {
     throw new Error(`approval '${row.id}' has invalid connectors`);
   }
+  const onBehalfOf = row.on_behalf_of ?? undefined;
+  if (onBehalfOf !== undefined && !isExecutionPrincipalId(onBehalfOf)) {
+    throw new Error(`approval '${row.id}' has invalid on_behalf_of`);
+  }
   const record: ApprovalRecord = {
     id: row.id,
     workflowId: row.workflow_id,
@@ -356,6 +367,8 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
     connectors,
     priority: row.priority as ApprovalRecord['priority'],
     status: row.status as ApprovalStatus,
+    ...(onBehalfOf === undefined ? {} : { onBehalfOf }),
+    ...(row.superseded === 1 ? { superseded: true as const } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -531,6 +544,7 @@ export async function createApprovalSchema(
     'resumed_at',
     'resume_count',
     'run_scoped',
+    'superseded',
     'notification_escalation_count',
   ]) {
     try {
@@ -545,6 +559,7 @@ export async function createApprovalSchema(
     'grant_scope',
     'tool_call_id',
     'requested_by_kind',
+    'on_behalf_of',
     'answers_schema',
     'answers',
   ]) {
@@ -625,9 +640,11 @@ export class D1ApprovalStore implements ApprovalStore {
       snapshot.status,
       snapshot.requestedBy ?? null,
       snapshot.requestedByKind ?? null,
+      snapshot.onBehalfOf ?? null,
       snapshot.claimedBy ?? null,
       snapshot.decidedBy ?? null,
       snapshot.decision ?? null,
+      snapshot.superseded === true ? 1 : null,
       snapshot.comment ?? null,
       snapshot.delegatedTo ?? null,
       snapshot.createdAt,
@@ -645,11 +662,12 @@ export class D1ApprovalStore implements ApprovalStore {
       id, workflow_id, run_id, step_key, step_path,
       suspended_at, resumed_at, resume_count, run_scoped, title, summary,
       resume_target, payload, connectors, grant_scope, tool_call_id,
-      priority, status, requested_by, requested_by_kind, claimed_by,
-      decided_by, decision, comment, delegated_to, created_at, updated_at,
+      priority, status, requested_by, requested_by_kind, on_behalf_of, claimed_by,
+      decided_by, decision, superseded, comment, delegated_to, created_at, updated_at,
       claimed_at, decided_at, escalated_at, sla_deadline_at, answers_schema, answers
     )`;
     const placeholders = values.map(() => '?').join(', ');
+    const unfencedInsert = `${insertInto} VALUES (${placeholders})`;
     const write = async (
       statement: ApprovalPreparedStatement,
     ): Promise<unknown> => {
@@ -666,19 +684,18 @@ export class D1ApprovalStore implements ApprovalStore {
       return result;
     };
     const insert = async (): Promise<unknown> => {
-      const fenced = this.#workflowSnapshotTable !== undefined;
       const statement = this.#db
         .prepare(
-          `${insertInto} ${
-            fenced
-              ? `SELECT ${placeholders}
-                 WHERE ${runTerminalFence(this.#workflowSnapshotTable as string, '?', '?')}`
-              : `VALUES (${placeholders})`
-          }`,
+          this.#workflowSnapshotTable === undefined
+            ? unfencedInsert
+            : `${insertInto} SELECT ${placeholders}
+               WHERE ${runTerminalFence(this.#workflowSnapshotTable, '?', '?')}`,
         )
         .bind(
           ...values,
-          ...(fenced ? [snapshot.workflowId, snapshot.runId] : []),
+          ...(this.#workflowSnapshotTable === undefined
+            ? []
+            : [snapshot.workflowId, snapshot.runId]),
         );
       let outcome: unknown;
       try {
@@ -690,11 +707,7 @@ export class D1ApprovalStore implements ApprovalStore {
         ) {
           throw error;
         }
-        outcome = await write(
-          this.#db
-            .prepare(`${insertInto} VALUES (${placeholders})`)
-            .bind(...values),
-        );
+        outcome = await write(this.#db.prepare(unfencedInsert).bind(...values));
       }
       if (d1Changes(outcome) === 0) {
         throw new Error(

@@ -186,13 +186,14 @@ function guardedTestAgent(
   options: {
     memory?: MockMemory | (() => MockMemory);
     audit?: AuditLogger;
+    model?: MastraModelConfig;
   } = {},
 ): Agent {
   return createGuardedAgent({
     id: 'writer',
     name: 'Writer',
     instructions: 'Answer the request.',
-    model: 'openai/gpt-4o-mini',
+    model: options.model ?? 'openai/gpt-4o-mini',
     allowedRoles: ['operator'],
     policies: [],
     memory: options.memory,
@@ -5029,6 +5030,72 @@ describe('FlowsafeDurableAgent abort of the model and tool calls in flight', () 
     });
     expect(emitError).not.toHaveBeenCalled();
     expect(h.agent.isRunLive(RUN_ID)).toBe(true);
+  });
+
+  it('refuses a durable resume with an unnormalised actor in the stored context', async () => {
+    const h = await heldToolAgent({ requireApproval: true });
+    await h.startLeg();
+    expect(await h.runtime.status(h.workflowId, RUN_ID)).toMatchObject({
+      status: 'suspended',
+    });
+    const written = h.sql
+      .prepare(
+        `UPDATE mastra_workflow_snapshot
+          SET snapshot = json_set(snapshot, '$.requestContext."${ACTOR_CONTEXT_KEY}"', json(?))
+          WHERE workflow_name = ? AND run_id = ?`,
+      )
+      .run(
+        JSON.stringify({ id: ' alice', role: 'operator' }),
+        h.workflowId,
+        RUN_ID,
+      );
+    expect(written).toMatchObject({ changes: 1 });
+    registryFor(h.agent).clear();
+    globalRunRegistry.delete(RUN_ID);
+
+    const storage = createD1Storage({ binding: h.binding });
+    await storage.init();
+    const { runtime } = init(
+      { storage },
+      {
+        executionFence: h.fence,
+        startIdempotency: 'none',
+        pubsub: createHostPubSub(),
+        requestContextForRun: async (workflowName, runId) => {
+          const stored = await h.workflows.loadWorkflowSnapshot({
+            workflowName,
+            runId,
+          });
+          return {
+            [ACTOR_CONTEXT_KEY]: stored?.requestContext?.[ACTOR_CONTEXT_KEY],
+          };
+        },
+      },
+    );
+    const audit = new AuditLogger();
+    const modelCall = vi.fn();
+    const agent = createFlowsafeDurableAgent({
+      agent: guardedTestAgent({ audit, model: localModelFixture(modelCall) }),
+      runtime,
+      cache: false,
+    });
+
+    await expect(
+      agent.resumeViaRuntime({
+        runId: RUN_ID,
+        requestedBy: 'reviewer-1',
+        resumeData: { approved: true },
+      }),
+    ).rejects.toThrow(
+      /^Durable agent registry rehydration denied: RBAC_ACTOR_MISSING:/,
+    );
+    expect(audit.events()).toMatchObject([
+      { decision: 'denied', decisionCode: 'RBAC_ACTOR_MISSING' },
+    ]);
+    expect(modelCall).not.toHaveBeenCalled();
+    expect(await runtime.status(h.workflowId, RUN_ID)).toMatchObject({
+      status: 'suspended',
+    });
   });
 
   it('aborts the tool call in flight of a resumed leg whose run another instance settled', async () => {

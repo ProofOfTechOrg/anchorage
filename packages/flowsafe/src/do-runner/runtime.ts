@@ -119,6 +119,7 @@ import {
   type ProgressRunProvenance,
   runExecutionIdentityFor,
 } from './run-provenance.js';
+import { captureRunRequester, type RunRequester } from './run-requester.js';
 import {
   type CoreRunResult,
   errorText,
@@ -327,6 +328,8 @@ export interface RunSummary {
   requestedBy?: string;
   /** Principal kind paired with `requestedBy`; absent on legacy snapshots. */
   requestedByKind?: ExecutionPrincipalKind;
+  /** The host-supplied requester recorded at start. */
+  runRequester?: RunRequester;
   result?: unknown;
   error?: string;
   /** Structured terminal reason for Flowsafe-owned lifecycle transitions. */
@@ -640,9 +643,7 @@ type SummaryState = Pick<
 function summarizeState(
   runId: string,
   state: SummaryState,
-  counts?: ReadonlyMap<string, number>,
-  requestedBy?: string,
-  requestedByKind?: ExecutionPrincipalKind,
+  provenance?: RunProvenance,
 ): RunSummary {
   const lifecycle = lifecycleFromRequestContext(state.requestContext);
   const summary: RunSummary = {
@@ -656,9 +657,9 @@ function summarizeState(
   }
   if (lifecycle?.terminal) {
     summary.errorEnvelope = lifecycle.terminal.error;
-    return summaryWithRequester(summary, requestedBy, requestedByKind);
+    return summaryWithRequester(summary, provenance);
   }
-  summaryWithRequester(summary, requestedBy, requestedByKind);
+  summaryWithRequester(summary, provenance);
   if (state.status === 'success') {
     summary.result = state.result;
   } else if (state.status === 'failed') {
@@ -683,6 +684,7 @@ function summarizeState(
       resumedAtOf(state.steps, key),
     );
     if (resumedAt !== undefined) summary.resumedAt = resumedAt;
+    const counts = provenance ? new Map(provenance.resumeCounts) : undefined;
     const resumeCount = byStep(suspendedKeys, (key) => counts?.get(key));
     if (resumeCount !== undefined) summary.resumeCount = resumeCount;
   }
@@ -711,19 +713,20 @@ function summaryFromSelectedSnapshot(
       steps,
       ...timestamps,
     },
-    provenance ? new Map(provenance.resumeCounts) : undefined,
-    provenance?.requestedBy,
-    provenance?.requestedByKind,
+    provenance,
   );
 }
 
 function summaryWithRequester(
   summary: RunSummary,
-  requestedBy?: string,
-  requestedByKind?: ExecutionPrincipalKind,
+  provenance?: RunProvenance,
 ): RunSummary {
-  if (requestedBy !== undefined) summary.requestedBy = requestedBy;
-  if (requestedByKind !== undefined) summary.requestedByKind = requestedByKind;
+  if (provenance?.requestedBy !== undefined)
+    summary.requestedBy = provenance.requestedBy;
+  if (provenance?.requestedByKind !== undefined)
+    summary.requestedByKind = provenance.requestedByKind;
+  if (provenance?.version === 2 && provenance.runRequester !== undefined)
+    summary.runRequester = provenance.runRequester;
   return summary;
 }
 
@@ -902,6 +905,8 @@ export type StartRunOptions = {
   economicOperations?: readonly RunEconomicOperation[];
   /** Trusted schedule source; never accepted directly from a public request. */
   scheduleDispatch?: RunScheduleDispatch;
+  /** Human requester supplied by the trusted host at start. */
+  readonly runRequester?: RunRequester;
   /**
    * The start's idempotency key. The execution fence's proof-only state admits
    * the start whose key matches its nominated proof key.
@@ -1118,6 +1123,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     idempotencyKey,
     requestedBy,
     requestedByKind,
+    runRequester: rawRequester,
     mutationEpoch: rawEpoch,
     startIdentity: rawIdentity,
     agentStart: rawAgentStart,
@@ -1142,6 +1148,9 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
       'requestedBy and requestedByKind must be provided together',
     );
   }
+  const runRequester = captureRunRequester(rawRequester);
+  if (rawRequester !== undefined && runRequester === undefined)
+    throw new InvalidRunRequestError('runRequester is malformed');
   const mutationEpoch = normalizeMutationEpoch(rawEpoch);
   const startIdentity =
     rawIdentity === undefined ? undefined : normalizeStartIdentity(rawIdentity);
@@ -1268,6 +1277,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     deadlineMs,
     economicOperations: canonicalEconomicOperations(operations),
     scheduleDispatch: canonicalScheduleDispatch(dispatch),
+    runRequester,
     idempotencyKey,
     mutationEpoch,
     startIdentity,
@@ -1854,6 +1864,9 @@ export class RunnerRuntime {
                   requestedBy: options.requestedBy,
                   requestedByKind: options.requestedByKind,
                 }),
+            ...(options.runRequester === undefined
+              ? {}
+              : { runRequester: options.runRequester }),
             ...(startIdentity ? { startIdentity } : {}),
             ...(options.agentStart ? { agentStart: options.agentStart } : {}),
             ...(options.mutationEpoch === undefined
@@ -3893,13 +3906,7 @@ export class RunnerRuntime {
     const provenance = runProvenance(state);
     if (state.status === 'pending' && provenance?.version === 2)
       throw new RunStartPendingError();
-    return summarizeState(
-      runId,
-      state,
-      provenance ? new Map(provenance.resumeCounts) : undefined,
-      provenance?.requestedBy,
-      provenance?.requestedByKind,
-    );
+    return summarizeState(runId, state, provenance);
   }
 
   async #summaryForAttempt(
@@ -3939,13 +3946,7 @@ export class RunnerRuntime {
         provenance.attemptToken !== expected.attemptToken
       )
         return undefined;
-      return summarizeState(
-        runId,
-        persisted,
-        new Map(provenance.resumeCounts),
-        provenance.requestedBy,
-        provenance.requestedByKind,
-      );
+      return summarizeState(runId, persisted, provenance);
     } catch {
       return undefined;
     }
