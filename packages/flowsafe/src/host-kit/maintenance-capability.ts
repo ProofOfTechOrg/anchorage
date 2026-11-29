@@ -3,6 +3,12 @@
 import { importJWK, jwtVerify, SignJWT } from 'jose';
 import { isDeploymentEnvironment } from '../deployment-identity-protocol.js';
 
+export {
+  classifyLegacyDrainRow,
+  LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS,
+  LEGACY_DRAIN_EXPIRY_MARGIN_MS,
+} from '../do-runner/legacy-drain-classifier.js';
+
 export type MaintenanceCapabilityOperation =
   | 'ensure-maintenance'
   | 'maintenance-status';

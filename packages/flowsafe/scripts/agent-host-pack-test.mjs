@@ -990,6 +990,11 @@ import * as doRunner from '@proofoftech/flowsafe/do-runner';
 import * as deadlineConstants from '@proofoftech/flowsafe/do-runner/constants';
 import * as deadlineTesting from '@proofoftech/flowsafe/do-runner/testing';
 import * as hostKit from '@proofoftech/flowsafe/host-kit';
+import {
+  classifyLegacyDrainRow,
+  LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS,
+  LEGACY_DRAIN_EXPIRY_MARGIN_MS,
+} from '@proofoftech/flowsafe/host-kit/maintenance-capability';
 import * as agentRunner from '@proofoftech/flowsafe/agent-runner';
 import * as schedules from '@proofoftech/flowsafe/schedules';
 import * as signals from '@proofoftech/flowsafe/signals';
@@ -999,6 +1004,9 @@ import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { z } from 'zod';
 import { openSqlite, sqliteUnitDatabase } from './sqlite-fixture.mjs';
 import { durableKeyValueStorageFixture } from './durable-storage-fixture.mjs';
+assert.equal(classifyLegacyDrainRow, doRunner.classifyLegacyDrainRow);
+assert.equal(LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS, doRunner.LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS);
+assert.equal(LEGACY_DRAIN_EXPIRY_MARGIN_MS, doRunner.LEGACY_DRAIN_EXPIRY_MARGIN_MS);
 assert.equal(doRunner.isArmableSuspensionDeadlineMs, deadlineConstants.isArmableSuspensionDeadlineMs);
 assert.equal(doRunner.isSuspensionTimeoutResumeData, deadlineConstants.isSuspensionTimeoutResumeData);
 assert.equal(doRunner.MIN_SUSPENSION_DEADLINE_MS, deadlineConstants.MIN_SUSPENSION_DEADLINE_MS);

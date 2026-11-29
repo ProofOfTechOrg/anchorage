@@ -220,6 +220,11 @@ export {
   InvalidInventoryRequestError,
   isInventoryCategory,
 } from './inventory.js';
+export {
+  classifyLegacyDrainRow,
+  LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS,
+  LEGACY_DRAIN_EXPIRY_MARGIN_MS,
+} from './legacy-drain-classifier.js';
 // Agent-memory id chokepoint: mint server-owned thread ids and validate trusted
 // host business keys used as resource ids (clients never supply either).
 export { mintThreadId, resourceIdFromKey } from './memory-id.js';
