@@ -671,9 +671,12 @@ describe('workflow remote step settlement on run close', () => {
     ['a prepared start', 'flowsafe:run-owner-recovery:v1'],
   ] as const)('settles remote work when the alarm finishes termination with %s', async (_recovery, key) => {
     const h = await workflowRemoteFixture();
-    const record = h.startWrites.findLast(([written]) => written === key);
+    const record = h.startWrites
+      .slice()
+      .reverse()
+      .find(([written]) => written === key);
     if (!record) throw new Error('run recovery record missing');
-    await h.storage.put(...record);
+    await h.storage.put(record[0], record[1]);
     const transition = await h.runtime.terminateAsPrincipal(
       'remote',
       'remote-run',
