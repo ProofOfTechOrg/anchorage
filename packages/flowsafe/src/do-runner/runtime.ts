@@ -86,6 +86,10 @@ import { mastraRegistryEntries } from './mastra-registry.js';
 import { isPathSafeId } from './path-safe-id.js';
 import type { HostPubSub } from './pubsub.js';
 import {
+  RUN_NOT_SUSPENDED,
+  SUSPENSION_CHANGED,
+} from './resume-refusal-codes.js';
+import {
   exceedsRunInputDepth,
   runInputDepthMessage,
 } from './run-input-depth.js';
@@ -196,7 +200,7 @@ export class UnknownRunError extends Error {
  */
 export class RunNotSuspendedError extends DoStatusError {
   readonly status = 409;
-  readonly reason = { code: 'RUN_NOT_SUSPENDED' } as const;
+  readonly reason = { code: RUN_NOT_SUSPENDED } as const;
 
   constructor(workflowId: string, runId: string, runStatus: RunStatus) {
     super(
@@ -212,7 +216,7 @@ export class RunNotSuspendedError extends DoStatusError {
  */
 export class SuspensionChangedError extends DoStatusError {
   readonly status = 409;
-  readonly reason = { code: 'SUSPENSION_CHANGED' } as const;
+  readonly reason = { code: SUSPENSION_CHANGED } as const;
 
   constructor(workflowId: string, runId: string, step: string) {
     super(
