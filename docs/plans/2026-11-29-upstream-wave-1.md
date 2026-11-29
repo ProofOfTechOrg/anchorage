@@ -40,6 +40,7 @@ Environment quirks:
   documentation` (`pages.yml`) are still disabled; each is enabled with
   `gh workflow enable <file> -R ProofOfTechOrg/anchorage` at the release step
   that needs it (Release section).
+  Superseded by [R1](#r1-and-cp-b1-breakwater-0180) for workflow enablement status.
 - Every public source file carries an SPDX header
   (`// SPDX-License-Identifier: Apache-2.0`); `spdx.test.ts` in each package
   enforces it for new files.
@@ -112,6 +113,7 @@ What the source shows (re-confirm):
   invocation's, so a late `recordResult` on a workflow invocation is still
   usable while the run deadline holds. The settlement does not change
   `recordResult`'s deadline behavior (decision D-1.4).
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) for the inference about late workflow results.
 - The Durable Object runner never holds a `RemoteStepJournal`; it holds the
   `WorkflowRemoteStepContinuationReader` a host returns from
   `workflowRemoteSteps(env, runtime)` (`durable-object.ts:448`, `:465-470`;
@@ -333,6 +335,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   an inventory class and categories, a start-reservation state and a schema
   column. Pre-1.0 policy (`docs/maintainer-guide.md` § Changesets): behavior
   and surface changes are minor.
+  Superseded by [CP-F3](#cp-f3-abandoned-start-reservations) for the reservation state and schema claim.
 - **D-R4. No `@proofoftech/fleet-control` release.** The ask 2 brief asks for
   one, but that package is no longer in this repository (`packages/` holds
   `breakwater`, `flowsafe`, `showcase`, `agent-starter`); the consumer owns
@@ -355,6 +358,8 @@ Control flow on `dev` (re-confirm; Appendix F):
   | CP-F3 admin route | 404 | None. |
   | CP-F5 `reservedOwner`, typed 409, replay early 404 | Code only; no stored state | Terminate reverts to 0.31.0 behavior. |
   | CP-F4 classifier | Runs in the consumer, not the runner | Unaffected; it is designed for a 0.31.0 inventory. |
+
+  Superseded by [CP-F5](#cp-f5-first-leg-terminate) for the first-leg cancel's stored intent.
 
   No R2 change alters a schema, a column set, a CHECK constraint or a state
   value, so 0.31.0 opens every table 0.32.0 touched. Rejected: a migration
@@ -403,6 +408,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   where a host retry expects `already-consumed`) it is unchanged. The
   post-write branch returns `already-consumed` only when `after.status !==
   'failed'`.
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) for deadline checks on workflow results.
 - **D-1.4a. The expiry settlement fires only when a late result can no longer
   be used (one rule for the single call, the sweep and the inventory).** A
   remote-step invocation is *unusable* when its result, recorded now, could
@@ -439,6 +445,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   suspended without notice); recording that cut-off as intended (changes the
   workflow path's documented late-result behavior for every host to serve a
   drain problem that only concerns terminal runs).
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) for expiry eligibility and the snapshot guard.
 - **D-1.5. Run close settles the run's open invocations best-effort after
   the run closes, with the maintenance duty as the guarantee.** The runner's
   terminal transition is a Mastra snapshot write; putting a
@@ -454,6 +461,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   Rejected: atomic settlement inside the runtime's terminal write (invasive,
   crosses the Mastra storage boundary); settling only on the deadline path
   (a cancelled run would keep open invocations until their deadline).
+  Superseded by [CP-F2](#cp-f2-run-close-settlement) for recovery paths and retained results.
 - **D-1.6. The maintenance duty is an injected tick duty.** It mirrors
   `remoteStepRecovery` in `INJECTED_TICK_DUTIES`
   (`host-kit/flowsafe-worker.ts:847-864`): config
@@ -474,6 +482,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   table holds one row per remote-step invocation and the duty reads at most
   `limit` ids per pass. Rejected: a partial index on open rows (schema stage
   for a bounded scan).
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) and [CP-F2](#cp-f2-run-close-settlement) for sweep candidate selection.
 - **D-1.8. Inventory: immovable `failed` rows and unusable open rows leave
   `remote-steps` and appear in a new informational category
   `expired-remote-steps`.** Two shapes, both with `operation_state IS NULL`:
@@ -499,6 +508,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   migration carries, which an operator reconciles on the far side; expired
   residue is not configuration); reporting only a `totals` count (the brief
   asks that an operator can still see the rows).
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) for expired rows with consumed permits.
 - **D-1.9. New inventory class `informational`.** `InventoryCategoryClass`
   becomes `'work' | 'standing' | 'informational'`. The drain proof text
   (`INVENTORY_DRAIN_PROOF`) already says only `work` categories must be
@@ -579,6 +589,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   columns) returns 0 without issuing the `UPDATE`, so a deployment that has
   never reserved records no `maintenance-error`. The bound settlement in
   D-2.9 follows the same rule.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for abandonment of legacy rows with an empty run ID.
 - **D-2.5. Where abandonment runs.** Inside `runPurgeMaintenance` as its own
   try/catch step `start-reservation-abandon` before the retention purges
   (no new duty or config: the store is built from `env.DB` through
@@ -596,6 +607,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   refusal body. Rejected: a maintenance Durable Object operation (would need
   a new capability operation in `maintenance-capability.ts` and nonce
   handling for a route an operator calls rarely).
+  Superseded by [CP-F3](#cp-f3-abandoned-start-reservations) for the response and partial commits.
 - **D-2.7. Retention purges abandoned rows on the terminal window.** A new
   `purgeAbandonedStartReservations(db, { table, keyCutoff, limit })` in
   `d1-storage.ts` deletes terminal unbound rows with `updated_at <
@@ -612,6 +624,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   back to today's predicate and an empty informational category, detected
   with `pragma_table_xinfo` as `#remoteStepQuery` does. A bound non-terminal
   row stays work until D-2.9 settles it.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for the legacy rows covered by the unbound inventory predicate.
 - **D-2.9. Maintenance also settles a bound `started` reservation whose run is
   terminal or absent, after the margin.** This closes the acceptance gap the
   review found: the classifier (D-3.2) passes an old `started` row whose run
@@ -667,6 +680,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   is purged, 30 days by default, so the classified rows block the first
   drain on 0.32.0); making the classifier call every old `started` row
   `blocking` (fails ask 3's own evidence, whose row is unbound).
+  Superseded by [CP-F3](#cp-f3-abandoned-start-reservations) and [CP-F4](#cp-f4-legacy-drain-classifier) for paging, proof of absence, and legacy cross-prefix settlement.
 
 ### Ask 3 (classifier)
 
@@ -715,6 +729,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   settlement. The acceptance is reversible: if the requester withdraws it,
   CP-F4 returns `blocking` for every `start-reservations` row and D-2.9 is
   dropped, with no other change.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for the empty-run-ID case and post-promotion settlement.
 - **D-3.3. Margins.** `LEGACY_DRAIN_EXPIRY_MARGIN_MS` is a frozen record:
   `remote-steps: 900_000` (15 minutes past `deadline_at`) and
   `start-reservations: 900_000` (15 minutes since `updated_at`). The margin covers clock skew between the
@@ -729,6 +744,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   post-`migration-locked` re-sweep `INVENTORY_DRAIN_PROOF.note` already
   describes: a row that a late result moved to `result-retained` leaves
   `pending`/`dispatched` and classifies `blocking` on that sweep.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for retained workflow results and post-lock sweep ordering.
 - **D-3.4. Return shape.** `{ classification: 'expired-unprogressable' |
   'blocking'; reason: string; key?: readonly string[] }`, where `key` is the
   row's inventory key copied for the consumer's audit record, and `reason`
@@ -739,6 +755,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   `start-reservation-abandon` step (D-2.4 unbound, D-2.9 bound) settle every
   row the classifier passes; the integration test seeds every passing shape
   and proves it.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for the maintenance configuration and bounded passes.
 - **D-3.6. Exact `remote-steps` rule, including rows 0.32.0 settled (rollback
   case).** On a 0.31.0 inventory row (`detail` per the anchor above):
   - `status` in `pending | dispatched`, no `operation_state`, `deadline_at <=
@@ -762,6 +779,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   - Everything else, including `advanced-without-proof`, any
     `operation_state`, `result-retained`, `resuming`, `settled`, a missing
     `status` or `deadline_at`, and unknown categories → `blocking`.
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for eligible retained workflow results.
 - **D-3.7. Drain documentation for consumers.** The "Draining a 0.31.0
   runner" section (CP-F4) states: take categories and their classes from the
   **deployed** runner's `GET /admin/inventory` index response, never from the
@@ -831,6 +849,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   `ResourceOwnershipStore` so custom stores still type-check, and
   `ActorContext` gains optional `canAccessReservedResource(kind, id, access)`
   with the same `principalMayAccess` rule as `canAccessResource`.
+  Superseded by [CP-F5](#cp-f5-first-leg-terminate) for the exact-owner restriction in the decision heading.
 - **D-6.2. Router: a reserved owner's terminate is a live terminate.** In the
   ownership block (`run-router.ts:603-633`), when `requireResourceAccess`
   answers 404 for a terminate, call `context.canAccessReservedResource?.('run',
@@ -845,6 +864,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   "owner regardless of reservation" read (it would need a third store method
   and change the `ActorContext` contract for every resource kind to fix one
   route's race).
+  Superseded by [CP-F5](#cp-f5-first-leg-terminate) for which principals can terminate a reserved run.
 - **D-6.3. DO and runtime: the live terminate works once dispatched, except
   before the run row exists, which this plan closes.** With `preflightOwner`
   undefined the DO cancels with replay principals `[principal, principal]`
@@ -895,6 +915,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   races the unfenced engine's first persist); skipping engine entry when a
   cancel is pending (no row would ever exist, so the queued terminate would
   answer 404, which is the failure being fixed).
+  Superseded by [CP-F5](#cp-f5-first-leg-terminate) for replay principals, durable intent, and engine abort ordering.
 - **D-6.4. A run that ended before the cancel applied answers a typed 409.**
   `RunTerminalConflictError` gains `readonly reason = { code:
   'RUN_TERMINAL_CONFLICT', conflict, runStatus }` (still a plain `Error`, per
@@ -910,6 +931,7 @@ Control flow on `dev` (re-confirm; Appendix F):
   A replay is only for runs already cancelled or timed out, which are not
   live, so the opaque 404 is correct and immediate. Replay after owner
   cleanup is unchanged.
+  Superseded by [CP-F5](#cp-f5-first-leg-terminate) for the live-start check and replay after release.
 - **D-6.6. The capability layer is not touched.** Stopping new capability
   calls after abort is host code (out of scope).
 
@@ -973,6 +995,8 @@ RETURNING *
    `#admission` callers do and answering `503 remote step execution is
    fenced`.
 
+Superseded by [CP-F1](#cp-f1-remote-step-expiry) for expiry eligibility and the live-snapshot compare-and-swap.
+
 Race outcomes (each is a test): `issuePermit` after settlement refuses (its
 early `status === 'failed'` check, and its SQL `status IN (...)`);
 `consumePermit` after settlement refuses with `409 remote step invocation is
@@ -999,6 +1023,8 @@ if (stored.result_json === null && (stored.status === 'failed' || stored.status 
 ```
 
 Nothing else in `recordResult` changes.
+
+Superseded by [CP-F1](#cp-f1-remote-step-expiry) for the workflow deadline guard and refusal after a lost write.
 
 ### B/A-3. `settleClosedRunInvocations(workflowId, runId)` (new) and the Durable Object call
 
@@ -1038,6 +1064,8 @@ Type: `WorkflowRemoteStepContinuationReader` becomes
 `Pick<RemoteStepJournal, …existing…> & Partial<Pick<RemoteStepJournal,
 'settleClosedRunInvocations'>>`, so a host-implemented reader without the
 method still type-checks.
+
+Superseded by [CP-F2](#cp-f2-run-close-settlement) for the split updates, retained results, and recovery call sites.
 
 ### B/A-4. `remote-steps` predicate
 
@@ -1079,6 +1107,8 @@ outside the `AND NOT`, because those rows carry a result. The new category
 `expired-remote-steps` (class `informational`, same table, same key and
 detail columns as `remote-steps` plus `settlement_outcome` and `settled_at`)
 selects exactly `<expired-unprogressable>`.
+
+Superseded by [CP-F1](#cp-f1-remote-step-expiry) for the consumed-permit guard on open rows.
 
 ### B/A-5. Breakwater redirect loop
 
@@ -1212,6 +1242,8 @@ return error.reason;`. Update the existing expectation in
 `run-router.test.ts:1590` ('maps a direct terminal conflict to 409'), which
 asserts a body without a reason.
 
+Superseded by [CP-F5](#cp-f5-first-leg-terminate) for the pending cancel, engine abort ordering, and replay guard.
+
 ## Reuse map
 
 | Need | Reuse | Path |
@@ -1239,10 +1271,12 @@ asserts a body without a reason.
 
 - **Making `recordResult` refuse after the deadline.** Changes the workflow
   path where the run deadline is later than the invocation's (D-1.4).
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) for new workflow results.
 - **A remote-step index or schema stage.** D-1.7.
 - **Settling rows with a retained result past their deadline.** The asks say
   the settlement refuses a retained result; such rows go through the existing
   resume and `settleAfterResume` paths.
+  Superseded by [CP-F2](#cp-f2-run-close-settlement) for retained workflow results on closed runs.
 - **Agent-target invocations on run close.** Agent runs close through the
   thread Durable Object, which this plan does not touch; the maintenance duty
   settles their rows once D-1.4a holds (run terminal or absent, or run
@@ -1328,6 +1362,8 @@ under `packages/<pkg>/src/` unless stated.
 | Terminate before the first snapshot row (pre-row window, D-6.3) | `durable-object.test.ts` → a test runtime whose `onPreparedStartIdentity` (or fenced admission) is held on a `deferredSignal`; terminate as the reserved owner; release the gate: the run ends `cancelled`, the first step never completes, and the terminate response is the cancelled summary, not 404. A second case issues the terminate before `#withLeg`'s marker write (gate on the leg-marker put) and asserts the same. `runtime.test.ts` beside `:10155` → `cancelActiveExecution` on a registered leg with no row returns `true` and the start cancels the engine right after entry |
 | Owner committed between the router's two reads (D-6.2) | `run-router.test.ts` → a resource store stub whose committed read returns empty, then the reserved read returns empty, then the committed read returns the caller: dispatch is `terminate` with `replayOnly = false` |
 
+Superseded by [CP-F1](#cp-f1-remote-step-expiry) for the late workflow result acceptance case and [CP-F4](#cp-f4-legacy-drain-classifier) for retained results in the legacy blocking cases.
+
 ## Checkpoints
 
 Each checkpoint is one writer, one worktree from `origin/dev`, one branch, one
@@ -1343,6 +1379,8 @@ touch files CP-F1 changes). CP-F4 after CP-F1 and CP-F3. CP-F5 may be written
 in parallel with CP-F2 and CP-F3 but shares `durable-object.ts` with CP-F2
 and `run-router.ts` with CP-F3, so it merges last and rebases (restack by
 rebasing its own branch and `git push --force-with-lease`).
+
+Superseded by [R2 merge order](#r2-merge-order-flowsafe-0320) for which checkpoint merges last.
 
 ### CP-B1: Breakwater redirect credential stripping and hop refusals (R1)
 
@@ -1425,6 +1463,7 @@ rebasing its own branch and `git push --force-with-lease`).
   remote steps, including `failed` / `deadline-expired` rows with a retained
   result, no longer count as `remote-steps` work. Code that switches over
   `InventoryCategoryClass` or `InventoryCategory` must handle the new members."
+  Superseded by [CP-F1](#cp-f1-remote-step-expiry) and [CP-F2](#cp-f2-run-close-settlement) for expiry rules, inventory eligibility, and sweep scope and errors.
 - PR: `feat(flowsafe): settle expired remote-step invocations and report them outside drain work`.
 
 ### CP-F2: Run close settles open remote-step invocations (R2)
@@ -1445,6 +1484,7 @@ rebasing its own branch and `git push --force-with-lease`).
   The settlement runs after the run closes through the optional
   `settleClosedRunInvocations` member of `WorkflowRemoteStepContinuationReader`;
   the `remoteStepExpiry` duty settles any it misses."
+  Superseded by [CP-F2](#cp-f2-run-close-settlement) for retained results and recovery call sites.
 - PR: `feat(flowsafe): settle a closed run's open remote-step invocations`.
 
 ### CP-F3: Abandoned unbound start reservations (R2)
@@ -1477,6 +1517,7 @@ rebasing its own branch and `git push --force-with-lease`).
   reservation bound to a run that is terminal or has no stored row, fifteen
   minutes after its last update. No schema change; older versions read the
   rows this version writes, though they treat an abandoned key as settled."
+  Superseded by [CP-F3](#cp-f3-abandoned-start-reservations) for in-flight retries and the missing-snapshot condition.
 - PR: `feat(flowsafe): abandon unbound start reservations their caller gave up on`.
 
 ### CP-F4: Legacy drain classifier (R2)
@@ -1513,6 +1554,7 @@ rebasing its own branch and `git push --force-with-lease`).
   `work` as blocking, and classifies every sweep, including the re-sweep after
   `migration-locked`; after promotion this version's maintenance settles the
   classified rows."
+  Superseded by [CP-F4](#cp-f4-legacy-drain-classifier) for retained workflow results and the maintenance configuration condition.
 - PR: `feat(flowsafe): classify unprogressable rows in 0.31.0 drain inventories`.
 
 ### CP-F5: Terminate during the first leg (R2, or R3 under D-R2)
@@ -1520,6 +1562,7 @@ rebasing its own branch and `git push --force-with-lease`).
 - Package: `@proofoftech/flowsafe`. Risk lane: yes (terminate/cancel and
   authorization). Parallel-safe: no (shares `durable-object.ts` with CP-F2 and
   `run-router.ts` with CP-F3; merge last).
+  Superseded by [R2 merge order](#r2-merge-order-flowsafe-0320) for which checkpoint merges last.
 - Files: `approval-api/resource-ownership.ts` (`reservedOwner` on both
   stores, optional on the interface), `approval-api/actor-context.ts`
   (`canAccessReservedResource`), `host-kit/run-router.ts`,
@@ -1576,6 +1619,7 @@ Steps from `docs/maintainer-guide.md` § Release flow, per release.
    first with `npm view @proofoftech/breakwater@0.17.1
    _npmUser.trustedPublisher --json` (prints the publisher for an OIDC
    publish; nothing for an `NPM_TOKEN` fallback).
+   Superseded by [R1](#r1-and-cp-b1-breakwater-0180) for the credentials and branch policy at publication.
 8. Enable the release and API documentation workflows before the merge
    (`gh workflow enable release.yml -R ProofOfTechOrg/anchorage` and
    `gh workflow enable pages.yml -R ProofOfTechOrg/anchorage`); both run on
@@ -1639,6 +1683,77 @@ this, from D-2.1, D-1.4a, D-1.8, D-3.7 and D-R5):
 - Rollback to 0.31.0 (D-R5): tables open unchanged; a 0.31.0 drain counts
   remote steps this version settled as work unless the consumer classifies
   with `classifyLegacyDrainRow`; abandoned keys read as settled on 0.31.0.
+
+Superseded by [CP-F3](#cp-f3-abandoned-start-reservations) and [CP-F4](#cp-f4-legacy-drain-classifier) for missing-snapshot settlement and the maintenance configuration condition.
+
+## Execution record and departures (29 Nov 2026)
+
+### R1 and CP-B1 (Breakwater 0.18.0)
+
+CP-B1 merged in #140 (`0fd464f`), #143 versioned Breakwater (`25b3aea`), and #144 promoted it to `main` (`8324b72`). The release and API documentation workflows were enabled before promotion. `release.yml` published through the `npm` environment's `NPM_TOKEN` secret. Trusted publishing and a `main`-only deployment-branch policy on the `npm` environment remain open hardening.
+
+The tag `@proofoftech/breakwater@0.18.0` points to `8324b72`, the GitHub release is published, and the API documentation workflow passed on the promotion commit. The version workflow was enabled before #140 merged. The promotion preceded the Flowsafe merges.
+
+### CP-F1 (remote-step expiry)
+
+#142 merged at `1d9e33c`, including fix `a0ae12b`. Under D-1.4 and D-1.4a as built, resultless workflow invocations become eligible for expiry settlement at their own deadline. An expired agent invocation becomes eligible when its run is terminal, absent, or past the run's deadline. An agent run with a future or unset deadline can still use a late result.
+
+`recordResult` refuses a new workflow result at or after the invocation deadline before verification and guards the write in SQL after verification. An existing retained result can still replay. A workflow resume claim is also bounded by the invocation deadline. The baseline SQL required `deadline_at > now` even when the JavaScript run-deadline check passed. `2204ad5` replaced that SQL time bound with equality to the observed deadline. `a0ae12b` restored the time bound, so both deadlines apply.
+
+An expired invocation with a consumed permit stays `remote-steps` work until settlement. The inventory's open-row exclusion requires an unconsumed permit and terminal or absent run evidence under the matching prefix. The sweep filters live agent runs that can still use a result in SQL before paging, then rechecks eligibility at settlement. A deadline-based write compares the observed live snapshot because a resume can replace its deadline. The sweep rethrows 503 refusals after the pass so maintenance records the failure.
+
+Consumers must configure `remoteStepExpiryTick` with their journal (via `createRemoteStepExpirySweep`) and set `maintenance.remoteStepExpiryIntervalMs`. Without the tick, consumed expired rows missed by run-close settlement can keep a drain blocked.
+
+### CP-F2 (run-close settlement)
+
+#145 merged at `4cde95e`, including fix `fae1407`. The optional reader hook runs best-effort on terminate and deadline and on terminal recovery of an interrupted leg or start. It requires a terminal snapshot and a fence in `open` or `draining`. It writes `failed` with `deadline-expired` for resultless invocations at or beyond their deadline and `terminal-not-success` before it. A workflow row in `result-retained` settles as `failed` / `terminal-not-success` and keeps its result for audit.
+
+The expiry sweep also settles retained workflow results when the run is terminal or absent, regardless of the invocation deadline. The public single-invocation expiry call still refuses retained results. The run object caches its reader, the close writes split by target kind to use the journal indexes, and the failure log includes the cause.
+
+### CP-F3 (abandoned start reservations)
+
+#146 merged at `ae10e71`. Fix `3c0a80a` limits bound-reservation settlement to four pages of 90 candidates per pass. Maintenance persists the `(updated_at, key)` cursor per prefix in Durable Object storage. The admin route keeps its cursor in memory per database binding. `2a3df69` exported `BoundReservationSettlementCursor` because the public `MaintenancePurgeDutyContext` references it and TypeDoc rejected the unexported type.
+
+A same-key retry returns `IDEMPOTENT_START_PENDING` (503) while an abandoned start still has live or persisted-start evidence. Once the start unwinds, the key can be reclaimed. A key settled by an execution still returns `IDEMPOTENT_START_ALREADY_SETTLED` (409) when there is no result to replay. An aged bound reservation can settle from terminal snapshot evidence. Settlement based on absence requires a workflow run with a verified D1 binding and a fence that admits the write. The reservation schema and state values stay compatible with 0.31.0.
+
+`POST /admin/settle-unprogressable` reports `abandoned` and `settledBound`, plus `remoteSteps` when the configured tick succeeds. If a fence refusal follows committed reservation updates, the route returns 200 with both counts and the refusal details. With zero committed updates, the fence refusal returns its normal status.
+
+### CP-F4 (legacy drain classifier)
+
+#148 is open at `629a199` as of this record. Fix `9caf042` extends the 0.31.0 classifier and the corresponding maintenance settlement. The classifier uses the same sweep's live run IDs from every prefix sharing the database. After the 15-minute margin, it can pass pending or dispatched remote steps and `result-retained` workflow rows without an operation when their run is absent from that live set. It also passes the eligible already-settled rollback rows. It keeps retained agent results and rows with operation state blocking.
+
+For an aged `started` legacy reservation with NULL binding columns, an empty `run_id` is the unbound case. The classifier passes it after its 15-minute margin. The unbound maintenance path abandons it under the five-minute reservation age guard, and the inventory includes it in `abandoned-start-reservations`. When a run ID exists, the classifier requires its absence from the complete live-run inventory. The settlement write requires terminal snapshot evidence or proven absence across every prefix. A live or unreadable matching snapshot vetoes settlement, and absence alone requires the verified fenced workflow path from CP-F3.
+
+Stop result writers before taking the post-`migration-locked` sweep. The 0.31.0 result writer can still commit after the lock. Apply the classifier to each drain sweep. The changeset conditions post-promotion settlement on configuring the remote-step expiry tick and reservation purge for every prefix sharing the database. Rows still reported as work on the replacement runner block until a bounded maintenance pass settles them.
+
+### CP-F5 (first-leg terminate)
+
+#141 merged at `58e3e50`, including fix `2d65fca`. D-6.1 uses the committed-run `principalMayAccess` write predicate against the reserved owner. A principal already allowed to terminate that committed run can terminate it during the reservation, subject to the same route gates. `withRegisteredResourceOwner` checks reserved ownership against the registered owner as it does for committed ownership.
+
+On a fenced start, the runtime records the pre-row request as a durable terminal intent on the admitted snapshot before engine entry. The intent carries the authorized replay principals. After entering `Run.start()`, the runtime aborts the engine controller synchronously before awaiting `Run.cancel()`. An authorized retry can finish recording cancellation, abandoning approvals, discarding dispatch, and releasing ownership if Mastra has already canceled the run. A start that is still executing returns the early replay 404. Once it unwinds and ownership is released, a matching terminal replay can return the cancelled summary.
+
+The Mastra core-bump contract checks the engine's abort check before each step and the storage read before `Run.cancel()` aborts. Those behaviors determine whether the synchronous abort prevents the first step.
+
+### R2 merge order (Flowsafe 0.32.0)
+
+CP-F5 merged ahead of CP-F4 after its own `verify` passed. CP-F4 also requires its own green `verify` before merge. After both merges, `verify` on the `dev` push is the combined gate for merging the open Version Packages PR (#147). Confirm that #147 includes the classifier changeset after #148 merges.
+
+### Risk review outcomes
+
+Each checkpoint had its risk review. CP-F1's review found one MUST in `2204ad5`: removing the invocation-deadline bound allowed a late workflow resume. Fix checkpoint `a0ae12b` restored the bound before merge.
+
+- CP-B1 SHOULD fixes. Documented manual redirect handling for writes and corrected docs that described credential stripping as cross-origin only (`c6de1e48`).
+- CP-F1 SHOULD fixes. Settled workflow invocations at their own deadline, kept consumed rows as drain work until settlement, and filtered live agent runs in SQL to prevent sweep starvation (`a0ae12b`).
+- CP-F2 SHOULD fixes. Settled retained workflow results and added hooks to interrupted-leg and terminal start recovery (`fae1407`).
+- CP-F3 SHOULD fixes. Bounded settlement with a persisted cursor and returned `PENDING` while an abandoned start was still in flight (`3c0a80a`).
+- CP-F4 SHOULD fix. Added maintenance settlement for legacy reservations with NULL binding columns (`9caf042`, open in #148).
+- CP-F5 SHOULD fixes. Made pre-row intent durable on fenced starts, enabled cleanup on retry, and used the committed-run predicate for reserved access (`2d65fca`).
+- CP-B1 COULD left open. A relative redirect can inherit URL userinfo. Rejecting userinfo was outside the changed path.
+- CP-F2 COULD left open. Run close can settle a consumed, unexpired, resultless invocation as `terminal-not-success`.
+
+### CI release investigation
+
+The newest-Mastra `mastra-compat` canary failed in every completed wave 1 CI run reviewed. Track the repeated failure as a release investigation. The required check is `verify`, which depends on `verify-core`. The canary is non-blocking.
 
 ## Owner rulings
 
