@@ -155,9 +155,9 @@ export interface RunRouterOptions {
    * Absent, a status read files nothing: a gate a DurableObjectRunner reaches
    * on its own, such as the gate after a timer's timeout resume, is then filed
    * only by the run object's DurableObjectRunLifecycleHooks.reconcileApprovals,
-   * and a host that wires neither never files it. Hosts wire
-   * reconcileApprovalsOnStatus(systemPrincipalId) here, optionally wrapped for
-   * waitUntil-detachment.
+   * and a host that wires neither never files it. Pass the topology's
+   * authoritative reader to `reconcileApprovalsOnStatus`, or to its detached
+   * counterpart, to check filings from status and start replay against storage.
    */
   reconcileApprovals?: (
     context: ActorContext,
@@ -564,15 +564,6 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
               );
         if (summary.status !== 'suspended') return json(summary);
         if (replayed) {
-          // A replay answers with the run's persisted state and files nothing.
-          // Re-running the start's approval filing here would create a SECOND
-          // approval record for the same gate on every retry — the exact
-          // duplication the key was bought to prevent — because
-          // queueApprovalForSuspension files unconditionally (its deduplicating
-          // sibling is the reconcile below, which the status route also uses).
-          // So the replay takes the reconcile instead: it files only a gate
-          // that genuinely has no open record, and is a no-op for the normal
-          // case where the original start already filed one.
           if (options.reconcileApprovals) {
             try {
               await options.reconcileApprovals(context, startTarget, summary);

@@ -1623,8 +1623,10 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         now,
         pauseAbortRevision,
       ))
-    )
+    ) {
+      ownRun?.onPauseCommitted?.();
       return;
+    }
     const entry = snapshot.activePaths?.[0];
     const boundary =
       ownRun?.onPauseBoundary &&

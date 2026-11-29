@@ -10687,10 +10687,15 @@ describe('DurableObjectRunner cooperative pause', () => {
   }
 
   it.each([
-    'same',
-    'fresh',
-  ] as const)('finishes the current entry and restarts at the next entry on the %s runtime', async (isolate) => {
-    const h = fixture();
+    { isolate: 'same', skipCanceled: false },
+    { isolate: 'fresh', skipCanceled: false },
+    { isolate: 'same', skipCanceled: true },
+  ] as const)('finishes the current entry and restarts at the next entry on the $isolate runtime (skip canceled snapshot: $skipCanceled)', async ({
+    isolate,
+    skipCanceled,
+  }) => {
+    const h = fixture({ skipCanceled });
+    const pauseFinish = { status: 'canceled', paused: !skipCanceled };
     const leg = h.start();
     await h.enter.promise;
     try {
@@ -10716,7 +10721,7 @@ describe('DurableObjectRunner cooperative pause', () => {
     expect(h.runtime.isRunActive(workflowId, runId)).toBe(false);
     expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
     expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
-      { status: 'canceled', paused: true },
+      pauseFinish,
     ]);
     const paused = await h.snapshot();
     expect(paused).toMatchObject({
@@ -10754,7 +10759,7 @@ describe('DurableObjectRunner cooperative pause', () => {
     expect(h.frames.at(-1)).toMatchObject({ status: 'success' });
     expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
     expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
-      { status: 'canceled', paused: true },
+      pauseFinish,
       { status: 'success', paused: false },
     ]);
   });
@@ -10997,6 +11002,9 @@ describe('DurableObjectRunner cooperative pause', () => {
       activeStepsPath: {},
     });
     expect(h.after).not.toHaveBeenCalled();
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      { status: 'canceled', paused: false },
+    ]);
   });
 
   it('clears a stale leg marker on wake without changing a paused run', async () => {
@@ -11137,34 +11145,74 @@ describe('DurableObjectRunner cooperative pause', () => {
     });
   });
 
-  it('allows a terminate intent recorded while the pause is being honored to win', async () => {
-    const h = fixture();
+  it.each([
+    { status: 'cancelled', skipCanceled: false },
+    { status: 'timed_out', skipCanceled: false },
+    { status: 'cancelled', skipCanceled: true },
+    { status: 'timed_out', skipCanceled: true },
+  ] as const)('reports no pause to onFinish when $status wins after the pause abort (skip canceled snapshot: $skipCanceled)', async ({
+    status,
+    skipCanceled,
+  }) => {
+    const h = fixture({ skipCanceled });
     const domain = await h.domain();
     const persist = domain.persistWorkflowSnapshot.bind(domain);
     const other = h.build();
+    let deadline:
+      | { expectedRevision: number; expectedDeadlineAt: number }
+      | undefined;
     const injection = vi
       .spyOn(domain, 'persistWorkflowSnapshot')
       .mockImplementation(async (args) => {
-        if (args.runId === runId && args.snapshot.status === 'canceled')
-          await other.runtime.cancelActiveExecution(
-            workflowId,
-            runId,
-            'cancelled',
-            [OWNER_PRINCIPAL],
-          );
-        return persist(args);
+        const wasAborted = h.signals[0]?.aborted;
+        await persist(args);
+        if (args.runId !== runId || wasAborted || !h.signals[0]?.aborted)
+          return;
+        const lifecycle = lifecycleFromRequestContext(
+          (await h.snapshot()).requestContext,
+        );
+        if (
+          lifecycle?.pause?.honoringAt === undefined ||
+          lifecycle.deadlineAt === undefined
+        )
+          throw new Error('missing pause boundary or run deadline');
+        deadline = {
+          expectedRevision: lifecycle.revision,
+          expectedDeadlineAt: lifecycle.deadlineAt,
+        };
+        await other.runtime.cancelActiveExecution(
+          workflowId,
+          runId,
+          status,
+          [OWNER_PRINCIPAL],
+          status === 'timed_out' ? deadline : undefined,
+          status === 'timed_out' ? deadline.expectedDeadlineAt : undefined,
+        );
       });
     try {
-      await h.pauseActive();
+      await h.pauseActive(60_000);
     } finally {
       injection.mockRestore();
     }
-    const response = await h.runner.fetch(post(`${path}/terminate`, {}));
 
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toMatchObject({
-      status: 'cancelled',
-    });
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      { status: 'canceled', paused: false },
+    ]);
+    if (!deadline) throw new Error('missing terminal intent attempt');
+    expect(
+      lifecycleFromRequestContext((await h.snapshot()).requestContext)
+        ?.transitionIntent?.status,
+    ).toBe(status);
+    const result =
+      status === 'timed_out'
+        ? await other.runtime.timeOut(
+            workflowId,
+            runId,
+            deadline,
+            deadline.expectedDeadlineAt,
+          )
+        : await other.runtime.terminate(workflowId, runId);
+    expect(result.summary.status).toBe(status);
     expect(h.frames.some((frame) => frame.status === 'paused')).toBe(false);
     expect(
       lifecycleFromRequestContext((await h.snapshot()).requestContext)?.pause,

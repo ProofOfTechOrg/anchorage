@@ -15,7 +15,7 @@ const GOAL_REQUEST_CONTEXT_KEY = 'mastra:goal';
 export const RUN_PROVENANCE_CONTEXT_KEY = 'flowsafe.runProvenance';
 export const LEG_OUTCOME_CONTEXT_KEY = 'flowsafe.legOutcome';
 
-/** Identifies a workflow finish callback caused by a cooperative pause. */
+/** Reports whether Flowsafe persisted a cooperative pause before the workflow finish callback. */
 export function isPausedLegFinish(requestContext: {
   get(key: string): unknown;
 }): boolean {

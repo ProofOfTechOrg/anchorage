@@ -3836,12 +3836,14 @@ export class RunnerRuntime {
   #enablePauseBoundary(active: ActiveRun): void {
     const { storedRunScope, requestContext } = active;
     if (!storedRunScope || !requestContext) return;
+    storedRunScope.onPauseCommitted = () => {
+      requestContext.set(LEG_OUTCOME_CONTEXT_KEY, 'paused');
+    };
     storedRunScope.onPauseBoundary = (lifecycle) => {
       const controller = active.run?.abortController;
       if (!controller || controller.signal.aborted) return;
       if (!active.lifecycle || active.lifecycle.revision < lifecycle.revision)
         active.lifecycle = lifecycle;
-      requestContext.set(LEG_OUTCOME_CONTEXT_KEY, 'paused');
       storedRunScope.pauseAbortRevision = lifecycle.revision;
       controller.abort(pauseLegAbortReason());
     };

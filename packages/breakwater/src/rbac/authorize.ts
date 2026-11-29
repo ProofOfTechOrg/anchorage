@@ -2,6 +2,7 @@
 
 import type { RequestContext } from '@mastra/core/request-context';
 
+import { agentDecisionReason } from '../agent-decision.js';
 import {
   type AuditLogger,
   agentAuditDetail,
@@ -65,46 +66,52 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   try {
     fields = actorFieldsOf(options.resolveActor());
   } catch {
+    const code = 'RBAC_ACTOR_LOOKUP_FAILED';
     options.audit?.record({
       actor: null,
       action: 'agent.input.authorize',
       resource: options.resource,
       decision: 'error',
+      decisionCode: code,
       reason: ACTOR_LOOKUP_FAILED,
       detail: agentAuditDetail(options.requestContext),
     });
-    options.deny(ACTOR_LOOKUP_FAILED);
+    options.deny(agentDecisionReason(code));
   }
   const id = fields?.id;
   const role = fields?.role;
   const declaredKind = fields?.kind;
   if (typeof id !== 'string' || id.trim() === '' || typeof role !== 'string') {
+    const code = 'RBAC_ACTOR_MISSING';
     const reason = "no actor in request context (key 'breakwater.actor')";
     options.audit?.record({
       actor: null,
       action: 'agent.input.authorize',
       resource: options.resource,
       decision: 'denied',
+      decisionCode: code,
       reason,
       detail: agentAuditDetail(options.requestContext),
     });
-    options.deny(reason);
+    options.deny(agentDecisionReason(code));
   }
   // Kind before role, and fail closed on an UNDECLARED kind: a host that has not
   // thought about automation must not have its human role allowlist quietly
   // answer a question about a scheduled job. An undeclared kind is not echoed,
   // since it can be any value a custom lookup returns.
   if (!isDeclaredKind(declaredKind)) {
+    const code = 'RBAC_PRINCIPAL_KIND_UNDECLARED';
     const reason = 'principal kind is not declared';
     options.audit?.record({
       actor: null,
       action: 'agent.input.authorize',
       resource: options.resource,
       decision: 'denied',
+      decisionCode: code,
       reason,
       detail: agentAuditDetail(options.requestContext),
     });
-    options.deny(reason);
+    options.deny(agentDecisionReason(code));
   }
   const actor: Actor = {
     id,
@@ -114,16 +121,18 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   const allowedKinds = options.allowedPrincipalKinds;
   const kind = declaredKind ?? 'human';
   if (!allowedKinds.includes(kind)) {
+    const code = 'RBAC_PRINCIPAL_KIND_DENIED';
     const reason = `principal kind '${kind}' is not in allowed kinds [${allowedKinds.join(', ')}]`;
     options.audit?.record({
       actor,
       action: 'agent.input.authorize',
       resource: options.resource,
       decision: 'denied',
+      decisionCode: code,
       reason,
       detail: agentAuditDetail(options.requestContext),
     });
-    options.deny(reason);
+    options.deny(agentDecisionReason(code));
   }
   // Roles describe human authority, so they are authoritative only for humans.
   // An automated principal carries a role solely because `Actor.role` is
@@ -132,16 +141,18 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   // thereby admitting real humans holding it. The kind allowlist above is the
   // whole gate for automation, and it is opt-in.
   if (kind === 'human' && !options.allowedRoles.includes(actor.role)) {
+    const code = 'RBAC_ROLE_DENIED';
     const reason = `role '${actor.role}' is not in allowed roles [${options.allowedRoles.join(', ')}]`;
     options.audit?.record({
       actor,
       action: 'agent.input.authorize',
       resource: options.resource,
       decision: 'denied',
+      decisionCode: code,
       reason,
       detail: agentAuditDetail(options.requestContext),
     });
-    options.deny(reason);
+    options.deny(agentDecisionReason(code));
   }
   options.audit?.record({
     actor,
