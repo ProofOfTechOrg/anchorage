@@ -52,13 +52,15 @@ export interface GuardedObjectOutput<T> {
 /** Events for the final value or a failed structured call. */
 export type GuardedObjectStreamPart<T> =
   | { type: 'object-result'; object: T }
-  | { type: 'finish' }
-  | { type: 'error'; error: { code: string } };
+  | { type: 'finish'; usage?: GuardedObjectUsage }
+  | { type: 'error'; error: { code: string }; usage?: GuardedObjectUsage };
 
-/** Two ways to receive the result of the same guarded structured call. */
+/** Result of a guarded structured stream call. */
 export interface GuardedObjectStream<T> {
   object: Promise<T>;
   fullStream: ReadableStream<GuardedObjectStreamPart<T>>;
+  /** Resolves to reported token counts across attempts, including on failure. */
+  usage: Promise<GuardedObjectUsage | undefined>;
 }
 
 /** A policy denied the validated value. */
@@ -528,17 +530,20 @@ interface StructuredCall {
   audit: AuditLogger;
 }
 
-export async function generateGuardedObject({
-  messages,
-  options: { requestContext, memory, abortSignal },
-  schema,
-  bounds,
-  actor,
-  agent,
-  resolveModel,
-  policy,
-  audit,
-}: StructuredCall): Promise<GuardedObjectOutput<unknown>> {
+export async function generateGuardedObject(
+  {
+    messages,
+    options: { requestContext, memory, abortSignal },
+    schema,
+    bounds,
+    actor,
+    agent,
+    resolveModel,
+    policy,
+    audit,
+  }: StructuredCall,
+  onTotalUsage?: (usage: GuardedObjectUsage) => void,
+): Promise<GuardedObjectOutput<unknown>> {
   abortSignal?.throwIfAborted();
   const { jsonSchema, snapshot, propertyNames } = compileSchema(schema, bounds);
   const original = textMessages(messages);
@@ -736,13 +741,22 @@ export async function generateGuardedObject({
     );
     if (error instanceof Error) failure.name = error.name;
     throw Object.assign(failure, { usage });
+  } finally {
+    if (usage !== undefined) onTotalUsage?.(usage);
   }
 }
 
 export function streamGuardedObject(
   call: StructuredCall,
 ): GuardedObjectStream<unknown> {
-  const object = generateGuardedObject(call).then((result) => result.object);
+  let totalUsage: GuardedObjectUsage | undefined;
+  const object = generateGuardedObject(call, (usage) => {
+    totalUsage = { ...usage };
+  }).then((result) => result.object);
+  const readUsage = () => totalUsage;
+  const usage = object.then(readUsage, readUsage);
+  const usageDetail = () =>
+    totalUsage === undefined ? {} : { usage: { ...totalUsage } };
   let cancelled = false;
   const fullStream = new ReadableStream<GuardedObjectStreamPart<unknown>>({
     start(controller) {
@@ -754,7 +768,7 @@ export function streamGuardedObject(
             type: 'object-result',
             object: structuredClone(value),
           });
-          controller.enqueue({ type: 'finish' });
+          controller.enqueue({ type: 'finish', ...usageDetail() });
           controller.close();
         },
         (error: unknown) => {
@@ -765,7 +779,11 @@ export function streamGuardedObject(
           } else if (error instanceof GuardedStructuredOutputInvalidError) {
             code = 'STRUCTURED_OUTPUT_INVALID';
           }
-          controller.enqueue({ type: 'error', error: { code } });
+          controller.enqueue({
+            type: 'error',
+            error: { code },
+            ...usageDetail(),
+          });
           controller.close();
         },
       );
@@ -774,7 +792,7 @@ export function streamGuardedObject(
       cancelled = true;
     },
   });
-  return { object, fullStream };
+  return { object, fullStream, usage };
 }
 
 async function saveExchange(

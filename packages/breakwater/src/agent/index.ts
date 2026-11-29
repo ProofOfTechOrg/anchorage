@@ -529,7 +529,12 @@ export interface GuardedAgentHandle {
     options: GuardedAgentCallOptions,
   ): Promise<FullOutput<undefined> | GuardedObjectOutput<unknown>>;
 
-  /** Stream the final policy-approved value using the supplied schema. */
+  /**
+   * Stream the final policy-approved value using the supplied schema.
+   * Cancelling `fullStream` stops event delivery while the model call continues
+   * and an approved result still triggers any requested memory save and the
+   * `allowed` audit event.
+   */
   stream<T>(
     messages: MessageListInput,
     options: GuardedAgentCallOptions<T> & {

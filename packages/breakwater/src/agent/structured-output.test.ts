@@ -115,17 +115,21 @@ describe('guarded structured output', () => {
       structuredOutput: { schema },
       memory: binding,
     };
+    const summedUsage = { inputTokens: 8, outputTokens: 6, totalTokens: 14 };
     let result: Promise<unknown>;
     if (method === 'generate') {
       result = agent.generate('question', options);
     } else {
       const { fullStream, object } = await agent.stream('question', options);
       expect(await collectParts(fullStream)).toEqual([
-        { type: 'error', error: { code: 'STRUCTURED_OUTPUT_REFUSED' } },
+        {
+          type: 'error',
+          error: { code: 'STRUCTURED_OUTPUT_REFUSED' },
+          usage: summedUsage,
+        },
       ]);
       result = object;
     }
-    const summedUsage = { inputTokens: 8, outputTokens: 6, totalTokens: 14 };
     await expect(result).rejects.toBeInstanceOf(
       GuardedStructuredOutputRefusedError,
     );
@@ -581,6 +585,45 @@ describe('guarded structured output', () => {
 });
 
 describe('guarded structured stream', () => {
+  it('reports usage across an allowed stream and its repair', async () => {
+    const { agent, requestContext } = fixture([
+      '{"answer":4}',
+      '{"answer":"approved"}',
+    ]);
+    const stream = await agent.stream('question', {
+      requestContext,
+      structuredOutput: { schema },
+    });
+
+    const summedUsage = { inputTokens: 8, outputTokens: 6, totalTokens: 14 };
+    await expect(stream.usage).resolves.toEqual(summedUsage);
+    expect(await collectParts(stream.fullStream)).toEqual([
+      { type: 'object-result', object: { answer: 'approved' } },
+      { type: 'finish', usage: summedUsage },
+    ]);
+  });
+
+  it('reports usage spent before a stream refusal', async () => {
+    const { agent, requestContext } = fixture(['{"answer":"refused"}'], {
+      policies: [
+        denyPatterns(['refused'], { phases: ['output'], channels: ['answer'] }),
+      ],
+    });
+    const stream = await agent.stream('question', {
+      requestContext,
+      structuredOutput: { schema },
+    });
+
+    await expect(stream.usage).resolves.toEqual(usage);
+    expect(await collectParts(stream.fullStream)).toEqual([
+      {
+        type: 'error',
+        error: { code: 'STRUCTURED_OUTPUT_REFUSED' },
+        usage,
+      },
+    ]);
+  });
+
   it('saves one approved exchange before releasing either result surface', async () => {
     const snapshot = '{"answer":"approved-stream-value"}';
     const memory = new MockMemory();
@@ -631,7 +674,7 @@ describe('guarded structured stream', () => {
     });
     expect(await reader.read()).toEqual({
       done: false,
-      value: { type: 'finish' },
+      value: { type: 'finish', usage },
     });
     expect((await reader.read()).done).toBe(true);
     expect(order[0]).toBe('saved');
@@ -662,7 +705,7 @@ describe('guarded structured stream', () => {
     });
 
     expect(await collectParts(fullStream)).toEqual([
-      { type: 'error', error: { code: 'STRUCTURED_OUTPUT_INVALID' } },
+      { type: 'error', error: { code: 'STRUCTURED_OUTPUT_INVALID' }, usage },
     ]);
     await expect(object).rejects.toBeInstanceOf(
       GuardedStructuredOutputInvalidError,

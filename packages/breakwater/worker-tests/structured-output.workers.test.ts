@@ -57,7 +57,10 @@ it('streams and saves the approved structured value in workerd', async () => {
   for await (const part of fullStream) parts.push(part);
   expect(parts).toEqual([
     { type: 'object-result', object: { answer: 'worker result' } },
-    { type: 'finish' },
+    {
+      type: 'finish',
+      usage: { inputTokens: 4, outputTokens: 3, totalTokens: 7 },
+    },
   ]);
   await expect(object).resolves.toEqual({ answer: 'worker result' });
   const saved = await memory.recall({ threadId: 'thread-1' });

@@ -164,7 +164,9 @@ Breakwater authorizes the call and evaluates the input before calling the model 
 
 When the provider reports token counts, `generate()` results and execution errors from either method include `usage` summed across attempts. The structured audit event records the schema digest and any reported token counts. It includes the object digest after policy approval.
 
-On `stream()`, await `object` for the approved value or read `fullStream` for one `object-result` event followed by `finish`. Both wait for any requested memory save. Once you have the stream, an execution failure rejects `object` and emits one coded `error` event on `fullStream`. Use `abortSignal` to cancel the call.
+On `stream()`, await `object` for the approved value or read `fullStream` for one `object-result` event followed by `finish`. Both wait for any requested memory save. Once you have the stream, an execution failure rejects `object` and emits one coded `error` event on `fullStream`. Await `usage` for token counts summed across attempts, or read them from the `finish` or `error` event when available.
+
+Use `abortSignal` to cancel the call. Cancelling `fullStream` stops event delivery while the model call continues and an approved result still triggers any requested memory save and the `allowed` audit event.
 
 | Construction option | Default | Ceiling |
 | --- | ---: | ---: |
