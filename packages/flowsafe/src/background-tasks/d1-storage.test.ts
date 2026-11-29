@@ -91,6 +91,7 @@ async function queuedInitial(withIntent = true) {
 }
 
 describe('initial terminalization in the real background queue', () => {
+  const snapshotInsert = /\bINSERT INTO "mastra_workflow_snapshot"/i;
   const callerFields = [
     'request.expected',
     'request.execution',
@@ -150,7 +151,7 @@ describe('initial terminalization in the real background queue', () => {
     callerFields,
   )('preserves the first %s getter fault before the held queue is released', async (field) => {
     const h = await queuedInitial();
-    const barrier = holdStatement(h, /^INSERT INTO/i);
+    const barrier = holdStatement(h, snapshotInsert);
     const inflight: Promise<unknown>[] = [];
     try {
       const holder = h.workflows.persistWorkflowSnapshot({
@@ -211,7 +212,7 @@ describe('initial terminalization in the real background queue', () => {
 
   it('keeps changed pending bytes after a held partial writer instead of refreshing repair', async () => {
     const h = await queuedInitial();
-    const barrier = holdStatement(h, /^INSERT INTO/i);
+    const barrier = holdStatement(h, snapshotInsert);
     const inflight: Promise<unknown>[] = [];
     try {
       const holder = h.workflows.updateWorkflowState({
@@ -379,7 +380,7 @@ describe('initial terminalization in the real background queue', () => {
         vi.spyOn(statement, 'bind').mockImplementation((...values) => {
           const bound = bind(...values);
           if (sql.startsWith('UPDATE "')) casValues.push(values);
-          if (/^INSERT INTO/i.test(sql) && holdNext) {
+          if (snapshotInsert.test(sql) && holdNext) {
             holdNext = false;
             const all = bound.all.bind(bound);
             vi.spyOn(bound, 'all').mockImplementation(async () => {
@@ -526,7 +527,7 @@ describe('initial terminalization in the real background queue', () => {
       const bind = statement.bind.bind(statement);
       vi.spyOn(statement, 'bind').mockImplementation((...values) => {
         const bound = bind(...values);
-        if (/^INSERT INTO/i.test(sql) && holdNext) {
+        if (snapshotInsert.test(sql) && holdNext) {
           holdNext = false;
           const all = bound.all.bind(bound);
           vi.spyOn(bound, 'all').mockImplementation(async () => {

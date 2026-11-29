@@ -856,7 +856,7 @@ async function persistPausedSnapshot(
           AND ${lifecycleSql('snapshot', 'pause.honoringAt')} IS NOT NULL
           AND ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
           AND ${lifecycleSql('snapshot', 'transitionIntent')} IS NULL
-          AND ${lifecycleSql('snapshot', 'revision')} = json(?6)
+          AND ${lifecycleSql('snapshot', 'revision')} = ?6
         ELSE 0 END
     RETURNING workflow_name
   `)
@@ -866,7 +866,7 @@ async function persistPausedSnapshot(
         row.snapshot,
         String(now),
         row.updatedAt,
-        String(revision),
+        revision,
       )
       .all(),
   );
