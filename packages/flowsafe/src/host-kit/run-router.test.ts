@@ -2270,6 +2270,26 @@ describe('createRunRouter — idempotent start', () => {
     expect(persisted).toEqual(winningBody);
   });
 
+  it('refuses an aborted keyed request before reserving or starting its run', async () => {
+    const { handle, store, executions } = keyedHarness();
+    const controller = new AbortController();
+    const request = new Request(
+      req('/runs', {
+        body: { workflowId: 'open-flow', idempotencyKey: 'key-1' },
+      }),
+      { signal: controller.signal },
+    );
+    controller.abort();
+
+    const response = await handle(request);
+    expect(response?.status).toBe(503);
+    expect(await response?.json()).toMatchObject({
+      reason: { code: 'IDEMPOTENT_START_ABORTED' },
+    });
+    expect(await store.read('key-1')).toBeUndefined();
+    expect(executions).toEqual([]);
+  });
+
   it('refuses a key on a host that wired no reservation store', async () => {
     // #given the typed opt-out — the default in this file
     const { handle } = makeHarness();

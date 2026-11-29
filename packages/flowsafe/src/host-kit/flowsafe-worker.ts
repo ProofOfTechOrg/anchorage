@@ -51,16 +51,20 @@ import type {
 import {
   admitsDrainableExecution,
   assertExecutionFenceState,
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   DEPLOYMENT_IDENTITY_HEADER,
   DeploymentIdentityError,
   DeploymentInventory,
   DoStatusError,
   deploymentIdentityHeaders,
+  ExecutionFencedError,
   ensureDeploymentIdentityBindings,
   executionFenceFor,
   executionFenceReadingPayload,
   InvalidInventoryRequestError,
+  isExecutionFenceRefusal,
   isInventoryCategory,
+  purgeAbandonedStartReservations,
   purgeExpiredBackgroundTasks,
   purgeExpiredNotifications,
   purgeExpiredScheduleTriggers,
@@ -70,6 +74,7 @@ import {
   START_IDEMPOTENCY_TABLE,
   startIdempotencyFor,
   sweepExpiredRunDeadlines,
+  UNBOUND_RESERVATION_EXPIRY_MS,
   verifyDurableObjectDeploymentIdentity,
   verifyDurableObjectDeploymentRequest,
 } from '../do-runner/index.js';
@@ -1281,6 +1286,110 @@ async function inventoryAdminResponse<Env extends FlowsafeWorkerEnv>(
   }
 }
 
+const SETTLE_UNPROGRESSABLE_PATH = '/admin/settle-unprogressable';
+const SETTLE_UNPROGRESSABLE_SURFACE = 'unprogressable settlement';
+
+async function settleStartReservations(
+  env: FlowsafeWorkerEnv,
+  tablePrefix: string | undefined,
+  options: { olderThanMs: number; key?: string; principal?: string },
+): Promise<number> {
+  const store = startIdempotencyForEnv(env);
+  const fence = executionFenceForEnv(env);
+  const abandoned = await store.abandonUnboundReservations({
+    ...options,
+    fence,
+  });
+  await store.settleOrphanedBoundReservations({
+    fence,
+    tablePrefix,
+    olderThanMs: Math.max(
+      options.olderThanMs,
+      BOUND_RESERVATION_SETTLEMENT_AGE_MS,
+    ),
+  });
+  return abandoned;
+}
+
+async function settlementAdminResponse<Env extends FlowsafeWorkerEnv>(
+  request: Request,
+  env: Env,
+  tablePrefix: string | undefined,
+  remoteStepExpiryTick: FlowsafeWorkerConfig<Env>['remoteStepExpiryTick'],
+): Promise<Response | null> {
+  if (new URL(request.url).pathname !== SETTLE_UNPROGRESSABLE_PATH) return null;
+  if (request.method !== 'POST')
+    return json({ error: 'method not allowed' }, 405);
+  const gate = await authorizeAdminCredential(request, env, {
+    surface: SETTLE_UNPROGRESSABLE_SURFACE,
+    delegateCapability: false,
+  });
+  if (!gate.authorized) return gate.response;
+
+  const raw = await readBoundedBody(request, 4_096);
+  if (!raw.ok)
+    return json(
+      { error: 'a JSON object body is required' },
+      raw.reason === 'payload-too-large' ? 413 : 400,
+    );
+  let parsed: unknown;
+  try {
+    parsed = raw.text === '' ? {} : JSON.parse(raw.text);
+  } catch {
+    return json({ error: 'a JSON object body is required' }, 400);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+    return json({ error: 'a JSON object body is required' }, 400);
+  const { olderThanMs = UNBOUND_RESERVATION_EXPIRY_MS, key } = parsed as {
+    olderThanMs?: unknown;
+    key?: unknown;
+  };
+  if (
+    typeof olderThanMs !== 'number' ||
+    !Number.isSafeInteger(olderThanMs) ||
+    olderThanMs < UNBOUND_RESERVATION_EXPIRY_MS
+  )
+    return json(
+      {
+        error: `olderThanMs must be a safe integer of at least ${UNBOUND_RESERVATION_EXPIRY_MS}`,
+      },
+      400,
+    );
+  if (key !== undefined && !isPathSafeId(key))
+    return json({ error: 'key must be a URL-path-safe identifier' }, 400);
+
+  try {
+    const fence = executionFenceForEnv(env);
+    const reading = await fence.read();
+    if (!admitsDrainableExecution(reading))
+      throw new ExecutionFencedError(reading.state);
+    const abandoned = await settleStartReservations(env, tablePrefix, {
+      olderThanMs,
+      key,
+      principal: SETTLE_UNPROGRESSABLE_SURFACE,
+    });
+    if (!remoteStepExpiryTick) return json({ abandoned });
+
+    const after = await fence.read();
+    if (!admitsDrainableExecution(after))
+      throw new ExecutionFencedError(after.state);
+    return json({ abandoned, remoteSteps: await remoteStepExpiryTick(env)() });
+  } catch (error) {
+    if (
+      isExecutionFenceRefusal(error) ||
+      (error instanceof DoStatusError && isRefusalStatus(error.status))
+    )
+      return json(refusalBody(error.message, error.reason), error.status);
+    console.error(
+      JSON.stringify({
+        type: 'unprogressable-settlement-admin-error',
+        reason: hostErrorText(error, true),
+      }),
+    );
+    return json({ error: 'unprogressable settlement failed' }, 500);
+  }
+}
+
 export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
   config: FlowsafeWorkerConfig<Env>,
 ): FlowsafeWorker<Env> {
@@ -1379,6 +1488,44 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         }),
       );
     };
+    let abandonedStartReservations: number | undefined;
+    try {
+      abandonedStartReservations = await settleStartReservations(
+        env,
+        storageTablePrefix,
+        {
+          olderThanMs: UNBOUND_RESERVATION_EXPIRY_MS,
+        },
+      );
+    } catch (error) {
+      if (isExecutionFenceRefusal(error)) {
+        console.log(
+          JSON.stringify({
+            type: 'maintenance-idle',
+            surface: 'start-reservation-abandon',
+            trigger,
+            reason: error.reason,
+          }),
+        );
+      } else recordFailure('start-reservation-abandon', error);
+    }
+    const dayMs = 24 * 60 * 60 * 1_000;
+    const ttlMs =
+      numberVar(env.RUN_RETENTION_DAYS, 30, 'RUN_RETENTION_DAYS', {
+        allowZero: true,
+      }) * dayMs;
+    const startIdempotencyTtlMs =
+      env.START_IDEMPOTENCY_RETENTION_DAYS === undefined
+        ? undefined
+        : numberVar(
+            env.START_IDEMPOTENCY_RETENTION_DAYS,
+            30,
+            'START_IDEMPOTENCY_RETENTION_DAYS',
+            {
+              allowZero: true,
+            },
+          ) * dayMs;
+    const now = Date.now();
     let purged: number | undefined;
     try {
       const advanceCursor = context.advanceRetentionCursor;
@@ -1409,37 +1556,28 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
       purged = await purgeExpiredWorkflowRuns(retentionDb, {
         cursor,
         advanceCursor,
-        // allowZero: RUN_RETENTION_DAYS=0 means "purge terminal runs now".
-        ttlMs:
-          numberVar(env.RUN_RETENTION_DAYS, 30, 'RUN_RETENTION_DAYS', {
-            allowZero: true,
-          }) *
-          24 *
-          60 *
-          60 *
-          1000,
+        ttlMs,
+        now: () => now,
         artifactStore,
         tablePrefix: storageTablePrefix,
         resourceOwnerTable: RESOURCE_OWNERSHIP_TABLE,
         startIdempotencyTable: START_IDEMPOTENCY_TABLE,
-        ...(env.START_IDEMPOTENCY_RETENTION_DAYS === undefined
-          ? {}
-          : {
-              startIdempotencyTtlMs:
-                numberVar(
-                  env.START_IDEMPOTENCY_RETENTION_DAYS,
-                  30,
-                  'START_IDEMPOTENCY_RETENTION_DAYS',
-                  { allowZero: true },
-                ) *
-                24 *
-                60 *
-                60 *
-                1000,
-            }),
+        startIdempotencyTtlMs,
       });
     } catch (error) {
       recordFailure('retention-purge', error);
+    }
+    let abandonedStartReservationsPurged: number | undefined;
+    try {
+      abandonedStartReservationsPurged = await purgeAbandonedStartReservations(
+        env.DB,
+        {
+          table: START_IDEMPOTENCY_TABLE,
+          keyCutoff: now - Math.max(ttlMs, startIdempotencyTtlMs ?? ttlMs),
+        },
+      );
+    } catch (error) {
+      recordFailure('start-reservation-abandoned-purge', error);
     }
     const approvalPurge = await runApprovalRetentionPurge({
       store: approvalStoreFactoryFor(env.DB, storageTablePrefix).store(),
@@ -1548,6 +1686,8 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         trigger,
         purged,
         approvalsPurged,
+        abandonedStartReservations,
+        abandonedStartReservationsPurged,
         threadsPurged,
         threadMessagesPurged,
         backgroundTasksCompletedPurged: backgroundTasksPurged?.completed,
@@ -1697,6 +1837,14 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           storageTablePrefix,
         );
         if (inventoryAdmin) return inventoryAdmin;
+
+        const settlementAdmin = await settlementAdminResponse(
+          request,
+          env,
+          storageTablePrefix,
+          config.remoteStepExpiryTick,
+        );
+        if (settlementAdmin) return settlementAdmin;
 
         const waitUntil = (promise: Promise<unknown>): void =>
           ctx.waitUntil(promise);

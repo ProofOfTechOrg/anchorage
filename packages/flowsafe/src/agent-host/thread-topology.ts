@@ -109,6 +109,7 @@ export interface AgentThreadStartInput {
    * rather than succeed, but a tenant-reachable key would still be a probe.)
    */
   idempotencyKey?: string;
+  signal?: AbortSignal;
 }
 
 /**
@@ -927,6 +928,7 @@ export function createAgentThreadTopology<Id>(
         },
         options.executionFence,
         mutationEpoch,
+        { signal: input.signal },
       );
       if (decision.kind === 'replay') return decision.persisted;
       // The RESERVATION's thread and run, not this call's: on a re-claim of a

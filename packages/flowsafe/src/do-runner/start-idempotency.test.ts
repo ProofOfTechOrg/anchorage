@@ -25,11 +25,13 @@ import { ExecutionFenceStore } from './execution-fence.js';
 import {
   beginIdempotentStart,
   decodeStartReservationAdmissionResult,
+  IdempotentStartAbortedError,
   IdempotentStartAlreadySettledError,
   IdempotentStartPendingError,
   type IdempotentStartSurface,
   IdempotentStartUnresolvableError,
   InvalidStartIdempotencyRequestError,
+  isAbandonedReservation,
   isStartReservationRefusal,
   requireStartIdempotency,
   START_IDEMPOTENCY_DDL,
@@ -2707,6 +2709,330 @@ async function settleObserved(store: StartIdempotencyStore, key: string) {
   await store.associateReservation(row, execution);
   return store.settleExecution(execution);
 }
+
+describe('expired start reservations', () => {
+  it.each([
+    'reserve',
+    'new claim',
+    'existing claim',
+  ] as const)('refuses an abort during %s and leaves the key available for retry', async (stage) => {
+    const { store } = harness();
+    const controller = new AbortController();
+    const request = workflowRequest('key', 'original-run');
+    if (stage === 'existing claim') await store.reserve(request);
+    if (stage === 'reserve') {
+      const reserve = store.reserve.bind(store);
+      vi.spyOn(store, 'reserve').mockImplementationOnce(async (value) => {
+        const result = await reserve(value);
+        controller.abort();
+        return result;
+      });
+    } else {
+      const claim = store.claimReservation.bind(store);
+      vi.spyOn(store, 'claimReservation').mockImplementationOnce(
+        async (row) => {
+          const result = await claim(row);
+          controller.abort();
+          return result;
+        },
+      );
+    }
+
+    const refusal = await beginIdempotentStart(
+      store,
+      request,
+      EMPTY_SURFACE,
+      undefined,
+      undefined,
+      { signal: controller.signal },
+    ).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(IdempotentStartAbortedError);
+    expect(isStartReservationRefusal(refusal)).toBe(true);
+    expect(refusal).toMatchObject({
+      status: 503,
+      reason: { code: 'IDEMPOTENT_START_ABORTED' },
+    });
+    expect(await store.read('key')).toMatchObject({
+      state: 'reserved',
+      binding: { kind: 'unbound' },
+    });
+    await expect(
+      beginIdempotentStart(
+        store,
+        workflowRequest('key', 'retry-run'),
+        EMPTY_SURFACE,
+      ),
+    ).resolves.toMatchObject({
+      kind: 'start',
+      reservation: { runId: 'original-run', state: 'started' },
+    });
+  });
+
+  it.each([
+    'expired',
+    'abandoned',
+  ] as const)('revives a non-live %s claim at its original run id', async (shape) => {
+    let clock = 1_000;
+    const { binding, store } = harness(() => clock);
+    const request = workflowRequest('key', 'original-run');
+    const first = await beginIdempotentStart(store, request, EMPTY_SURFACE);
+    clock = first.reservation.updatedAt + 299_999;
+    await expect(
+      beginIdempotentStart(store, request, EMPTY_SURFACE),
+    ).rejects.toBeInstanceOf(IdempotentStartUnresolvableError);
+    clock += 1;
+    if (shape === 'abandoned') {
+      const fence = new ExecutionFenceStore(binding);
+      await fence.seed('open');
+      await store.abandonUnboundReservations({ olderThanMs: 300_000, fence });
+    }
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const abandoned = await store.readForAdmission('key');
+      if (!abandoned) throw new Error('missing reservation');
+      expect(isAbandonedReservation(abandoned)).toBe(shape === 'abandoned');
+      await expect(
+        beginIdempotentStart(
+          store,
+          workflowRequest('key', 'retry-run'),
+          EMPTY_SURFACE,
+        ),
+      ).resolves.toMatchObject({
+        kind: 'start',
+        reservation: {
+          runId: 'original-run',
+          state: 'started',
+          abandoned: false,
+        },
+      });
+      await expect(
+        store.bindPreparedStart(
+          first.reservation,
+          executionFor(first.reservation),
+        ),
+      ).rejects.toBeInstanceOf(RunAdmissionConflictError);
+      expect(log).toHaveBeenCalledOnce();
+      expect(JSON.parse(log.mock.calls[0]?.[0])).toMatchObject({
+        type: 'start-reservation-revived',
+        key: 'key',
+        runId: 'original-run',
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('abandons aged unbound rows through a drain and leaves bound and fresh rows intact', async () => {
+    let clock = 1_000;
+    const { binding, store } = harness(() => clock);
+    const fence = new ExecutionFenceStore(binding);
+    await fence.seed('open');
+    for (const key of ['reserved', 'started', 'bound']) {
+      await store.reserve(workflowRequest(key, key));
+    }
+    await claimObserved(store, 'started');
+    const bound = await claimObserved(store, 'bound');
+    await store.bindPreparedStart(bound, executionFor(bound));
+    clock = 301_001;
+    await store.reserve(workflowRequest('fresh', 'fresh'));
+    const options = { olderThanMs: 300_000, fence };
+    await expect(
+      store.abandonUnboundReservations({ ...options, olderThanMs: 299_999 }),
+    ).rejects.toBeInstanceOf(TypeError);
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    await expect(
+      store.abandonUnboundReservations(options),
+    ).rejects.toMatchObject({
+      status: 503,
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await store.read('started')).toMatchObject({ state: 'started' });
+    await fence.transition({ expected: 'migration-locked', next: 'open' });
+    await fence.transition({ expected: 'open', next: 'draining' });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await expect(store.abandonUnboundReservations(options)).resolves.toBe(2);
+      await expect(store.abandonUnboundReservations(options)).resolves.toBe(0);
+      for (const key of ['reserved', 'started']) {
+        expect(await store.read(key)).toMatchObject({
+          state: 'terminal',
+          updatedAt: clock,
+          abandoned: true,
+        });
+      }
+      expect(await store.read('bound')).toMatchObject({
+        state: 'started',
+        binding: { kind: 'bound' },
+      });
+      expect(await store.read('fresh')).toMatchObject({ state: 'reserved' });
+      expect(log.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'start-reservation-abandoned',
+            key: 'reserved',
+            ageMs: 300_001,
+            principal: 'maintenance',
+          }),
+          expect.objectContaining({
+            type: 'start-reservation-abandoned',
+            key: 'started',
+            ageMs: 300_000,
+            principal: 'maintenance',
+          }),
+        ]),
+      );
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('leaves eligible rows untouched when the fence locks before the settlement write', async () => {
+    const h = harness();
+    await h.store.reserve(workflowRequest('key', 'run'));
+    const controlFence = new ExecutionFenceStore(h.binding);
+    await controlFence.seed('draining');
+    const binding = interceptReservations(h.binding, async (sql, execute) => {
+      if (/\bUPDATE flowsafe_start_idempotency\b/.test(sql))
+        await controlFence.transition({
+          expected: 'draining',
+          next: 'migration-locked',
+        });
+      return execute();
+    });
+    const reserveStore = new StartIdempotencyStore(binding, {
+      now: () => 301_000,
+    });
+    const fence = new ExecutionFenceStore(binding);
+    await expect(
+      reserveStore.abandonUnboundReservations({ olderThanMs: 300_000, fence }),
+    ).rejects.toMatchObject({
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await h.store.read('key')).toMatchObject({ state: 'reserved' });
+  });
+
+  it.each([
+    'missing',
+    'stage-two',
+  ] as const)('skips settlement SQL on a %s reservation table', async (schema) => {
+    const h = schema === 'missing' ? harness() : schemaHarness(2);
+    const queries: string[] = [];
+    const binding = interceptReservations(h.binding, async (sql, execute) => {
+      queries.push(sql);
+      return execute();
+    });
+    const store = new StartIdempotencyStore(binding);
+    const fence = new ExecutionFenceStore(binding);
+    await expect(
+      store.abandonUnboundReservations({ olderThanMs: 300_000, fence }),
+    ).resolves.toBe(0);
+    await expect(
+      store.settleOrphanedBoundReservations({ olderThanMs: 900_000, fence }),
+    ).resolves.toBe(0);
+    expect(queries.some((sql) => /\bUPDATE\b/i.test(sql))).toBe(false);
+  });
+
+  it('settles aged terminal and absent D1 runs without settling live or differently bound runs', async () => {
+    let clock = 1_000;
+    const { binding, sqlite, store } = harness(() => clock);
+    const fence = new ExecutionFenceStore(binding);
+    await fence.seed('open');
+    sqlite.exec(`CREATE TABLE mastra_workflow_snapshot (
+      workflow_name TEXT, run_id TEXT, snapshot TEXT, PRIMARY KEY(workflow_name, run_id)
+    )`);
+    const keys = [
+      'terminal',
+      'absent',
+      'live',
+      'unreadable',
+      'different-prefix',
+      'non-d1',
+      'fresh',
+    ] as const;
+    for (const key of keys) {
+      if (key === 'fresh') clock += 1;
+      const { reservation } = await store.reserve(workflowRequest(key, key));
+      const claim = await store.claimReservation(reservation);
+      if (!claim) throw new Error('missing fixture claim');
+      await store.bindPreparedStart(claim, {
+        ...executionFor(claim),
+        tablePrefix:
+          key === 'different-prefix' ? 'other_' : key === 'non-d1' ? null : '',
+      });
+    }
+    const insert = sqlite.prepare(
+      'INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)',
+    );
+    insert.run('payout', 'terminal', '{"status":"success"}');
+    insert.run('payout', 'live', '{"status":"suspended"}');
+    insert.run('payout', 'unreadable', '{');
+    insert.run('payout', 'fresh', '{"status":"success"}');
+    clock = 901_001;
+    const options = { olderThanMs: 900_000, fence };
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    await expect(
+      store.settleOrphanedBoundReservations(options),
+    ).rejects.toMatchObject({
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await store.read('terminal')).toMatchObject({ state: 'started' });
+    await fence.transition({ expected: 'migration-locked', next: 'open' });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await expect(
+        store.settleOrphanedBoundReservations(options),
+      ).resolves.toBe(2);
+      await expect(
+        store.settleOrphanedBoundReservations(options),
+      ).resolves.toBe(0);
+      for (const key of ['terminal', 'absent']) {
+        const settled = await store.readForAdmission(key);
+        if (!settled) throw new Error('missing fixture reservation');
+        expect(settled).toMatchObject({
+          state: 'terminal',
+          updatedAt: clock,
+          abandoned: false,
+        });
+        await expect(
+          store.settleExecution(executionFor(settled)),
+        ).resolves.toBe(0);
+      }
+      for (const key of [
+        'live',
+        'unreadable',
+        'different-prefix',
+        'non-d1',
+        'fresh',
+      ]) {
+        expect(await store.read(key)).toMatchObject({ state: 'started' });
+      }
+      expect(log.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'start-reservation-orphan-settled',
+            key: 'terminal',
+            runId: 'terminal',
+            runState: 'terminal',
+            ageMs: 900_000,
+          }),
+          expect.objectContaining({
+            type: 'start-reservation-orphan-settled',
+            key: 'absent',
+            runId: 'absent',
+            runState: 'absent',
+            ageMs: 900_000,
+          }),
+        ]),
+      );
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
 
 describe('beginIdempotentStart admission against existing and new reservations', () => {
   it.each([

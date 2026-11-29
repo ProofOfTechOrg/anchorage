@@ -28,19 +28,22 @@ import {
   runExecutionIdentityFor,
 } from './run-provenance.js';
 import { RESOURCE_OWNER_TABLE } from './run-storage-tables.js';
-import { START_IDEMPOTENCY_TABLE } from './start-idempotency.js';
 import {
   admissionReservationFromRow,
   reservationFromRow,
   reservationSchemaStage,
   START_IDEMPOTENCY_COLUMNS,
+  START_IDEMPOTENCY_TABLE,
   type StartReservationSchemaStage,
+  UNBOUND_RESERVATION_SQL,
 } from './start-reservation-contract.js';
 import { validateTablePrefix } from './table-prefix.js';
 import {
   decodeRawWorkflowSnapshotResult,
   prepareRawWorkflowSnapshotRead,
   type RawWorkflowSnapshot,
+  RUN_TERMINAL_SNAPSHOT_SQL,
+  RUN_TERMINAL_STATUSES,
   type SnapshotDatabase,
   type SnapshotStatement,
   snapshotResultRows,
@@ -50,6 +53,10 @@ export { RESOURCE_OWNER_TABLE } from './run-storage-tables.js';
 export type {
   SnapshotDatabase,
   SnapshotStatement,
+} from './workflow-snapshot-row.js';
+export {
+  RUN_TERMINAL_SNAPSHOT_SQL,
+  RUN_TERMINAL_STATUSES,
 } from './workflow-snapshot-row.js';
 
 export interface D1StorageOptions {
@@ -134,39 +141,6 @@ export function createD1Storage(
     domains: { ...otherDomains, workflows },
   });
 }
-
-/** Shared with the drain inventory so cleanup and liveness use the same vocabulary. */
-export const RUN_TERMINAL_STATUSES = [
-  'success',
-  'failed',
-  'tripwire',
-  'canceled',
-  'bailed',
-  'skipped',
-  'cancelled',
-  'timed_out',
-] as const;
-
-/** Duplicate keys can disagree between SQLite and JSON.parse on terminal eligibility. */
-export const RUN_TERMINAL_SNAPSHOT_SQL = `json_type(snapshot, '$') = 'object'
-             AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'status') = 1
-             AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'requestContext') <= 1
-             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext') WHERE key COLLATE BINARY = 'flowsafe.runLifecycle') <= 1
-             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext."flowsafe.runLifecycle"') WHERE key COLLATE BINARY = 'terminal') <= 1
-             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal') WHERE key COLLATE BINARY = 'cleanupCompletedAt') <= 1
-             AND json_extract(snapshot, '$.status') IN (${RUN_TERMINAL_STATUSES.map(
-               () => '?',
-             ).join(', ')})
-             AND (
-               json_extract(snapshot, '$.status') NOT IN ('cancelled', 'timed_out')
-               OR (
-                 json_type(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') IN ('integer', 'real')
-                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') BETWEEN 0 AND 9007199254740991
-                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') = CAST(
-                   json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') AS INTEGER
-                 )
-               )
-             )`;
 
 const DEADLINE_LIVE_STATUSES = [
   'running',
@@ -1666,6 +1640,38 @@ export async function purgeExpiredWorkflowRuns(
       `purgeExpiredWorkflowRuns: artifact deletion failed (${failures.join('; ')})`,
     );
   return deleted;
+}
+
+export async function purgeAbandonedStartReservations(
+  db: SnapshotDatabase,
+  {
+    table,
+    keyCutoff,
+    limit = RETENTION_PAGE,
+  }: { table: string; keyCutoff: number; limit?: number },
+): Promise<number> {
+  const registry = retentionRegistry(table);
+  if (
+    registry === undefined ||
+    !Number.isFinite(keyCutoff) ||
+    !Number.isSafeInteger(limit) ||
+    limit <= 0
+  )
+    throw new TypeError('abandoned reservation retention options are invalid');
+
+  const stage = reservationSchemaStage(
+    await db.prepare(`PRAGMA table_xinfo("${registry}")`).all(),
+  );
+  if (stage !== 3) return 0;
+  const result = await db
+    .prepare(`DELETE FROM "${registry}"
+    WHERE key IN (
+      SELECT key FROM "${registry}" WHERE state = 'terminal' AND ${UNBOUND_RESERVATION_SQL}
+        AND updated_at < ? ORDER BY updated_at, key LIMIT ?
+    )`)
+    .bind(keyCutoff, Math.min(limit, RETENTION_PAGE))
+    .run();
+  return d1Changes(result);
 }
 
 export interface PurgeExpiredThreadsOptions {

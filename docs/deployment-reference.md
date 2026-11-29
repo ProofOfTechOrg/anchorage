@@ -155,6 +155,7 @@ The composed Worker mounts operational routes before tenant routers:
 GET  /admin/execution-fence
 POST /admin/execution-fence
 GET  /admin/inventory
+POST /admin/settle-unprogressable
 POST /admin/ensure-maintenance
 GET  /admin/maintenance-status
 ```
@@ -180,6 +181,12 @@ Additive proof-identity columns preserve an active fence's epoch, revision, rece
 Runtime, approval and signal proof gates compare the complete stored generation. The [identity-data helpers](do-runner-design.md#validate-execution-identity-data) validate representations without changing caller authority; an admin reading or validated identity alone cannot authorize execution or establish owning quiescence.
 
 `GET /admin/inventory` returns the category index. Add `?category=<category>&cursor=<cursor>&limit=<limit>` to page one category. Prove a drain only from `draining`: sweep every work category to empty twice, at least 60 seconds apart. A pending agent-inbox notification scheduled for later, or carrying no due timestamp, is work and keeps the proof open. Standing categories remain present by design, and persisted idle signals deliberately carry across the migration.
+
+`GET /admin/inventory?category=abandoned-start-reservations` lists expired and abandoned unbound reservations. Its class is `informational`, so those rows can remain during a drain proof. A bound reservation continues to count as work until it settles.
+
+Send `POST /admin/settle-unprogressable` with `MAINTENANCE_ADMIN_SECRET` as a bearer credential to run a settlement pass in `open` or `draining`. An optional JSON body accepts `{ olderThanMs?, key? }`. The age defaults to `300000` ms and must be a safe integer at least that large. The optional key limits unbound abandonment to that reservation.
+
+The pass also settles bound claims in this deployment's D1 namespace when their runs are terminal or have no stored snapshot. This applies after 15 minutes or the requested age, whichever is greater. The response contains `{ abandoned, remoteSteps? }`. `abandoned` counts unbound reservations changed by the pass, and `remoteSteps` is the result of one pass of the configured `remoteStepExpiryTick`, when present. The route returns `503` with `EXECUTION_FENCED` in `migration-locked` or `proof-only`.
 
 ### Configure the trusted caller epoch
 
@@ -329,7 +336,7 @@ TTL retention, authorized domain deletion, and deployment decommissioning are se
 | Background tasks | Terminal-state TTL |
 | Provider subscriptions | No TTL; authorized deletion or deployment decommissioning |
 | `flowsafe_execution_fence` | Singleton deployment state, epoch, requirement, revision, and private last-command receipt; no TTL. Only legacy absence reads as optional `open` |
-| `flowsafe_start_idempotency` | Terminal reservations remain for at least the run-summary horizon, then purge with run retention |
+| `flowsafe_start_idempotency` | Terminal reservations, including abandoned ones, remain for at least the run-summary horizon, then purge with run retention |
 | `flowsafe_resource_owners` | Run retention and schedule deletion release their claims. Thread and resource claims require explicit host teardown or deployment decommissioning |
 | R2 artifacts | Delete with the owning snapshot purge and deployment decommissioning |
 

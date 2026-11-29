@@ -14,6 +14,12 @@ import {
 } from './execution-admission.js';
 import { isPathSafeId } from './path-safe-id.js';
 
+export const UNBOUND_RESERVATION_EXPIRY_MS = 300_000;
+export const BOUND_RESERVATION_SETTLEMENT_AGE_MS = 900_000;
+
+export const UNBOUND_RESERVATION_SQL =
+  "start_token IS '' AND start_table_prefix IS NULL AND start_workflow_id IS NULL";
+
 export const START_RESERVATION_STATES = [
   'reserved',
   'started',
@@ -25,10 +31,7 @@ export const START_RESERVATION_STATES = [
  *
  *   reserved  the key means this runId, and nobody has started it yet
  *   started   one caller won the claim and is (or was) executing
- *   terminal  the run reached a terminal state; the key is spent
- *
- * States move forward except for an exact, unbound claim released after local
- * preflight or definitive no-insert evidence proves no execution was admitted.
+ *   terminal  a spent bound or legacy key, or an abandoned unbound key
  */
 export type StartReservationState = (typeof START_RESERVATION_STATES)[number];
 
@@ -86,6 +89,15 @@ export type StartReservationBinding =
 
 export interface StartReservationReading extends StartReservation {
   readonly binding: StartReservationBinding;
+  readonly abandoned: boolean;
+}
+
+export function isAbandonedReservation(
+  reservation: StartReservationReading,
+): boolean {
+  return (
+    reservation.state === 'terminal' && reservation.binding.kind === 'unbound'
+  );
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -96,7 +108,7 @@ function record(value: unknown): Record<string, unknown> {
 
 export function captureReservation(
   value: StartReservationReading,
-  expectedState: 'reserved' | 'started' | 'nonterminal',
+  expectedState: StartReservationState | 'nonterminal',
 ): StartReservationReading {
   const {
     key,
@@ -116,8 +128,9 @@ export function captureReservation(
   });
   if (
     record(binding).kind !== 'unbound' ||
-    (state !== 'reserved' && state !== 'started') ||
-    (expectedState !== 'nonterminal' && state !== expectedState) ||
+    (expectedState === 'nonterminal'
+      ? state !== 'reserved' && state !== 'started'
+      : state !== expectedState) ||
     !isPathSafeId(key) ||
     !isPathSafeId(runId) ||
     typeof createdAt !== 'number' ||
@@ -139,6 +152,7 @@ export function captureReservation(
     createdAt,
     updatedAt,
     binding: Object.freeze({ kind: 'unbound' as const }),
+    abandoned: state === 'terminal',
   });
 }
 
@@ -373,6 +387,7 @@ export function reservationFromRow(
   ) {
     throw new Error('start reservation row is malformed');
   }
+  const binding = reservationBinding(row, schemaStage);
   return {
     key,
     owner: { kind: ownerKind, id: ownerId },
@@ -383,7 +398,8 @@ export function reservationFromRow(
     state,
     createdAt,
     updatedAt,
-    binding: reservationBinding(row, schemaStage),
+    binding,
+    abandoned: state === 'terminal' && binding.kind === 'unbound',
   };
 }
 

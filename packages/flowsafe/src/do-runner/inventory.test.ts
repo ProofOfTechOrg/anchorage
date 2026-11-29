@@ -67,6 +67,8 @@ import {
   WORKFLOW_REMOTE_STEP_MARKER,
 } from './remote-step-journal.js';
 import {
+  beginIdempotentStart,
+  START_IDEMPOTENCY_DDL,
   START_IDEMPOTENCY_TABLE,
   StartIdempotencyStore,
 } from './start-idempotency.js';
@@ -508,6 +510,7 @@ describe('deployment drain inventory', () => {
       'schedules',
       'signal-subscriptions',
       'expired-remote-steps',
+      'abandoned-start-reservations',
     ]);
     // #then — the two states no query can see are DECLARED, not omitted.
     expect(index.unenumerable.map((entry) => entry.name)).toEqual([
@@ -633,6 +636,128 @@ describe('deployment drain inventory', () => {
         },
       ],
     });
+  });
+
+  it('excludes expired unbound claims from a drain while keeping bound starts as work', async () => {
+    let now = NOW;
+    const sqlite = openSqlite();
+    const db = sqliteUnitDatabase(sqlite);
+    const inventory = new DeploymentInventory(db, { now: () => now });
+    const store = new StartIdempotencyStore(db, { now: () => now });
+    const fence = new ExecutionFenceStore(db);
+    await fence.seed('open');
+    const request = {
+      key: 'unbound',
+      owner: { kind: 'human', id: 'operator' },
+      targetKind: 'workflow',
+      targetId: 'workflow',
+      mintRunId: () => 'unbound-run',
+    } as const;
+    const surface = {
+      persisted: async () => undefined,
+      live: async () => false,
+    };
+    const unbound = await beginIdempotentStart(store, request, surface);
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      class: 'work',
+      entries: [{ key: ['unbound'] }],
+    });
+
+    now = unbound.reservation.updatedAt + 300_000;
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      entries: [],
+    });
+    await expect(
+      inventory.read('abandoned-start-reservations'),
+    ).resolves.toMatchObject({
+      class: 'informational',
+      entries: [
+        { key: ['unbound'], detail: { state: 'started', created_at: NOW } },
+      ],
+    });
+    await expect(
+      store.abandonUnboundReservations({ olderThanMs: 300_000, fence }),
+    ).resolves.toBe(1);
+    await expect(
+      inventory.read('abandoned-start-reservations'),
+    ).resolves.toMatchObject({
+      entries: [
+        { key: ['unbound'], detail: { state: 'terminal', created_at: NOW } },
+      ],
+    });
+
+    const reserved = await store.reserve({
+      ...request,
+      key: 'bound',
+      mintRunId: () => 'bound-run',
+    });
+    const claim = await store.claimReservation(reserved.reservation);
+    if (!claim) throw new Error('missing fixture claim');
+    const execution = {
+      tablePrefix: '',
+      workflowId: 'workflow',
+      runId: 'bound-run',
+      startToken: 'generation',
+      owner: claim.owner,
+      target: { kind: 'workflow', id: 'workflow' },
+    } as const;
+    await store.bindPreparedStart(claim, execution);
+    now = claim.updatedAt + 300_000;
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      entries: [{ key: ['bound'] }],
+    });
+    await store.settleExecution(execution);
+    expect(
+      (await inventory.sweep()).filter(
+        (page) => page.class === 'work' && page.entries.length > 0,
+      ),
+    ).toEqual([]);
+    await fence.transition({ expected: 'draining', next: 'open' });
+    await expect(
+      beginIdempotentStart(
+        store,
+        { ...request, key: 'new', mintRunId: () => 'new-run' },
+        surface,
+        fence,
+      ),
+    ).resolves.toMatchObject({
+      kind: 'start',
+      reservation: { runId: 'new-run' },
+    });
+  });
+
+  it('keeps legacy and pre-stage-three reservations as drain work', async () => {
+    const sqlite = openSqlite();
+    sqlite.exec(START_IDEMPOTENCY_DDL);
+    sqlite.exec(
+      `ALTER TABLE ${START_IDEMPOTENCY_TABLE} DROP COLUMN start_workflow_id`,
+    );
+    sqlite.exec(`INSERT INTO ${START_IDEMPOTENCY_TABLE}
+      (key, owner_kind, owner_id, target_kind, target_id, run_id, state, created_at, updated_at)
+      VALUES ('legacy', 'human', 'operator', 'workflow', 'workflow', 'run', 'started', 1, 2)`);
+    const inventory = new DeploymentInventory(sqliteUnitDatabase(sqlite), {
+      now: () => NOW,
+    });
+    const expectLegacyWork = async () => {
+      await expect(inventory.read('start-reservations')).resolves.toMatchObject(
+        {
+          entries: [{ key: ['legacy'] }],
+        },
+      );
+      await expect(
+        inventory.read('abandoned-start-reservations'),
+      ).resolves.toMatchObject({
+        class: 'informational',
+        entries: [],
+      });
+    };
+    await expectLegacyWork();
+
+    sqlite.exec(
+      `ALTER TABLE ${START_IDEMPOTENCY_TABLE} ADD COLUMN start_workflow_id TEXT`,
+    );
+    await expectLegacyWork();
   });
 
   it('reads outstanding work including pending notifications due or not yet due', async () => {
