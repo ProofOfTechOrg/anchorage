@@ -343,7 +343,6 @@ const QUESTION_RECOVERY_KEY = 'flowsafe:question-recovery:v1';
 const PARENT_NOTIFY_KEY = 'flowsafe:parent-notify:v1';
 const CHILD_CASCADE_KEY = 'flowsafe:child-cascade:v1';
 const CHILD_RUN_RETRY_LIMIT_MS = 86_400_000;
-const CHILD_RUN_CALL_TIMEOUT_MS = 25_000;
 
 interface ParentNotice {
   workflowId: string;
