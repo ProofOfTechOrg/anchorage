@@ -58,12 +58,15 @@ import {
 } from '../signal-providers/index.js';
 import { NOTIFICATION_SEQUENCE_TABLE } from '../signals/notifications-d1.js';
 import { createSignalStorageDomains } from '../signals/storage.js';
+import { ChildRunLedger } from './child-run-ledger.js';
 import {
   BACKGROUND_TASK_TTL_PURGE_TABLES,
   createD1Storage,
   NOTIFICATION_TTL_PURGE_TABLES,
+  purgeExpiredWorkflowRuns,
   RESOURCE_OWNER_TABLE,
   RUN_TTL_PURGE_TABLES,
+  type RunRetentionCursor,
   SCHEDULE_TRIGGER_TTL_PURGE_TABLES,
   THREAD_STATE_TTL_PURGE_TABLES,
   THREAD_TTL_PURGE_TABLES,
@@ -482,6 +485,7 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       {},
       'answer-1',
     );
+    await new ChildRunLedger(binding).initialize();
     await new StartIdempotencyStore(binding as never).reserve({
       key: 'census-key',
       owner: { kind: 'human', id: 'ada' },
@@ -630,6 +634,96 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     // #then — exact equality both ways: an uncensused table fails, and so does
     // a censused one nothing creates any more.
     expect(present).toEqual([...FLOWSAFE_TABLES.map((e) => e.table)].sort());
+  });
+
+  it('reaps settled child ledger rows after their exact parent snapshot is gone', async () => {
+    const sqlite = openSqlite();
+    const binding = sqliteUnitDatabase(sqlite);
+    const storage = createD1Storage({ binding: binding as never });
+    const prefixed = createD1Storage({
+      binding: binding as never,
+      tablePrefix: 'other_',
+    });
+    await buildGated(storage).start('gated', {
+      runId: 'expired',
+      inputData: {},
+    });
+    await buildGated(prefixed).start('gated', {
+      runId: 'retained',
+      inputData: {},
+    });
+    sqlite
+      .prepare(
+        "UPDATE mastra_workflow_snapshot SET snapshot = ?, updatedAt = ? WHERE run_id = 'expired'",
+      )
+      .run(JSON.stringify({ status: 'success' }), new Date(0).toISOString());
+
+    const ledger = new ChildRunLedger(binding);
+    const reserve = (
+      id: string,
+      parentRunId: string,
+      parentWorkflowId = 'gated',
+    ) =>
+      ledger.reserve({
+        parentWorkflowId,
+        parentRunId,
+        childKey: id,
+        childWorkflowId: 'child',
+        childRunId: id,
+        rootRunId: parentRunId,
+        inputDigest: 'digest',
+        depth: 1,
+      });
+
+    await reserve('finished', 'expired');
+    await ledger.settle('finished', { status: 'success' });
+    await reserve('refused', 'expired');
+    await ledger.markRefused('refused');
+    await reserve('starting', 'expired');
+    await reserve('started', 'expired');
+    await ledger.markStarted('started');
+    await reserve('unresolved', 'expired');
+    await ledger.markIndeterminate('unresolved');
+    await reserve('still-parented', 'retained');
+    await ledger.settle('still-parented', { status: 'success' });
+    await reserve('same-run-id-other-workflow', 'retained', 'another-workflow');
+    await ledger.markRefused('same-run-id-other-workflow');
+
+    let cursor: RunRetentionCursor | undefined;
+    const purge = () =>
+      purgeExpiredWorkflowRuns(binding, {
+        ttlMs: 1,
+        now: () => 1000,
+        limit: 3,
+        cursor,
+        advanceCursor: async (next) => {
+          cursor = next;
+        },
+      });
+    await expect(purge()).resolves.toBe(1);
+    await expect(purge()).resolves.toBe(0);
+    await expect(purge()).resolves.toBe(0);
+    await expect(ledger.getByRunId('finished')).resolves.toBeUndefined();
+    await expect(ledger.getByRunId('refused')).resolves.toBeUndefined();
+    await expect(
+      ledger.getByRunId('same-run-id-other-workflow'),
+    ).resolves.toBeUndefined();
+    await expect(ledger.getByRunId('still-parented')).resolves.toMatchObject({
+      state: 'terminal',
+    });
+    await expect(ledger.getByRunId('starting')).resolves.toMatchObject({
+      state: 'starting',
+    });
+    await expect(ledger.getByRunId('started')).resolves.toMatchObject({
+      state: 'started',
+    });
+    await expect(ledger.getByRunId('unresolved')).resolves.toMatchObject({
+      state: 'indeterminate',
+    });
+
+    await ledger.settle('unresolved', { status: 'timed_out' });
+    await expect(purge()).resolves.toBe(0);
+    await expect(ledger.getByRunId('unresolved')).resolves.toBeUndefined();
   });
 
   it('every table name the census and the inventory restate is the one its owner declares', async () => {

@@ -2358,6 +2358,8 @@ const MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY =
 const MAINTENANCE_DEADLINE_COUNT_CACHE_MS = 30_000;
 const MAINTENANCE_RUN_RETENTION_CURSOR_KEY =
   'flowsafe:maintenance-run-retention-cursor:v1';
+const MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY =
+  'flowsafe:maintenance-child-run-retention-cursor:v1';
 const MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY =
   'flowsafe:maintenance-bound-reservation-cursor:v1';
 const DUTY_ORDER = [
@@ -2777,14 +2779,26 @@ export function createFlowsafeMaintenanceDurableObject<
           },
         });
       } else if (duty === 'purge') {
-        const [retentionCursor, boundReservationCursor] = await Promise.all([
+        const [
+          storedRetentionCursor,
+          boundReservationCursor,
+          storedChildRunCursor,
+        ] = await Promise.all([
           this.#state.storage.get<RunRetentionCursor>(
             MAINTENANCE_RUN_RETENTION_CURSOR_KEY,
           ),
           this.#state.storage.get<BoundReservationSettlementCursor | null>(
             boundReservationCursorKey,
           ),
+          this.#state.storage.get<RunRetentionCursor['childRuns'] | null>(
+            MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY,
+          ),
         ]);
+        const retentionCursor =
+          storedRetentionCursor === undefined || storedChildRunCursor == null
+            ? storedRetentionCursor
+            : { ...storedRetentionCursor, childRuns: storedChildRunCursor };
+        let childRunCursor = storedChildRunCursor ?? undefined;
         outcome = await worker.runMaintenanceDuty(duty, this.#env, {
           ...(retentionCursor === undefined ? {} : { retentionCursor }),
           boundReservationCursor: boundReservationCursor ?? undefined,
@@ -2792,13 +2806,21 @@ export function createFlowsafeMaintenanceDurableObject<
             this.#state.storage.transaction((transaction) =>
               transaction.put(boundReservationCursorKey, cursor ?? null),
             ),
-          advanceRetentionCursor: (cursor) =>
-            this.#state.storage.transaction(async (transaction) => {
+          advanceRetentionCursor: async ({ childRuns, ...cursor }) => {
+            await this.#state.storage.transaction(async (transaction) => {
               await transaction.put(
                 MAINTENANCE_RUN_RETENTION_CURSOR_KEY,
                 cursor,
               );
-            }),
+              // Older releases reject unrecognized fields in the run cursor.
+              if (childRunCursor !== childRuns)
+                await transaction.put(
+                  MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY,
+                  childRuns ?? null,
+                );
+            });
+            childRunCursor = childRuns;
+          },
         });
       } else {
         outcome = await worker.runMaintenanceDuty(duty, this.#env);

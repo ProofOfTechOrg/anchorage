@@ -97,6 +97,7 @@ import {
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
 } from './remote-step-journal.js';
 import { lifecycleFromRequestContext } from './run-lifecycle.js';
+import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 import { encodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
   type RequestContextProvider,
@@ -3618,6 +3619,9 @@ describe('DurableObjectRunner.fetch', () => {
     expect(firstSummary).toEqual({
       runId: 'terminate-route',
       status: 'cancelled',
+      rootWorkflowId: 'gated',
+      rootRunId: 'terminate-route',
+      depth: 0,
       requestedBy: 'owner-1',
       requestedByKind: 'human',
       createdAt: expect.any(String),
@@ -4404,7 +4408,8 @@ describe('DurableObjectRunner.fetch', () => {
       id: { name: 'gated:run-A' },
       getWebSockets: () => [socket],
     } as unknown as DurableObjectState;
-    const runner = new TestRunner(state, makeProductionEnv());
+    const env = makeProductionEnv();
+    const runner = new TestRunner(state, env);
 
     // #when — start
     const startResponse = await runner.fetch(
@@ -4423,7 +4428,38 @@ describe('DurableObjectRunner.fetch', () => {
       summary: RunSummary;
     };
     expect(startFrame.type).toBe('run');
-    expect(startFrame.summary.status).toBe('suspended');
+    expect(startFrame.summary).toMatchObject({
+      status: 'suspended',
+      rootWorkflowId: 'gated',
+      rootRunId: 'run-A',
+      depth: 0,
+    });
+
+    const address = { workflowName: 'gated', runId: 'run-A' };
+    const workflows = await env.storage.getStore('workflows');
+    const snapshot = await workflows?.loadWorkflowSnapshot(address);
+    if (!workflows || !snapshot) throw new Error('missing suspended snapshot');
+    const lineage = {
+      parentWorkflowId: 'parent',
+      parentRunId: 'parent-1',
+      rootWorkflowId: 'parent',
+      rootRunId: 'parent-1',
+      depth: 1,
+    };
+    await workflows.persistWorkflowSnapshot({
+      ...address,
+      snapshot: {
+        ...snapshot,
+        requestContext: {
+          ...snapshot.requestContext,
+          [RUN_LINEAGE_CONTEXT_KEY]: {
+            version: 1,
+            childKey: 'work',
+            ...lineage,
+          },
+        },
+      },
+    });
 
     // #when — resume to completion
     const resumeResponse = await runner.fetch(
@@ -4441,7 +4477,10 @@ describe('DurableObjectRunner.fetch', () => {
       summary: RunSummary;
     };
     expect(resumeFrame.type).toBe('run');
-    expect(resumeFrame.summary.status).toBe('success');
+    expect(resumeFrame.summary).toMatchObject({
+      status: 'success',
+      ...lineage,
+    });
   });
 });
 

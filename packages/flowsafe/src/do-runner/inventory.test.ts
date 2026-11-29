@@ -38,6 +38,7 @@ import { D1SubscriptionStoreFactory } from '../signal-providers/index.js';
 import type { SignalDatabase } from '../signals/d1-shared.js';
 import { D1NotificationsStorage } from '../signals/notifications-d1.js';
 import { createSignalStorageDomains } from '../signals/storage.js';
+import { ChildRunLedger } from './child-run-ledger.js';
 import { createD1Storage, RESOURCE_OWNER_TABLE } from './d1-storage.js';
 import { RUN_OWNER_RECOVERY_DELAY_MS } from './durable-object.js';
 import {
@@ -66,6 +67,7 @@ import {
   RemoteStepJournal,
   WORKFLOW_REMOTE_STEP_MARKER,
 } from './remote-step-journal.js';
+import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 import {
   beginIdempotentStart,
   START_IDEMPOTENCY_DDL,
@@ -509,6 +511,7 @@ describe('deployment drain inventory', () => {
       ...WORK_CATEGORIES,
       'schedules',
       'signal-subscriptions',
+      'open-questions',
       'expired-remote-steps',
       'abandoned-start-reservations',
     ]);
@@ -1195,6 +1198,87 @@ describe('deployment drain inventory', () => {
     const page = await inventory.read('runs');
     expect(page.entries).toMatchObject([
       { key: ['gated', 'abc_r1'], detail: { status: 'paused' } },
+    ]);
+  });
+
+  it('projects recorded lineage in the workflow run inventory', async () => {
+    const { sqlite, inventory } = await seeded();
+    const lineage = {
+      parentWorkflowId: 'parent',
+      parentRunId: 'parent-1',
+      rootWorkflowId: 'root',
+      rootRunId: 'root-1',
+      depth: 2,
+    };
+    sqlite
+      .prepare(
+        "UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE workflow_name = 'gated' AND run_id = 'abc_r1'",
+      )
+      .run(
+        JSON.stringify({
+          status: 'suspended',
+          requestContext: {
+            [RUN_LINEAGE_CONTEXT_KEY]: {
+              version: 1,
+              childKey: 'work',
+              ...lineage,
+            },
+          },
+        }),
+      );
+    const page = await inventory.read('runs');
+    expect(page.entries).toEqual([
+      {
+        key: ['gated', 'abc_r1'],
+        detail: {
+          status: 'suspended',
+          updatedAt: expect.any(String),
+          owner: 'human:ada',
+          ...lineage,
+        },
+      },
+    ]);
+  });
+
+  it('counts and pages unresolved child runs as drain work', async () => {
+    const db = sqliteUnitDatabase(openSqlite());
+    const inventory = new DeploymentInventory(db, { tablePrefix: 'fixture_' });
+    const ledger = new ChildRunLedger(db);
+    for (const state of [
+      'starting',
+      'started',
+      'indeterminate',
+      'terminal',
+      'refused',
+    ]) {
+      await ledger.reserve({
+        parentWorkflowId: 'parent',
+        parentRunId: 'parent-1',
+        childKey: state,
+        childWorkflowId: 'child',
+        childRunId: `child-${state}`,
+        inputDigest: 'digest',
+        rootRunId: 'parent-1',
+        depth: 1,
+      });
+    }
+    await ledger.markStarted('child-started');
+    await ledger.markIndeterminate('child-indeterminate');
+    await ledger.settle('child-terminal', { status: 'success' });
+    await ledger.markRefused('child-refused');
+
+    const page = await inventory.read('child-runs');
+    expect(page.class).toBe('work');
+    expect(page.count).toBe(3);
+    expect(page.entries.map(({ detail }) => detail.state)).toEqual([
+      'indeterminate',
+      'started',
+      'starting',
+    ]);
+    expect(await drain(inventory, 'child-runs', 1)).toEqual([
+      '["child-indeterminate"]',
+      '["child-started"]',
+      '["child-starting"]',
     ]);
   });
 

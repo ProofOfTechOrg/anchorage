@@ -120,6 +120,12 @@ import {
   terminalLegAbortReason,
 } from './run-lifecycle.js';
 import {
+  parseRunLineage,
+  projectRunLineage,
+  RUN_LINEAGE_CONTEXT_KEY,
+  type RunLineage,
+} from './run-lineage.js';
+import {
   decodeProgressRunProvenance,
   decodeResumeCounts,
   nextResumeCount,
@@ -439,6 +445,11 @@ function asClientError(error: unknown): InvalidRunRequestError | undefined {
 export interface RunSummary {
   runId: string;
   status: RunStatus;
+  parentWorkflowId?: string;
+  parentRunId?: string;
+  rootWorkflowId?: string;
+  rootRunId?: string;
+  depth?: number;
   pauseRequestedAt?: number;
   pausedAt?: number;
   pausedBy?: RunLifecyclePrincipal;
@@ -611,8 +622,10 @@ function runProvenance(
 type ErasedRuntimeAgent = Agent<string, ToolsInput, unknown>;
 
 function summarize(
+  workflowId: string,
   runId: string,
   result: CoreRunResult,
+  lineage: RunLineage | undefined,
   counts?: ReadonlyMap<string, number>,
   requestedBy?: string,
   requestedByKind?: ExecutionPrincipalKind,
@@ -666,7 +679,7 @@ function summarize(
     summary.requestedByKind = requestedByKind;
   }
   if (deadlineAt !== undefined) summary.deadlineAt = deadlineAt;
-  return summary;
+  return { ...summary, ...projectRunLineage(workflowId, runId, lineage) };
 }
 
 // Storage may hand timestamps back as Date or as a serialized string
@@ -775,10 +788,17 @@ function byStep<T>(
 // detail.
 type SummaryState = Pick<
   WorkflowState,
-  'status' | 'result' | 'error' | 'steps' | 'requestContext' | 'suspendedPaths'
+  | 'status'
+  | 'result'
+  | 'error'
+  | 'steps'
+  | 'requestContext'
+  | 'suspendedPaths'
+  | 'isFromInMemory'
 > & { createdAt: Date | string; updatedAt: Date | string };
 
 function summarizeState(
+  workflowId: string,
   runId: string,
   state: SummaryState,
   provenance?: RunProvenance,
@@ -787,6 +807,13 @@ function summarizeState(
   const summary: RunSummary = {
     runId,
     status: lifecycle?.terminal?.status ?? state.status,
+    ...(state.isFromInMemory
+      ? {}
+      : projectRunLineage(
+          workflowId,
+          runId,
+          parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
+        )),
     createdAt: toIso(state.createdAt),
     updatedAt: toIso(state.updatedAt),
   };
@@ -842,6 +869,7 @@ function summarizeState(
 }
 
 function summaryFromSelectedSnapshot(
+  workflowId: string,
   runId: string,
   snapshot: WorkflowRunState,
   timestamps: { createdAt: string; updatedAt: string },
@@ -853,6 +881,7 @@ function summaryFromSelectedSnapshot(
       .map(([key, value]) => [key, cleanStepResult(value)]),
   ) as WorkflowState['steps'];
   return summarizeState(
+    workflowId,
     runId,
     {
       status: snapshot.status,
@@ -955,6 +984,7 @@ function orderedRequestContext(
       key === BREAKWATER_CONNECTOR_EXECUTION_KEY ||
       key === RUN_PROVENANCE_CONTEXT_KEY ||
       key === RUN_LIFECYCLE_CONTEXT_KEY ||
+      key === RUN_LINEAGE_CONTEXT_KEY ||
       key === 'runId'
     ) {
       continue;
@@ -2330,6 +2360,7 @@ export class RunnerRuntime {
           row,
         );
         return summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           {
             ...state,
@@ -2598,8 +2629,10 @@ export class RunnerRuntime {
           if (summary.pauseGeneration !== undefined) return summary;
         }
         return summarize(
+          workflowId,
           runId,
           result,
+          parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
           nextCounts,
           provenance.requestedBy,
           provenance.requestedByKind,
@@ -2699,6 +2732,7 @@ export class RunnerRuntime {
       );
       onRestartState?.(
         summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           running,
           { ...row, updatedAt: new Date(now).toISOString() },
@@ -2737,6 +2771,7 @@ export class RunnerRuntime {
       row,
     );
     return summaryFromSelectedSnapshot(
+      row.workflowId,
       row.runId,
       paused,
       { ...row, updatedAt: new Date(now).toISOString() },
@@ -2806,7 +2841,13 @@ export class RunnerRuntime {
             pause.requestedBy.id !== requestedBy.id
           )
             throw new PauseConflictError();
-          return summaryFromSelectedSnapshot(runId, state, row, provenance);
+          return summaryFromSelectedSnapshot(
+            workflowId,
+            runId,
+            state,
+            row,
+            provenance,
+          );
         }
         if (state.status === 'paused')
           throw new PauseUnsupportedError(
@@ -2831,6 +2872,7 @@ export class RunnerRuntime {
           row,
         );
         return summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           {
             ...state,
@@ -3295,7 +3337,7 @@ export class RunnerRuntime {
   async status(workflowId: string, runId: string): Promise<RunSummary | null> {
     const state = await this.#workflowState(workflowId, runId);
     if (!state) return null;
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
   /**
@@ -3320,7 +3362,7 @@ export class RunnerRuntime {
     if (state.isFromInMemory === true) {
       throw new RunStateUnreadableError(workflowId, runId);
     }
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
   /** @internal Include ordinary v1 and unversioned data from the selected row. */
@@ -3596,6 +3638,7 @@ export class RunnerRuntime {
         }),
         snapshot,
         summary: summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           snapshot,
           { createdAt: toIso(createdAt), updatedAt: toIso(updatedAt) },
@@ -3614,6 +3657,7 @@ export class RunnerRuntime {
             snapshot,
             provenance,
             summary: summaryFromSelectedSnapshot(
+              workflowId,
               runId,
               snapshot,
               { createdAt: toIso(createdAt), updatedAt: toIso(updatedAt) },
@@ -4291,6 +4335,7 @@ export class RunnerRuntime {
     provenance?: RunProvenance,
     storedRequestContext?: Record<string, unknown>,
     lifecycle?: RunLifecycleState,
+    lineage?: RunLineage,
   ): Promise<RequestContext> {
     const base: Record<string, unknown> = {
       [BREAKWATER_WORKFLOW_SCOPE_KEY]: workflowId,
@@ -4301,6 +4346,9 @@ export class RunnerRuntime {
     }
     if (lifecycle !== undefined) {
       base[RUN_LIFECYCLE_CONTEXT_KEY] = lifecycle;
+    }
+    if (lineage !== undefined) {
+      base[RUN_LINEAGE_CONTEXT_KEY] = lineage;
     }
     if (leg.kind === 'restart') {
       // Mastra fills missing keys from the prior snapshot.
@@ -4461,6 +4509,7 @@ export class RunnerRuntime {
       provenance,
       undefined,
       lifecycle,
+      parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
     );
     return {
       nextCounts,
@@ -4592,14 +4641,18 @@ export class RunnerRuntime {
     }
     const state = await this.#workflowState(workflowId, runId);
     if (!state) throw new UnknownRunError(workflowId, runId);
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
-  #summaryFromState(runId: string, state: WorkflowState): RunSummary {
+  #summaryFromState(
+    workflowId: string,
+    runId: string,
+    state: WorkflowState,
+  ): RunSummary {
     const provenance = runProvenance(state);
     if (state.status === 'pending' && provenance?.version === 2)
       throw new RunStartPendingError();
-    return summarizeState(runId, state, provenance);
+    return summarizeState(workflowId, runId, state, provenance);
   }
 
   async #summaryForAttempt(
@@ -4639,7 +4692,7 @@ export class RunnerRuntime {
         provenance.attemptToken !== expected.attemptToken
       )
         return undefined;
-      return summarizeState(runId, persisted, provenance);
+      return summarizeState(workflowId, runId, persisted, provenance);
     } catch {
       return undefined;
     }
