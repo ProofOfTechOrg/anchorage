@@ -4267,6 +4267,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
       env,
     );
     const runId = 'run-timeout-ended';
+    const runRequester = { id: 'human-1', kind: 'human' } as const;
     await lifecycle.reconcileApprovals?.('wf', {
       runId,
       status: 'suspended',
@@ -4274,6 +4275,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
       suspendedAt: { gate: 1 },
       requestedBy: 'alice',
       requestedByKind: 'human',
+      runRequester,
     });
 
     // #when the gate's timeout resume leaves the run suspended at the next gate
@@ -4286,6 +4288,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
         suspendedAt: { next: 2 },
         requestedBy: 'alice',
         requestedByKind: 'human',
+        runRequester,
       },
       { step: 'gate', suspendedAt: 1, resumeCount: 0 },
     );
@@ -4299,12 +4302,12 @@ describe('createFlowsafeRunnerLifecycle', () => {
       Object.fromEntries(
         records.map((record) => [
           record.stepPath?.join('.'),
-          [record.status, record.decidedBy],
+          [record.status, record.decidedBy, record.onBehalfOf],
         ]),
       ),
     ).toEqual({
-      gate: ['rejected', 'flowsafe-system'],
-      next: ['pending', undefined],
+      gate: ['rejected', 'flowsafe-system', 'human-1'],
+      next: ['pending', undefined, 'human-1'],
     });
   });
 });

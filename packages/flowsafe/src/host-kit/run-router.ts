@@ -7,6 +7,7 @@ import {
   ActorResolutionError,
   type ActorResolver,
   type ApprovalRecord,
+  type ApprovalRole,
   type ExecutionPrincipal,
   type ExecutionPrincipalKind,
   RUN_START_ROLES,
@@ -35,14 +36,26 @@ import {
   type StartReservation,
   type StartReservationReading,
 } from '../do-runner/index.js';
-import type { RunRequester } from '../do-runner/run-requester.js';
+import {
+  captureRunRequester,
+  type RunRequester,
+} from '../do-runner/run-requester.js';
 import { assertRunInputDepth } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
-import { internalErrorResponse } from '../internal-error-response.js';
+import {
+  internalErrorMessage,
+  internalErrorResponse,
+} from '../internal-error-response.js';
 import { queueApprovalForSuspension } from './approval-bridge.js';
 import { requireResourceAccess } from './resource-access.js';
 import { RunRouteError, runRouteErrorBody } from './run-route-error.js';
 import type { WorkflowMeta } from './workflow-meta.js';
+
+export type RunRequesterResolver = (
+  context: ActorContext,
+  request: Request,
+  target: { readonly workflowId: string },
+) => RunRequester | undefined | Promise<RunRequester | undefined>;
 
 export interface RunRouterOptions {
   /**
@@ -105,6 +118,10 @@ export interface RunRouterOptions {
     principal: ExecutionPrincipal,
     replayOnly: boolean,
   ) => Promise<RunSummary>;
+  /** Derive the requester from host-authenticated identity after body parsing. */
+  resolveRunRequester?: RunRequesterResolver;
+  /** Roles that may start with a resolved requester. Defaults to admin and operator. */
+  runRequesterRoles?: readonly ApprovalRole[];
   /** Host policy that must pass immediately before a validated run start. */
   beforeStart?: (
     context: ActorContext,
@@ -326,6 +343,7 @@ async function startIdempotently(
   mutationEpoch: number | undefined,
   workflowId: string,
   body: StartBody,
+  runRequester: RunRequester | undefined,
   rawKey: unknown,
   signal: AbortSignal,
 ): Promise<IdempotentStartResult> {
@@ -371,6 +389,7 @@ async function startIdempotently(
         ? {}
         : { requestContext: body.requestContext }),
       principal,
+      ...(runRequester === undefined ? {} : { runRequester }),
       mutationEpoch,
       idempotencyKey: key,
       startReservation: decision.reservation,
@@ -383,7 +402,10 @@ async function startIdempotently(
 }
 
 export function createRunRouter(options: RunRouterOptions): RunRouter {
-  const { workflows, resolve } = options;
+  const { workflows, resolve, resolveRunRequester } = options;
+  const runRequesterRoles = new Set<ApprovalRole>(
+    options.runRequesterRoles ?? ['admin', 'operator'],
+  );
   const systemPrincipalId = options.systemPrincipalId ?? 'flowsafe-system';
   const metaById = new Map(workflows.map((meta) => [meta.id, meta]));
 
@@ -450,6 +472,9 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           'attemptToken',
           'runOwnerGuard',
           'onPreparedStartIdentity',
+          'runRequester',
+          'requestedBy',
+          'requestedByKind',
         ].find((field) => Object.hasOwn(parsed, field));
         if (forbidden !== undefined) {
           return json({ error: `field '${forbidden}' is not allowed` }, 400);
@@ -514,6 +539,34 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           assertRunInputDepth('a requestContext value', value);
         assertRunInputDepth('deadlineMs', deadlineMs);
         body.requestContext = requestContext;
+        let runRequester: RunRequester | undefined;
+        if (resolveRunRequester) {
+          let resolvedRequester: RunRequester | undefined;
+          try {
+            resolvedRequester = await resolveRunRequester(context, request, {
+              workflowId: startTarget,
+            });
+          } catch (error) {
+            return internalErrorResponse('run-requester-resolver', error, 503);
+          }
+          if (resolvedRequester !== undefined) {
+            if (!runRequesterRoles.has(actor.role)) {
+              return json(
+                { error: 'forbidden', reason: 'run-requester-not-permitted' },
+                403,
+              );
+            }
+            runRequester = captureRunRequester(resolvedRequester);
+            if (runRequester === undefined) {
+              const reason = 'run-requester-invalid';
+              const error = internalErrorMessage(
+                reason,
+                new Error('expected a valid human principal'),
+              );
+              return json({ error, reason }, 500);
+            }
+          }
+        }
         await options.beforeStart?.(
           context,
           startTarget,
@@ -531,6 +584,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                     ? {}
                     : { requestContext: body.requestContext }),
                   principal,
+                  ...(runRequester === undefined ? {} : { runRequester }),
                   mutationEpoch,
                   ...(body.deadlineMs === undefined
                     ? {}
@@ -545,6 +599,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 mutationEpoch,
                 startTarget,
                 body,
+                runRequester,
                 body.idempotencyKey,
                 request.signal,
               );

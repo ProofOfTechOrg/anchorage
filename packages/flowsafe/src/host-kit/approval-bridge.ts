@@ -191,6 +191,7 @@ export async function queueApprovalForSuspension(
             summary.requestedBy === requestedBy
               ? (summary.requestedByKind ?? 'human')
               : 'human',
+          onBehalfOf: summary.runRequester?.id,
         },
         systemPrincipal,
         resumeTarget,

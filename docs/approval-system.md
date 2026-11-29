@@ -52,6 +52,7 @@ Only terminal records are eligible for approval retention. An old open request i
 - the suspended `stepPath`
 - `suspendedAt` and the runtime-owned `resumeCount`
 - `requestedBy` and `requestedByKind` from the execution principal that advanced the run; a human approval resume is attributed to its decider, and a suspension-deadline resume keeps the run's recorded requester
+- `onBehalfOf` from `RunSummary.runRequester.id` when the host starts a run on behalf of a human
 - `connectors` from the server-authored suspend payload
 - `grantScope` derived by the service
 - `toolCallId` from a durable-agent approval suspension
@@ -62,6 +63,16 @@ It files nothing for a step listed in `RunSummary.suspensionTimers`: the run's D
 The HTTP create route is disabled by default. If a host enables it, the router requires write access to the named run and rejects every field that could select a capability, change attribution, or choose a resume target. An HTTP-created request can collect a human decision, but cannot mint a connector grant or resume execution.
 
 Do not derive a workflow suspension's `connectors` array from workflow input, model output, signal attributes, or another client-controlled value. Durable-agent `toolName` and `toolCallId` come from Mastra's persisted approval payload in one of its two supported shapes.
+
+### Start a run on behalf of a human
+
+Set `resolveRunRequester` on `createRunRouter` when a host starts a workflow with its own credential on behalf of an authenticated human. Return `{ id, kind: 'human' }` using the human’s identity from the host’s authentication system. Keep workflow input and caller-supplied metadata out of this identity lookup.
+
+The router authenticates the actor, checks start permissions, and reads the body before calling the resolver. Use the parsed `workflowId` in the target argument. The router calls `beforeStart` after it resolves the requester. `POST /runs` returns `400` if its body includes `runRequester`, `requestedBy`, or `requestedByKind`.
+
+`runRequesterRoles` defaults to `admin` and `operator`. A resolver that returns a requester for an actor outside this list causes every such start to return `403` with `run-requester-not-permitted`. Return `undefined` when a start has no on-behalf requester. An invalid result returns `500` with `run-requester-invalid`, and a thrown error returns `503`.
+
+A retry with an idempotency key uses the original run’s recorded requester when it replays that run. The starting principal owns the run. If you validate run summaries against a strict schema, allow the optional `runRequester` field before enabling the resolver.
 
 ## Derive grants from stored decisions
 
@@ -90,7 +101,7 @@ Retries of the same durable tool call reuse `toolCallId` and remain authorized. 
 - The human named in `onBehalfOf`, when trusted filing code supplies that principal ID
 - A reviewer who approved or rejected an earlier gate of the same run at or before the new gate's creation time
 
-Use the same principal ID in `onBehalfOf` that the host uses to authenticate the human as a reviewer. The field is immutable, and the HTTP create route rejects it.
+Return the same principal ID from `resolveRunRequester` that the host uses to authenticate the human as a reviewer. Every gate filed from the run summary uses that ID for `onBehalfOf`, including gates filed after a resume. The field is immutable, and the HTTP create route rejects it.
 
 The cross-gate check pages through the run's retained approvals and rejections. Approval retention can purge decided records while a long-running run is still active, removing those decisions from the check. A retained decision still counts if its resume returned `SUSPENSION_CHANGED` or a timeout advanced the run. Reviewers can decide parallel gates filed before either decision.
 
