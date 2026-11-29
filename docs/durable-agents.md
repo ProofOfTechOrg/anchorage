@@ -386,11 +386,13 @@ Set `admit` on the tick to apply host policy to a due fire after target prefligh
 
 Return `{ admit: true }` to continue to the claim and the existing run-cap check where applicable. Return `{ admit: false, reason }` to record a skipped trigger and audit event without calling the run cap or starting a run. Use 1 to 64 characters from `[a-z0-9._:-]` for the reason. The tick records `admission-invalid-reason` for a string outside that range or character set.
 
-A deliberate refusal advances a cron schedule and completes a one-off. Use `pause: true` to pause either schedule without completing it. To retry, return `retryAt` in epoch milliseconds. It must be after the pass time, within 24 hours of it, and before the next nominal occurrence for a cron schedule. The eleventh consecutive request for a valid retry pauses the schedule.
+A deliberate refusal advances a cron schedule and completes a one-off. Use `pause: true` to pause either schedule without completing it. To retry, return a finite `retryAt` in epoch milliseconds. The tick rounds it to the nearest millisecond before checking that it falls after the pass time, within 24 hours of it, and before the next nominal occurrence for a cron schedule. The eleventh consecutive request for a valid retry pauses the schedule.
 
-A hook that throws, times out or returns a malformed decision causes an `admission-unavailable` skip. The cron schedule advances and stays active. A one-off becomes due one minute after the pass time. Repeated outages for the same occurrence update its skipped trigger with the latest attempt time and count.
+A hook that throws, reaches `admitTimeoutMs` or returns a malformed decision causes an `admission-unavailable` skip. The cron schedule advances and stays active. A one-off becomes due one minute after the pass time. Repeated outages for the same occurrence update its skipped trigger with the latest attempt time and count.
 
-`admitTimeoutMs` defaults to 5,000 milliseconds. The tick limits each admission call to the remaining `passBudgetMs`, which defaults to 30,000 milliseconds, and skips further hook calls after the first unavailable result in a pass. Due rows the tick has yet to process stay due when the budget expires. Deferred reconciliation runs first and finishes independently of the budget.
+`admitTimeoutMs` defaults to 5,000 milliseconds. Once a call reaches that timeout, the tick refuses later fires that need admission in that pass as `admission-unavailable` without calling the hook. A throw or malformed decision affects only its own fire.
+
+When you configure `admit`, the tick starts `passBudgetMs` after deferred reconciliation. The budget defaults to 30,000 milliseconds and can shorten an admission call. If the budget cuts a call short or expires before it starts, that fire and the remaining fires stay due for the next pass without a claim, refusal, or trigger record.
 
 For a custom schedule store, implement `skipScheduleFire` to apply the refusal and record its trigger atomically. A refusal on a store without that method is audited as `admission-unsupported` and leaves the fire due.
 

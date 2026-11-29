@@ -119,9 +119,14 @@ export interface ScheduleTickStore {
   getSchedule(id: string): Promise<Schedule | null>;
   claimScheduleFire(claim: ScheduleFireClaim): Promise<boolean>;
   /**
-   * Atomically updates a due schedule and records a skipped fire. Repeated
-   * admission outages use the same trigger ID for the occurrence. Update its
-   * latest refusal time and increment `metadata.unavailableAttempts`.
+   * Atomically updates a due schedule and records a skipped fire. Persist
+   * `admissionRefusals` and `nominalFireAt` and return them from
+   * `listDueSchedules`. Repeated admission outages use the same trigger ID for
+   * the occurrence. Update its latest refusal time and increment
+   * `metadata.unavailableAttempts`.
+   *
+   * Without this method, refused fires stay due and occupy slots in later
+   * `listDueSchedules` pages.
    */
   skipScheduleFire?(skip: ScheduleFireSkip): Promise<boolean>;
   /** Settle a trigger while preserving its claimed schedule origin. */
@@ -443,7 +448,10 @@ export interface ScheduleTickOptions {
   admit?: ScheduleAdmissionHook;
   /** Positive safe integer in milliseconds. Default 5,000. */
   admitTimeoutMs?: number;
-  /** Positive safe integer in milliseconds for a pass. Default 30,000. */
+  /**
+   * Positive safe integer in milliseconds for processing due fires after
+   * deferred reconciliation when `admit` is set. Default 30,000.
+   */
   passBudgetMs?: number;
   /** The deployment run cap. Absent means uncapped. */
   runCap?: ScheduleTickRunCap;
@@ -945,19 +953,20 @@ function outcomeCounter(outcome: ScheduleFireOutcome): 'fired' | 'skipped' {
     : 'fired';
 }
 
+const DEADLINE_EXPIRED = Symbol('deadline-expired');
+
 async function withDeadline<T>(
   call: () => T | Promise<T>,
-  timeoutMs: number,
-): Promise<T | undefined> {
-  if (timeoutMs <= 0) return undefined;
-  const deadline = performance.now() + timeoutMs;
+  deadline: number,
+): Promise<T | typeof DEADLINE_EXPIRED> {
+  if (performance.now() >= deadline) return DEADLINE_EXPIRED;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const expired = new Promise<undefined>((resolve) => {
+    const expired = new Promise<typeof DEADLINE_EXPIRED>((resolve) => {
       const expire = (): void => {
         const remaining = deadline - performance.now();
         if (remaining <= 0) {
-          resolve(undefined);
+          resolve(DEADLINE_EXPIRED);
           return;
         }
         // Timers backed by a signed 32-bit delay wrap or shorten larger values.
@@ -969,7 +978,7 @@ async function withDeadline<T>(
       expire();
     });
     const value = await Promise.race([call(), expired]);
-    return performance.now() < deadline ? value : undefined;
+    return performance.now() < deadline ? value : DEADLINE_EXPIRED;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -985,7 +994,8 @@ function normalizeAdmission(value: unknown): ScheduleAdmission | undefined {
     admit !== false ||
     typeof reason !== 'string' ||
     (pause !== undefined && typeof pause !== 'boolean') ||
-    (retryAt !== undefined && typeof retryAt !== 'number')
+    (retryAt !== undefined &&
+      (typeof retryAt !== 'number' || !Number.isFinite(retryAt)))
   ) {
     return undefined;
   }
@@ -996,7 +1006,7 @@ function normalizeAdmission(value: unknown): ScheduleAdmission | undefined {
         ? 'admission-invalid-reason'
         : reason,
     ...(pause === undefined ? {} : { pause }),
-    ...(retryAt === undefined ? {} : { retryAt }),
+    ...(retryAt === undefined ? {} : { retryAt: Math.round(retryAt) }),
   };
 }
 
@@ -1006,7 +1016,7 @@ type TargetPreflight =
 
 interface ScheduleTickPass {
   readonly deadline: number;
-  admissionUnavailable: boolean;
+  admissionTimedOut: boolean;
 }
 
 /**
@@ -1696,7 +1706,7 @@ export function createScheduleTick(
     result: ScheduleTickResult,
     mutationEpoch: number | undefined,
     pass: ScheduleTickPass,
-  ): Promise<void> => {
+  ): Promise<void | 'budget-spent'> => {
     const storedTarget = schedule.target;
     const targetType = auditTargetOfKind(storedTarget.type);
     const oneOff = schedule.at !== undefined;
@@ -1782,21 +1792,27 @@ export function createScheduleTick(
           ? {}
           : { deploymentTag: options.deploymentTag }),
       };
+      const admissionStartedAt = performance.now();
+      if (admissionStartedAt >= pass.deadline) return 'budget-spent';
       let decision: ScheduleAdmission | undefined;
-      if (!pass.admissionUnavailable) {
+      if (!pass.admissionTimedOut) {
+        const hookDeadline = admissionStartedAt + admitTimeoutMs;
         try {
-          decision = normalizeAdmission(
-            await withDeadline(
-              () => admit(structuredClone(input)),
-              Math.min(admitTimeoutMs, pass.deadline - performance.now()),
-            ),
+          const answer = await withDeadline(
+            () => admit(structuredClone(input)),
+            Math.min(hookDeadline, pass.deadline),
           );
+          if (answer === DEADLINE_EXPIRED) {
+            if (pass.deadline < hookDeadline) return 'budget-spent';
+            pass.admissionTimedOut = true;
+          } else {
+            decision = normalizeAdmission(answer);
+          }
         } catch {
           // A broken hook cannot authorize the fire.
         }
       }
       if (!decision?.admit) {
-        if (decision === undefined) pass.admissionUnavailable = true;
         await skipAdmission(
           schedule,
           input,
@@ -2156,10 +2172,6 @@ export function createScheduleTick(
         : options.mutationEpoch,
     );
     if (limit === 0) return idlePass();
-    const pass: ScheduleTickPass = {
-      deadline: performance.now() + passBudgetMs,
-      admissionUnavailable: false,
-    };
     // ONE fence read per pass, before the due list and before any claim.
     // Nothing at all runs on a fenced pass — not the deferred reconciliation
     // either, since its agent-signal retry can dispatch. Every due fire stays
@@ -2204,20 +2216,21 @@ export function createScheduleTick(
     } catch (error) {
       reconcileFailure = { error };
     }
+    const pass: ScheduleTickPass = {
+      deadline: admit ? performance.now() + passBudgetMs : Infinity,
+      admissionTimedOut: false,
+    };
     for (const [index, schedule] of due.entries()) {
-      if (performance.now() >= pass.deadline) {
-        console.warn(
-          JSON.stringify({
-            type: 'schedule-tick-pass-budget-spent',
-            remaining: due.length - index,
-          }),
-        );
-        break;
-      }
       // Per-schedule isolation: one wedged row (an unexpected store/audit throw)
       // must not abort the pass and strand every due schedule behind it.
       try {
-        await fireOne(schedule, at, result, mutationEpoch, pass);
+        if (
+          performance.now() < pass.deadline &&
+          (await fireOne(schedule, at, result, mutationEpoch, pass)) !==
+            'budget-spent'
+        ) {
+          continue;
+        }
       } catch (error) {
         result.failed += 1;
         console.error(
@@ -2227,7 +2240,15 @@ export function createScheduleTick(
             error: error instanceof Error ? error.message : String(error),
           }),
         );
+        continue;
       }
+      console.warn(
+        JSON.stringify({
+          type: 'schedule-tick-pass-budget-spent',
+          remaining: due.length - index,
+        }),
+      );
+      break;
     }
     if (reconcileFailure) throw reconcileFailure.error;
     return result;
