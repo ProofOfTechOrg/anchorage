@@ -24,7 +24,9 @@ interface PolicyEvaluator {
 }
 ```
 
-Each decision is either `{ allowed: true }` or `{ allowed: false, reason }`. `PolicyEngine` aborts every denial with `policy '<name>' denied the <phase>`, built by `policyDenialReason(policyName, phase)`, discarding the evaluator's reason. An evaluator that throws, or returns anything else, has failed. The engine records an error event and aborts with `policy evaluation failed` at input and in-stream on both Mastra agent loops. At the final result it throws an `Error` with that fixed message and no `cause`, which stops Mastra's standard loop.
+Each decision is either `{ allowed: true }` or `{ allowed: false, reason }`. `PolicyEngine` aborts a content denial with `POLICY_CONTENT_DENIED: policy '<name>' denied the <phase>`. Use `policyDenialReason(policyName, phase)` to match it. The engine discards the evaluator's reason and records the policy name and channel in audit detail.
+
+An evaluator that throws or returns a malformed decision fails closed. At input and in-stream, both Mastra loops receive the abort reason `POLICY_EVALUATION_FAILED: a content policy could not be evaluated`. At the final result, the engine throws an `Error` with the same message, which stops Mastra's standard loop. The audit event records `POLICY_CLASSIFIER_FAILED_CLOSED` for a classifier failure and `POLICY_EVALUATION_FAILED` for other evaluator failures.
 
 Policies run in array order. The engine snapshots the list and each evaluator's
 name, phase/channel selectors, hold-back hint, and evaluator reference at
@@ -90,7 +92,9 @@ A policy defaults to both phases and the `answer` channel. Set `phases` and `cha
 
 A text or reasoning delta whose text is not a string, and a result step whose reasoning text is present but not a string, abort the stream with a static reason and an audit error event. No policy could read such a chunk, so forwarding it would release text unseen.
 
-Under the supported core version, the engine sees the `object` channel only for object chunks that flow through the processor chain (model-native streaming). It requires those values to be JSON data, evaluates the canonical serialization, and forwards the same canonical clone. A `generate()` result's parsed object and core's `StructuredOutputProcessor` chunks never pass through the chain, and Mastra may expose the parsed value before `generate()` returns. `createGuardedAgent` therefore rejects structured output and rejects object-only policies at construction. Mastra's thread title model call also bypasses input and output processing, so a guarded agent refuses `Memory` configuration that enables title generation. JSON carried in answer text is still inspected by policies that include `answer`. A standalone engine with an object-only policy requires an audit sink and aborts at the result boundary unless a processor-visible object chunk provided coverage.
+Under the supported core version, the engine sees the `object` channel only for object chunks that flow through the processor chain (model-native streaming). It requires those values to be JSON data, evaluates the canonical serialization, and forwards the same canonical clone. A `generate()` result's parsed object and core's `StructuredOutputProcessor` chunks never pass through the chain, and Mastra may expose the parsed value before `generate()` returns. `createGuardedAgent` therefore rejects structured output and rejects object-only policies at construction. Mastra's thread title model call also bypasses input and output processing, so a guarded agent refuses `Memory` configuration that enables title generation. JSON carried in answer text is still inspected by policies that include `answer`.
+
+A standalone engine with an object-only policy requires an audit sink. If the engine receives no object chunk, it aborts at the result boundary with `POLICY_OUTPUT_UNCOVERED: no structured value reached the content policy`. The audit event identifies the policies that required an object.
 
 ## Built-in content policies
 

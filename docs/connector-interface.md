@@ -408,6 +408,8 @@ The wrapper does not intercept:
 
 Inject `runtime.fetch` into compatible SDKs. Apply infrastructure network policy for process-wide enforcement. A connector using a transport outside the guard declares `egressEnforcement: 'declaration-only'`; `connectorEgressPosture()` reads that declaration and connector audit events record it as `detail.egressEnforcement`.
 
+The connector authoring guide shows how to [flag global fetch in connector modules](https://github.com/ProofOfTechOrg/anchorage/blob/main/packages/breakwater/CONNECTORS.md#flag-global-fetch-in-connector-modules) and [pass the guarded fetch to vendor SDKs](https://github.com/ProofOfTechOrg/anchorage/blob/main/packages/breakwater/CONNECTORS.md#pass-the-guarded-fetch-to-vendor-sdks).
+
 ## Approval context
 
 `breakwater.connectorGrants` is a structured capability array in Mastra's `RequestContext`. `breakwater.connectorExecution` identifies the current runtime leg. `breakwater.principalPermissions` carries the executing principal's server-resolved permissions for the `requiredPermissions` gate. Whoever can write any of these values can affect authorization, so only trusted runtime code may populate them.

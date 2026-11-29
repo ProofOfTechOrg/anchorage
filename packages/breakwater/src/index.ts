@@ -47,16 +47,26 @@ export {
   createClaudeCodeConnector,
   createCodexConnector,
 } from './agent-cli/index.js';
+export type { AgentDecisionCode } from './agent-decision.js';
+export {
+  AGENT_DECISION_MESSAGES,
+  AGENT_DECISIONS,
+  agentDecisionRetryable,
+  isAgentDecisionCode,
+} from './agent-decision.js';
 export type {
   AgentAuditContext,
+  AuditDurabilityHealth,
   AuditEvent,
   AuditLoggerOptions,
+  AuditLoggerStats,
   AuditSink,
   MetricsRecorder,
 } from './audit/index.js';
 export {
   AGENT_AUDIT_CONTEXT_KEY,
   AuditLogger,
+  auditDurabilityHealth,
   combineAuditSinks,
   metricsAuditSink,
 } from './audit/index.js';
@@ -85,10 +95,13 @@ export type {
   ConnectorDenialMetadata,
   ConnectorEgressPosture,
   ConnectorExecutionIdentity,
+  ConnectorInventoryRow,
   ConnectorInvocationCode,
   ConnectorInvocationOptions,
   ConnectorPolicies,
   ConnectorPolicyName,
+  ConnectorPostureFinding,
+  ConnectorPostureReport,
   ConnectorRuntime,
   ConnectorStoreName,
   ConnectorStoreOperation,
@@ -138,7 +151,9 @@ export {
   ConnectorValidationError,
   connectorDecisionRetryable,
   connectorEgressPosture,
+  connectorInventory,
   connectorManifest,
+  connectorPolicyDrift,
   createConnector,
   D1IdempotencyStore,
   D1RateLimitStore,
@@ -154,6 +169,7 @@ export {
   isConnectorDecisionCode,
   migrateLegacyConnectorIdempotency,
   singleTenantConnectorPolicies,
+  validateConnectorPosture,
 } from './connector-sdk/index.js';
 export type {
   BackgroundExecutionOptions,
