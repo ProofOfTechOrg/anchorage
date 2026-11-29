@@ -69,6 +69,7 @@ export {
 export {
   abandonApprovalsForRun,
   queueApprovalForSuspension,
+  type ReconcileApprovalsOptions,
   type ResumeRunFn,
   reconcileApprovalsForSummary,
   reconcileApprovalsOnStatus,

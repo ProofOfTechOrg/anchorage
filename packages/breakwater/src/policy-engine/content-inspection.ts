@@ -694,6 +694,9 @@ async function runClassify(
  */
 export const terminalPassStreamStates = new WeakSet<object>();
 
+/** @internal */
+export const classifierEvaluators = new WeakSet<PolicyEvaluator['evaluate']>();
+
 /**
  * Delegate gating to a pluggable, possibly-async classifier (e.g. a
  * moderation model or an external safety API). Streaming calls `classify`
@@ -711,9 +714,10 @@ export const terminalPassStreamStates = new WeakSet<object>();
  *
  * A `classify` call that throws, resolves to no decision, or does not settle
  * within `timeoutMs` is an evaluator failure. `PolicyEngine` records an error
- * event for it and aborts at input and in-stream, on both of Mastra's agent
- * loops, and throws the fixed `policy evaluation failed` error at the final
- * result, which stops Mastra's standard loop. Fail-open is not offered.
+ * event with `POLICY_CLASSIFIER_FAILED_CLOSED` and aborts at input and
+ * in-stream on both Mastra loops. At the final result it throws, which stops
+ * Mastra's standard loop. The caller receives the `POLICY_EVALUATION_FAILED`
+ * reason in each case.
  * Omit `timeoutMs` to let `classify` run unbounded.
  *
  * The returned evaluator carries no `holdBackChars` hint (engine default:
@@ -739,7 +743,7 @@ export function classifierPolicy(
     (cadence) => Number.isSafeInteger(cadence) && cadence >= 1,
     'a positive safe integer',
   );
-  return {
+  const policy: PolicyEvaluator = {
     name,
     phases: options.phases,
     channels: options.channels ?? DEFAULT_CLASSIFIER_CHANNELS,
@@ -765,4 +769,6 @@ export function classifierPolicy(
       return runClassify(options, name, text, phase, channel);
     },
   };
+  classifierEvaluators.add(policy.evaluate);
+  return policy;
 }

@@ -570,6 +570,62 @@ outside this seam must also be denied. Declare
 `egressEnforcement: 'declaration-only'` when traffic bypasses the guard; the
 posture makes that degradation explicit and auditable.
 
+### Flag global fetch in connector modules
+
+Add this override to `biome.json` and set `includes` to the paths where you define connectors.
+
+```json
+{
+  "overrides": [
+    {
+      "includes": ["src/connectors/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "Use the connector runtime's guarded fetch."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+The rule is a review aid that flags bare references to the global `fetch` binding. It does not catch `globalThis.fetch` or `self.fetch`. Use [connector conformance cases](#assert-connector-conformance) to check the HTTP paths you exercise. [Biome rule reference](https://biomejs.dev/linter/rules/no-restricted-globals/)
+
+### Pass the guarded fetch to vendor SDKs
+
+Create the client inside `execute` or `dryRunExecute` so it uses the current call's guarded fetch. If the SDK's `fetch` option accepts an `EgressGuardedFetch`, pass `runtime.fetch` directly.
+
+```typescript
+execute: async ({ orderId }, _context, runtime) => {
+  const client = new VendorClient({ fetch: runtime.fetch });
+  return client.getOrder(orderId);
+},
+```
+
+If the SDK accepts a transport with a `request` method, forward its URL and request options to the guard. Match the method signature and response shape to the SDK's transport interface.
+
+```typescript
+execute: async ({ orderId }, _context, runtime) => {
+  const client = new VendorClient({
+    transport: {
+      request: (url, init) => runtime.fetch(url, init),
+    },
+  });
+  return client.getOrder(orderId);
+},
+```
+
+For an SDK that passes a `Request` object, use a URL-based transport hook if the SDK exposes one. Keep `egressEnforcement: 'declaration-only'` when the SDK uses a transport outside the guard.
+
 ## Handle errors and audit safely
 
 Use `ConnectorPolicyError.code` for machine handling and keep `policy`/`reason` for diagnostics. The error also exposes a stable kind, canonical `policyKind`, retryability and code-specific safe details. Custom policy names and the three-string constructor remain supported. The legacy constructor uses `EVALUATOR_DENIED`; it does not infer a code from the name.

@@ -115,6 +115,24 @@ Rolling this release back is not symmetric: 0.17.x has no deadline reader, so th
 
 Breakwater installs its client tool outcome recorder through core's TS-private `Agent.resolveInputProcessors` on the standard loop and through `listInputProcessors` on the durable loop; see `packages/breakwater/src/agent/index.ts`. In that file, `applyInputMessages` calls core's TS-private `MessageList.pushMessageToSource` to return a remembered message with a caller client tool outcome to the input set. The `refuses a returned remembered client outcome as $shape` and `maps a returned remembered client outcome as $shape without re-reading history and saves it on standard loops` rows in `packages/breakwater/src/agent/input-chain.test.ts` guard this coupling. `callerMessages` in `packages/breakwater/src/processor-additions.ts` selects caller input from merged messages; its selection depends on core merging client tool outcomes into remembered messages by message id, tool-call id and state. The `client tool outcomes merged into memory` describe block in `packages/breakwater/src/agent/caller-input.test.ts` and FlowSafe's `durable client tool outcomes merged into memory` describe block in `packages/flowsafe/src/agent-runner/durable-agent-runner.test.ts` are standard- and durable-loop counterparts, read the same way. A bypassed recorder turns the allow rows red because `callerMessages`' no-record fallback over-evaluates stored outcomes, and turns the duplicate-outcome row red because nothing runs `recordClientToolOutcomes` to refuse the duplicate; deny rows stay green. Red deny rows signal changed core merge semantics; `caller-input.test.ts`'s `stored model outputs a caller message carries` describe block also checks `callerMessages`' no-record fallback on a plain Mastra agent. Investigate a failure as a behavior change, never as an expectation to update.
 
+### Expected failures with core 1.86.0
+
+The canary verifies these failures with `@mastra/core` 1.86.0 and `@mastra/cloudflare-d1` 1.5.2. Compare each probe's error with the [canary job log](https://github.com/ProofOfTechOrg/anchorage/actions/runs/46262944028/job/141346478038) when investigating a new run.
+
+| Canary probe | Observed incompatibility |
+| --- | --- |
+| `breakwater typecheck:src` | Core adds `knowledge` and `scopes` to the agent config and changes tool execution context types. |
+| `breakwater typecheck:test` | The same source errors and an incomplete config fixture for the new keys. |
+| `flowsafe typecheck:test` | Breakwater's source errors, FlowSafe's durable-agent and storage type errors, and test helpers typed against the former APIs. |
+| `flowsafe typecheck:approval-ui-test` | The test program imports `FencedWorkflowsStorageD1`, whose snapshot write signature differs from the new adapter's. |
+| `flowsafe typecheck:spike` | Both packages' source errors. The spike also expects a void result from snapshot writes, which now allow a boolean. |
+| `flowsafe typecheck:deploy` | Both packages' source errors. |
+| `breakwater build` | The same errors as `breakwater typecheck:src`. |
+| `root typecheck:harness` | The harness compiles FlowSafe's durable agent and storage against the changed upstream types. |
+| `breakwater suite` | Core adds methods to `Agent.prototype`. After the durable asset-origin guard refuses a drained asset, core's history also contains the accepted initial user message. |
+| `flowsafe suite` | Core removes `runRegistryInternal` and changes the durable-agent surface, first-leg cancellation status, nested suspension metadata, and signal markup. D1 adds run-ownership and memory-fence tables. The longer ownership table name exceeds Mastra's identifier limit at the previously accepted 39-character prefix. [Mastra issue #31866](https://github.com/mastra-ai/mastra/issues/31866). |
+| `flowsafe build` | Core changes durable call options and tool approval signatures and removes `runRegistryInternal`. The D1 snapshot-write and core schedule-update signatures also change. |
+
 ### Core bump maintenance contract
 
 A `@mastra/core` bump carries these obligations:
