@@ -3223,8 +3223,10 @@ async function main() {
         .filter((entry) => entry.class === 'standing')
         .map((entry) => entry.category);
       assert(
-        work.length === 8 &&
+        work.length === 10 &&
           work.includes('remote-steps') &&
+          work.includes('pending-human-notifications') &&
+          work.includes('child-runs') &&
           standing.length === 2,
         'the index splits work from standing configuration',
         { work, standing },
