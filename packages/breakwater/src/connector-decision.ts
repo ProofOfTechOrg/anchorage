@@ -58,6 +58,7 @@ export const CONNECTOR_DECISIONS = Object.freeze({
   PERMISSION_MISSING: decision('required-permissions', false),
   APPROVAL_GRANT_MISSING: decision('write-permissions', false),
   RATE_LIMIT_EXCEEDED: decision('rate-limit', true),
+  RATE_LIMIT_STORE_BYPASSED: decision('rate-limit', false),
   IDEMPOTENCY_KEY_MISSING: decision('idempotency', false),
   IDEMPOTENCY_CONFLICT: decision('idempotency', true),
   IDEMPOTENCY_LEGACY_AMBIGUOUS: decision('idempotency-key-migration', false),
@@ -160,7 +161,11 @@ export type ConnectorDecisionDetails<
               permissionPolicyVersion?: string;
             }>
           : Code extends 'RATE_LIMIT_EXCEEDED'
-            ? Readonly<{ limit?: number; windowMs?: number }>
+            ? Readonly<{
+                limit?: number;
+                windowMs?: number;
+                retryAfterMs?: number;
+              }>
             : never;
 
 /** Safe detail fields associated with each connector denial code. */
@@ -231,6 +236,7 @@ const denialDetails = {
     .strictObject({
       limit: z.number().int().positive().safe().optional(),
       windowMs: z.number().int().positive().safe().optional(),
+      retryAfterMs: z.number().int().positive().safe().optional(),
     })
     .readonly(),
   IDEMPOTENCY_KEY_MISSING: noDetails,
@@ -407,6 +413,24 @@ export function readProperty<T extends object, K extends keyof T>(
     return value[key];
   } catch {
     return undefined;
+  }
+}
+
+const CONSTRUCTOR_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+
+/**
+ * A thrown value can supply its own constructor name. Accept bounded
+ * identifiers so diagnostic output does not copy arbitrary text.
+ * @internal
+ */
+export function errorConstructorName(value: unknown): string {
+  try {
+    const name = Object.getPrototypeOf(value)?.constructor?.name;
+    return typeof name === 'string' && CONSTRUCTOR_NAME_PATTERN.test(name)
+      ? name
+      : 'unknown';
+  } catch {
+    return 'unknown';
   }
 }
 

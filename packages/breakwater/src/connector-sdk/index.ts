@@ -26,6 +26,7 @@ import {
   captureConnectorDenialMetadata,
   captureConnectorEvaluatorMetadata,
   connectorErrorDecision,
+  errorConstructorName,
   isInstanceOf,
   readProperty,
 } from '../connector-decision.js';
@@ -212,6 +213,8 @@ class OutputValidationFailure {
     readonly issues: readonly StandardSchemaIssue[] = [],
   ) {}
 }
+
+class InvalidRateLimitCountError extends Error {}
 
 const PREVALIDATED_OUTPUT = Symbol('breakwater.prevalidated-output');
 
@@ -973,6 +976,21 @@ export function validateConnectorPolicy(
       `connector ${id}: permissions.background is only allowed on a read-only connector (sideEffect 'read'); a ${manifest.sideEffect}-class connector is foreground-only in v1`,
     );
   }
+  const rateLimitStoreFailure = policies.rateLimitStoreFailure;
+  if (
+    rateLimitStoreFailure !== undefined &&
+    rateLimitStoreFailure !== 'deny' &&
+    rateLimitStoreFailure !== 'allow'
+  ) {
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure must be 'deny' or 'allow'`,
+    );
+  }
+  if (rateLimitStoreFailure === 'allow' && manifest.sideEffect !== 'read') {
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure 'allow' requires permissions.sideEffect 'read'`,
+    );
+  }
   const rateLimitSpec =
     manifest.rateLimit !== undefined
       ? parseRateLimit(id, manifest.rateLimit)
@@ -1059,6 +1077,7 @@ export function validateConnectorPolicy(
     baseEgressGuard,
     store,
     rateLimit,
+    rateLimitStoreFailure,
     needsApproval,
     gates,
     auditRecord: validatedPolicies.auditRecord,
@@ -1141,9 +1160,17 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     baseEgressGuard,
     store,
     rateLimit,
+    rateLimitStoreFailure,
     needsApproval,
     gates,
   } = compiled;
+  if (rateLimitStoreFailure === 'allow' && typeof auditRecord !== 'function') {
+    const auditField =
+      'policyBundle' in config ? 'config.audit' : 'policies.audit';
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure 'allow' requires ${auditField}`,
+    );
+  }
   const inputSchema = config.inputSchema;
   const toolInputSchema =
     inputSchema === undefined
@@ -1334,15 +1361,26 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       );
     }
     const budgetKey = scope === undefined ? id : `${scope}:${id}`;
+    const now = Date.now();
     let count: number;
     try {
       count = await rateLimit.store.increment(
         budgetKey,
         rateLimit.windowMs,
-        Date.now(),
+        now,
       );
+      if (!Number.isSafeInteger(count) || count < 1) {
+        throw new InvalidRateLimitCountError(
+          'rate-limit store increment must return a positive safe integer',
+        );
+      }
     } catch (error) {
-      // Fail closed: an unbudgeted execution would break the declared cap.
+      if (rateLimitStoreFailure === 'allow') {
+        record(requestContext, 'allowed', 'RATE_LIMIT_STORE_BYPASSED', {
+          detail: { errorClass: errorConstructorName(error) },
+        });
+        return;
+      }
       const failure = new ConnectorStoreError(id, 'rate-limit', 'increment', {
         cause: error,
       });
@@ -1355,7 +1393,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     if (count > rateLimit.limit) {
       deny(requestContext, 'rate-limit', `exceeded ${manifest.rateLimit}`, {
         code: 'RATE_LIMIT_EXCEEDED',
-        details: { limit: rateLimit.limit, windowMs: rateLimit.windowMs },
+        details: {
+          limit: rateLimit.limit,
+          windowMs: rateLimit.windowMs,
+          retryAfterMs: rateLimit.windowMs - (now % rateLimit.windowMs),
+        },
       });
     }
   }

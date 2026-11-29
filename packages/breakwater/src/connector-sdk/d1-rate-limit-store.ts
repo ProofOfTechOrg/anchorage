@@ -84,9 +84,7 @@ export class D1RateLimitStore implements RateLimitStore {
     ]);
     const row = incrementResult?.results?.[0];
     if (!row) {
-      // INSERT-or-UPDATE always yields a row; no row means the database
-      // misbehaved. Throw (the wrapper records it and fails the call closed)
-      // rather than return a count that under-reports spend.
+      // A missing row cannot establish how much budget the upsert consumed.
       throw new Error(
         `D1RateLimitStore: increment returned no row for '${key}'`,
       );
