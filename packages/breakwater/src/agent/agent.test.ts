@@ -3254,16 +3254,21 @@ describe('createGuardedAgent structured output boundary', () => {
       structuredOutput: {},
       model: testModel('unreachable', modelCall),
     });
-    const options = {
+    const options: {
+      requestContext: RequestContext;
+      structuredOutput: { schema: z.ZodType; maxRepairs: number };
+    } = {
       requestContext: actorContext(),
       structuredOutput: {
         schema: z.object({ answer: z.string() }),
         maxRepairs: 3,
       },
     };
-    await expect(agent[method]('hello', options)).rejects.toThrow(
-      /maxRepairs.*not allowed/,
-    );
+    const result =
+      method === 'generate'
+        ? agent.generate('hello', options)
+        : agent.stream('hello', options);
+    await expect(result).rejects.toThrow(/maxRepairs.*not allowed/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 

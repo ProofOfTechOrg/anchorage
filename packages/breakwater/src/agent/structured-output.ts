@@ -27,7 +27,7 @@ import {
 } from '../policy-engine/index.js';
 import { assertAcceptedCallProviderOptions } from '../policy-engine/provider-options.js';
 import type { Actor } from '../rbac/index.js';
-import type { GuardedAgentCallOptions } from './index.js';
+import type { GuardedAgentCallOptions } from './call-options.js';
 
 /** Construction-time bounds for guarded structured generation. */
 export interface GuardedStructuredOutputOptions {

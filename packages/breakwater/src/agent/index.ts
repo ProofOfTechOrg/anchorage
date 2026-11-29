@@ -59,6 +59,10 @@ import {
 } from '../rbac/index.js';
 import { assertPrincipalKinds, type PrincipalKind } from '../rbac/principal.js';
 import { readAllowedRoles } from '../rbac/roles.js';
+import type {
+  GuardedAgentCallOptions,
+  GuardedStructuredCallOptions,
+} from './call-options.js';
 import {
   CLIENT_TOOL_OUTPUT_PROCESSOR_ID,
   clientToolOutputProcessor,
@@ -77,6 +81,7 @@ export {
   assertAcceptedCallProviderOptions,
   providerOptionsCarryContent,
 } from '../policy-engine/provider-options.js';
+export type { GuardedAgentCallOptions } from './call-options.js';
 
 const CLIENT_TOOL_OUTCOME_RECORDER_PROCESSOR_ID =
   'breakwater-client-tool-outcome-recorder';
@@ -479,34 +484,6 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   notifications: true,
   transform: true,
 } satisfies Record<keyof GuardedAgentConfig, true>;
-
-/** Call options for unstructured guarded execution. */
-export interface GuardedAgentCallOptions {
-  /** Trusted context containing the authenticated actor and host correlation. */
-  requestContext: RequestContext;
-  /** Optional host-minted run identifier. */
-  runId?: string;
-  /**
-   * Optional memory binding: the thread, as its id or an object holding only
-   * its id, and the resource that owns it. Memory configuration and thread
-   * fields such as metadata belong on the agent's `Memory`.
-   */
-  memory?: {
-    readonly thread: string | { readonly id: string };
-    readonly resource: string;
-  };
-  /** Optional caller cancellation signal. */
-  abortSignal?: AbortSignal;
-  structuredOutput?: undefined;
-}
-
-type GuardedStructuredCallOptions = Omit<
-  GuardedAgentCallOptions,
-  'structuredOutput'
-> & {
-  /** Schema for a structured call on an opted-in agent. */
-  structuredOutput?: { readonly schema: z.ZodType };
-};
 
 /**
  * Narrow in-process API for a guarded agent.
