@@ -38,6 +38,7 @@ import {
 } from '../do-runner/index.js';
 import {
   assertRunInputDepth,
+  parsePauseGeneration,
   parsePauseRunOptions,
 } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
@@ -114,6 +115,12 @@ export interface RunRouterOptions {
     principal: ExecutionPrincipal,
     body: PauseRunOptions,
   ) => Promise<RunSummary>;
+  resumePaused?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: { expectedGeneration: number },
+  ) => Promise<RunSummary>;
   /** Host policy that must pass immediately before a validated run start. */
   beforeStart?: (
     context: ActorContext,
@@ -121,7 +128,7 @@ export interface RunRouterOptions {
     inputData: unknown,
     requestContext: Record<string, unknown> | undefined,
   ) => Promise<void>;
-  /** Host policy that must pass immediately before a validated raw resume. */
+  /** Host policy that must pass immediately before a validated resume request. */
   beforeResume?: (
     context: ActorContext,
     workflowId: string,
@@ -719,6 +726,31 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         const body = parsePauseRunOptions(await readJson(request));
         return json(
           await options.pause(workflowId, runId, context.principal, body),
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
+        action === 'resume-paused' &&
+        workflowId &&
+        runId &&
+        options.resumePaused
+      ) {
+        const input = (await readJson(request)) as {
+          expectedGeneration?: unknown;
+        } | null;
+        const body = {
+          expectedGeneration: parsePauseGeneration(input?.expectedGeneration),
+        };
+        await options.beforeResume?.(context, workflowId, runId, body);
+        return json(
+          await options.resumePaused(
+            workflowId,
+            runId,
+            context.principal,
+            body,
+          ),
         );
       }
 

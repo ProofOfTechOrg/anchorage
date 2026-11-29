@@ -274,10 +274,13 @@ export type {
 export {
   InvalidRunRequestError,
   PauseConflictError,
+  PauseGenerationStaleError,
   PauseHoldsScheduleError,
+  PauseInProgressError,
   PauseUnsupportedError,
   RunAlreadyExistsError,
   RunLifecycleBlockedError,
+  RunNotPausedError,
   RunNotSuspendedError,
   RunnerRuntime,
   RunSettledConflictError,

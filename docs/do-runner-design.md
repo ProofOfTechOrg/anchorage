@@ -112,6 +112,10 @@ A paused run has no executing leg and still counts as unfinished work in drain i
 
 Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tracing span with the same status. Use `isPausedLegFinish(requestContext)` inside `onFinish` to identify this outcome. When a paused run later resumes, Mastra calls `onFinish` again when that leg ends. Before downgrading to a version without pause support, resume or terminate paused runs.
 
+Send `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` set to the `pauseGeneration` from the run summary. The route applies the same access checks, host policy, and execution fence as a regular resume. A committed pause restarts at the next top-level entry. A pending pause clears without starting a leg. A stale generation returns `409 PAUSE_GENERATION_STALE`. If the engine is honoring the pause, retry with the committed generation after it pauses (`409 PAUSE_IN_PROGRESS`). A run with no pause record returns `409 RUN_NOT_PAUSED`.
+
+On a restart, `requestContextForRun` receives `{ kind: 'restart' }` and computes context for the new leg. Restart keeps the run deadline and step resume counts. The principal who resumes the run becomes `requestedBy` and the original `runRequester` stays attached to the run.
+
 Terminate:
 
 1. The Worker applies the run ownership policy to committed and reserved owners, then sends the trusted principal to the owner object. Custom ownership stores can implement `reservedOwner` to support first-leg termination.
@@ -129,7 +133,7 @@ Terminate is also the operator primitive for a run that no leg drives: it transi
 
 ### Interrupted legs
 
-An execution leg is one start, one resume, or one suspension-deadline resume. A leg runs inside a single Durable Object invocation, and the platform can end that invocation while a step is awaiting I/O: without a connected client, each pending operation keeps the object running for at most 15 minutes, and an alarm handler for at most 15 minutes. Mastra persists `running` when each step begins, so a leg that stops mid-step leaves a `running` row that nothing else will advance.
+An execution leg is a start, a resume, a suspension-deadline resume, or a restart from a committed pause. A leg runs inside a single Durable Object invocation, and the platform can end that invocation while a step is awaiting I/O: without a connected client, each pending operation keeps the object running for at most 15 minutes, and an alarm handler for at most 15 minutes. Mastra persists `running` when each step begins, so a leg that stops mid-step leaves a `running` row that nothing else will advance.
 
 The run object records each leg it drives:
 

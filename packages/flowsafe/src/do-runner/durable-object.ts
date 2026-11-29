@@ -74,6 +74,7 @@ import {
   type InterruptedRunSettlement,
   InvalidRunRequestError,
   type PendingStartTerminal,
+  parsePauseGeneration,
   parsePauseRunOptions,
   type RecoveredStart,
   type ResumeRunOptions,
@@ -3112,15 +3113,64 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (
       request.method === 'POST' &&
       segments.length === 4 &&
-      action === 'resume' &&
+      (action === 'resume' || action === 'resume-paused') &&
       workflowId &&
       runId
     ) {
       this.#assertRunIdentity(workflowId, runId);
-      const body = (await readJson<ResumeBody>(request)) ?? {};
-      const requestedBy = this.#requestedBy(body.requestedBy);
-      const requestedByKind = this.#requestedByKind(body.requestedByKind);
-      const resumeData = this.#resumeData(body.resumeData);
+      let resume: (runtime: RunnerRuntime) => Promise<RunSummary>;
+      if (action === 'resume-paused') {
+        const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+        const body = await readJson<{ expectedGeneration?: unknown }>(request);
+        const expectedGeneration = parsePauseGeneration(
+          body?.expectedGeneration,
+        );
+        const cleared = await this.#ensureRuntime().clearPendingPause(
+          workflowId,
+          runId,
+          expectedGeneration,
+        );
+        if (cleared) {
+          this.#broadcastRunSummary(cleared);
+          return json(await this.#withSuspensionTimers(workflowId, cleared));
+        }
+        resume = (runtime) =>
+          runtime.restartPaused(
+            workflowId,
+            runId,
+            principal,
+            { expectedGeneration },
+            (summary) => {
+              try {
+                this.#broadcastRunSummary(summary);
+              } catch (error) {
+                console.error('restart claim broadcast failed', error);
+              }
+            },
+          );
+      } else {
+        const body = (await readJson<ResumeBody>(request)) ?? {};
+        const requestedBy = this.#requestedBy(body.requestedBy);
+        const requestedByKind = this.#requestedByKind(body.requestedByKind);
+        const resumeData = this.#resumeData(body.resumeData);
+        resume = (runtime) =>
+          runtime.resume(workflowId, runId, {
+            step: body.step,
+            resumeData,
+            requestedBy,
+            requestedByKind,
+            ...(body.deadlineMs === undefined
+              ? {}
+              : { deadlineMs: body.deadlineMs as number }),
+            // The runtime validates it.
+            ...(body.expectedSuspension === undefined
+              ? {}
+              : {
+                  expectedSuspension:
+                    body.expectedSuspension as ResumeRunOptions['expectedSuspension'],
+                }),
+          });
+      }
       return this.#withOperationLock(async () => {
         const runtime = this.#ensureRuntime();
         // Refused here as well as inside resume(), so a fenced deployment
@@ -3134,23 +3184,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             workflowId,
             runId,
             'resume',
-            () =>
-              runtime.resume(workflowId, runId, {
-                step: body.step,
-                resumeData,
-                requestedBy,
-                requestedByKind,
-                ...(body.deadlineMs === undefined
-                  ? {}
-                  : { deadlineMs: body.deadlineMs as number }),
-                // The runtime validates it.
-                ...(body.expectedSuspension === undefined
-                  ? {}
-                  : {
-                      expectedSuspension:
-                        body.expectedSuspension as ResumeRunOptions['expectedSuspension'],
-                    }),
-              }),
+            () => resume(runtime),
             false,
           );
         } catch (error) {
@@ -3176,6 +3210,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             console.error('resume boundary re-arm failed', error);
           }
         }
+        if (action === 'resume-paused')
+          await this.#reconcileApprovalsBestEffort(workflowId, runId, summary);
         // Broadcast the post-resume authoritative summary.
         this.#broadcastRunSummary(summary);
         return json(await this.#withSuspensionTimers(workflowId, summary));

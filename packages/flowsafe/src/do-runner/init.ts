@@ -48,8 +48,8 @@ export interface InitOptions {
   /** Table name prefix when init builds the D1 store. */
   tablePrefix?: string;
   /**
-   * Server-side requestContext source consulted on every start/resume — the
-   * grant-minting seam. See RequestContextProvider in runtime.ts.
+   * Server-side requestContext source consulted on every start, resume and
+   * restart. See RequestContextProvider in runtime.ts.
    */
   requestContextForRun?: RequestContextProvider;
   /**

@@ -97,6 +97,7 @@ function suspendedSummary(runId: string): RunSummary {
 interface HarnessOptions {
   transformContext?: (context: ActorContext) => ActorContext;
   beforeStart?: RunRouterOptions['beforeStart'];
+  beforeResume?: RunRouterOptions['beforeResume'];
   start?: RunRouterOptions['start'];
   status?: (
     workflowId: string,
@@ -104,6 +105,7 @@ interface HarnessOptions {
   ) => Promise<RunSummary | undefined>;
   resume?: RunRouterOptions['resume'];
   pause?: RunRouterOptions['pause'];
+  resumePaused?: RunRouterOptions['resumePaused'];
   terminate?: NonNullable<RunRouterOptions['terminate']>;
   reconcileApprovals?: RunRouterOptions['reconcileApprovals'];
   // Feed the resolver's allowSelfDecision now (the run-router no longer
@@ -240,6 +242,8 @@ function makeHarness(options: HarnessOptions = {}) {
       }),
     ...(options.terminate ? { terminate: options.terminate } : {}),
     pause: options.pause,
+    resumePaused: options.resumePaused,
+    beforeResume: options.beforeResume,
     reconcileApprovals: options.reconcileApprovals,
   });
   return {
@@ -1559,6 +1563,82 @@ describe('createRunRouter — run input nested past 256 levels', () => {
     // #then it is refused as a bad request before the host resume
     expect(response?.status).toBe(400);
     expect(resumed).toEqual([]);
+  });
+});
+
+describe('createRunRouter — POST resume-paused', () => {
+  const body = { expectedGeneration: 3 };
+
+  it.each([
+    ['write ownership', 'open-flow', REVIEWER, OPERATOR, 404],
+    ['start role', 'open-flow', REVIEWER, REVIEWER, 403],
+    ['workflow roles', 'restricted-flow', OPERATOR, OPERATOR, 403],
+  ] as const)('enforces %s before forwarding a restart', async (_gate, workflow, actor, resourceOwner, status) => {
+    const resumePaused = vi.fn<NonNullable<RunRouterOptions['resumePaused']>>();
+    const { handle } = makeHarness({ resumePaused, resourceOwner });
+    expect(
+      (await handle(req(`/runs/${workflow}/r1/resume-paused`, { body, actor })))
+        ?.status,
+    ).toBe(status);
+    expect(resumePaused).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {},
+    { expectedGeneration: 0 },
+    { expectedGeneration: 1.5 },
+    { expectedGeneration: Number.MAX_SAFE_INTEGER + 1 },
+    { expectedGeneration: '3' },
+    '{',
+  ])('rejects an invalid restart body before forwarding it', async (invalid) => {
+    const resumePaused = vi.fn<NonNullable<RunRouterOptions['resumePaused']>>();
+    const { handle } = makeHarness({ resumePaused });
+    expect(
+      (await handle(req('/runs/open-flow/r1/resume-paused', { body: invalid })))
+        ?.status,
+    ).toBe(400);
+    expect(resumePaused).not.toHaveBeenCalled();
+  });
+
+  it('forwards a validated generation with the authenticated principal', async () => {
+    const resumePaused = vi.fn<NonNullable<RunRouterOptions['resumePaused']>>(
+      async () => ({
+        runId: 'r1',
+        status: 'success',
+      }),
+    );
+    const { handle } = makeHarness({ resumePaused });
+    const response = await handle(
+      req('/runs/open-flow/r1/resume-paused', {
+        body: { ...body, requestedBy: 'different-principal' },
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(resumePaused).toHaveBeenCalledWith(
+      'open-flow',
+      'r1',
+      humanPrincipal({ id: OPERATOR.id, role: 'operator' }),
+      body,
+    );
+    await expect(response?.json()).resolves.toMatchObject({
+      status: 'success',
+    });
+  });
+
+  it('applies the host resume policy before forwarding a restart', async () => {
+    const resumePaused = vi.fn<NonNullable<RunRouterOptions['resumePaused']>>();
+    const { handle } = makeHarness({
+      resumePaused,
+      beforeResume: async () => {
+        throw new RunRouteError(403, 'denied');
+      },
+    });
+    const response = await handle(
+      req('/runs/open-flow/r1/resume-paused', { body }),
+    );
+    expect(response?.status).toBe(403);
+    expect(resumePaused).not.toHaveBeenCalled();
   });
 });
 

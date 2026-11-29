@@ -930,6 +930,7 @@ function post(
   if (
     path === '/runs' ||
     path.endsWith('/pause') ||
+    path.endsWith('/resume-paused') ||
     path.endsWith('/terminate') ||
     path.endsWith('/terminate-replay') ||
     path.endsWith('/deadline') ||
@@ -10533,7 +10534,11 @@ describe('DurableObjectRunner cooperative pause', () => {
   const reason = 'operator requested a hold';
 
   function fixture(
-    options: { suspends?: boolean; skipCanceled?: boolean } = {},
+    options: {
+      suspends?: boolean;
+      suspendsAfter?: boolean;
+      skipCanceled?: boolean;
+    } = {},
   ) {
     const storage = testStorage();
     const env = makeProductionEnv(storage);
@@ -10551,7 +10556,7 @@ describe('DurableObjectRunner cooperative pause', () => {
     const release = deferredSignal();
     const signals: AbortSignal[] = [];
     const before = vi.fn(async () => ({}));
-    const after = vi.fn(async () => ({}));
+    const after = vi.fn(async (_leg: unknown) => ({}));
     const onFinish = vi.fn((result: WorkflowFinishCallbackResult) => ({
       status: result.status,
       paused: isPausedLegFinish(result.requestContext),
@@ -10562,6 +10567,9 @@ describe('DurableObjectRunner cooperative pause', () => {
         {
           executionFence: newTestExecutionFence(storage),
           startIdempotency: newTestStartIdempotency(storage),
+          requestContextForRun: (_workflowId, _runId, leg) => ({
+            'test.leg': leg.kind,
+          }),
         },
       );
       const schema = z.object({});
@@ -10612,7 +10620,11 @@ describe('DurableObjectRunner cooperative pause', () => {
             id: 'after',
             inputSchema: schema,
             outputSchema: schema,
-            execute: after,
+            suspendSchema: z.object({ reason: z.string() }),
+            execute: async ({ requestContext, suspend }) =>
+              options.suspendsAfter
+                ? suspend({ reason: 'review required' })
+                : after(requestContext.get('test.leg')),
           }),
         )
         .commit();
@@ -10674,7 +10686,10 @@ describe('DurableObjectRunner cooperative pause', () => {
     };
   }
 
-  it('finishes the current entry and restarts at the next entry on a fresh Mastra run', async () => {
+  it.each([
+    'same',
+    'fresh',
+  ] as const)('finishes the current entry and restarts at the next entry on the %s runtime', async (isolate) => {
     const h = fixture();
     const leg = h.start();
     await h.enter.promise;
@@ -10689,7 +10704,8 @@ describe('DurableObjectRunner cooperative pause', () => {
     } finally {
       h.release.resolve();
     }
-    await expect((await leg).json()).resolves.toMatchObject({
+    const summary = (await (await leg).json()) as RunSummary;
+    expect(summary).toMatchObject({
       status: 'paused',
       pausedAt: expect.any(Number),
       pauseGeneration: 3,
@@ -10711,38 +10727,187 @@ describe('DurableObjectRunner cooperative pause', () => {
     });
     expect(paused.requestContext?.[LEG_OUTCOME_CONTEXT_KEY]).toBeUndefined();
 
-    const storage = await h.domain();
-    const capability = storage[FENCED_WORKFLOW_STORAGE];
-    const lifecycle = lifecycleFromRequestContext(paused.requestContext);
-    if (!capability?.patchRunLifecycle || !lifecycle?.pause)
-      throw new Error('missing persisted pause');
-    const next = { ...lifecycle, revision: lifecycle.revision + 1 };
-    delete next.pause;
-    const now = Date.now();
-    expect(
-      await capability.patchRunLifecycle(
-        { workflowId, runId },
-        { status: 'paused', lifecycleRevision: lifecycle.revision },
-        {
-          lifecycle: next,
-          timestamp: now,
-          updatedAt: new Date(now).toISOString(),
-        },
-      ),
-    ).toBe(true);
-    const fresh = h.build();
-    await fresh.runtime.status(workflowId, runId);
-    const restarted = await fresh.workflow.createRun({ runId });
-    await expect(restarted.restart({})).resolves.toMatchObject({
-      status: 'success',
-    });
+    const runner = isolate === 'same' ? h.runner : h.build().runner;
+    const topology = createDoRunTopology(
+      {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: (input, options) => runner.fetch(new Request(input, options)),
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    const result = await topology.resumePaused(
+      workflowId,
+      runId,
+      OWNER_PRINCIPAL,
+      {
+        expectedGeneration: 3,
+      },
+    );
+    expect(result).toMatchObject({ status: 'success' });
+    expect(result).not.toHaveProperty('pauseGeneration');
     expect(h.before).toHaveBeenCalledTimes(1);
     expect(h.signals).toHaveLength(1);
     expect(h.after).toHaveBeenCalledTimes(1);
+    expect(h.after).toHaveBeenCalledWith('restart');
+    expect(h.frames.at(-1)).toMatchObject({ status: 'success' });
+    expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
     expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
       { status: 'canceled', paused: true },
       { status: 'success', paused: false },
     ]);
+  });
+
+  it('clears a pending pause while the active entry is still running', async () => {
+    const h = fixture();
+    const leg = h.start();
+    try {
+      await h.enter.promise;
+      const pending = (await (await h.pause()).json()) as RunSummary;
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: pending.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(200);
+      const cleared = await response.json();
+      expect(cleared).toMatchObject({ status: 'running' });
+      expect(cleared).not.toHaveProperty('pauseGeneration');
+      expect(h.frames.at(-1)).toMatchObject({ status: 'running' });
+      expect(h.frames.at(-1)).not.toHaveProperty('pauseRequestedAt');
+    } finally {
+      h.release.resolve();
+      await leg;
+    }
+    await expect((await leg).json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(h.after).toHaveBeenCalledWith('start');
+  });
+
+  it('files a restart approval for the operator on behalf of the stored run requester', async () => {
+    const h = fixture({ suspendsAfter: true });
+    const runRequester = { kind: 'human', id: 'human-1' } as const;
+    const request = post('/runs', { workflowId, runId, inputData: {} });
+    request.headers.set(
+      'x-flowsafe-run-requester',
+      JSON.stringify(runRequester),
+    );
+    const started = h.runner.fetch(request);
+    await h.enter.promise;
+    try {
+      await h.pause();
+    } finally {
+      h.release.resolve();
+    }
+    const paused = (await (await started).json()) as RunSummary;
+    const beforeRestart = await h.runtime.authoritativeStartState(
+      workflowId,
+      runId,
+    );
+    if (!beforeRestart) throw new Error('missing paused run provenance');
+    const response = await h.runner.fetch(
+      post(
+        `${path}/resume-paused`,
+        { expectedGeneration: paused.pauseGeneration },
+        {
+          kind: 'human',
+          id: 'restart-operator',
+          role: 'operator',
+        },
+      ),
+    );
+    expect(response.status).toBe(200);
+    const summary = (await response.json()) as RunSummary;
+    expect(summary).toMatchObject({
+      status: 'suspended',
+      requestedBy: 'restart-operator',
+      requestedByKind: 'human',
+      runRequester,
+    });
+    const restarted = await h.runtime.authoritativeStartState(
+      workflowId,
+      runId,
+    );
+    expect(restarted?.provenance).toMatchObject({
+      startToken: beforeRestart.provenance.startToken,
+      attemptToken: expect.any(String),
+      resumeCounts: [],
+    });
+    expect(restarted?.provenance.attemptToken).not.toBe(
+      beforeRestart.provenance.attemptToken,
+    );
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const [record] = await reconcileApprovalsForSummary(
+      service,
+      workflowId,
+      summary,
+      'reconciler',
+    );
+    expect(record).toMatchObject({
+      requestedBy: 'restart-operator',
+      onBehalfOf: 'human-1',
+    });
+    if (!record) throw new Error('missing approval');
+    await expect(
+      service.decide(
+        record.id,
+        { decision: 'approve' },
+        { id: 'human-1', role: 'admin' },
+      ),
+    ).rejects.toBeInstanceOf(ApprovalAuthzError);
+    await expect(store.get(record.id)).resolves.toMatchObject({
+      status: 'pending',
+    });
+  });
+
+  it('settles an evicted restart before its first engine write as interrupted', async () => {
+    const h = fixture();
+    await h.pauseActive();
+    const domain = await h.domain();
+    const claimed = deferredSignal();
+    const releaseRead = deferredSignal();
+    const load = domain.loadWorkflowSnapshot.bind(domain);
+    let blocked = false;
+    const injection = vi
+      .spyOn(domain, 'loadWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        const snapshot = await load(args);
+        if (
+          !blocked &&
+          args.runId === runId &&
+          snapshot?.status === 'running'
+        ) {
+          blocked = true;
+          claimed.resolve();
+          await releaseRead.promise;
+          return load(args);
+        }
+        return snapshot;
+      });
+    const restart = h.runner.fetch(
+      post(`${path}/resume-paused`, { expectedGeneration: 3 }),
+    );
+    try {
+      await claimed.promise;
+      expect(h.frames.at(-1)).toMatchObject({ status: 'running' });
+      expect(h.frames.at(-1)).not.toHaveProperty('pauseGeneration');
+      const fresh = h.build();
+      await afterLegSilence(() => fresh.runner.alarm());
+      await expect(
+        fresh.runtime.status(workflowId, runId),
+      ).resolves.toMatchObject({
+        status: 'failed',
+        errorEnvelope: { code: 'INTERRUPTED' },
+      });
+    } finally {
+      releaseRead.resolve();
+      await restart;
+      injection.mockRestore();
+    }
+    expect(h.after).not.toHaveBeenCalled();
   });
 
   it('retains the current approval binding and honors the pause from a fresh resume leg', async () => {
@@ -10931,6 +11096,47 @@ describe('DurableObjectRunner cooperative pause', () => {
     expect(h.after).not.toHaveBeenCalled();
   });
 
+  it('refuses to clear a pause while the engine is honoring it', async () => {
+    const h = fixture();
+    const domain = await h.domain();
+    const canceled = deferredSignal();
+    const continueWrite = deferredSignal();
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        if (args.runId === runId && args.snapshot.status === 'canceled') {
+          canceled.resolve();
+          await continueWrite.promise;
+        }
+        return persist(args);
+      });
+    const leg = h.start();
+    try {
+      await h.enter.promise;
+      const pending = (await (await h.pause()).json()) as RunSummary;
+      h.release.resolve();
+      await canceled.promise;
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: pending.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        reason: { code: 'PAUSE_IN_PROGRESS' },
+      });
+    } finally {
+      h.release.resolve();
+      continueWrite.resolve();
+      await leg;
+      injection.mockRestore();
+    }
+    await expect((await leg).json()).resolves.toMatchObject({
+      status: 'paused',
+    });
+  });
+
   it('allows a terminate intent recorded while the pause is being honored to win', async () => {
     const h = fixture();
     const domain = await h.domain();
@@ -11010,6 +11216,16 @@ describe('DurableObjectRunner cooperative pause', () => {
       lifecycleFromRequestContext((await h.snapshot()).requestContext)?.terminal
         ?.cleanupCompletedAt,
     ).toEqual(expect.any(Number));
+    const resume = await h.runner.fetch(
+      post(`${path}/resume-paused`, {
+        expectedGeneration: lifecycle.pause?.generation,
+      }),
+    );
+    expect(resume.status).toBe(409);
+    await expect(resume.json()).resolves.toMatchObject({
+      reason: { code: 'RUN_NOT_PAUSED' },
+    });
+    expect(h.after).not.toHaveBeenCalled();
   });
 
   function foreachPauseFixture() {

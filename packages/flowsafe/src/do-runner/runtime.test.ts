@@ -42,6 +42,7 @@ import {
 } from './execution-admission.js';
 import {
   type ExecutionFenceDatabase,
+  ExecutionFencedError,
   ExecutionFenceStore,
 } from './execution-fence.js';
 import {
@@ -6506,7 +6507,8 @@ describe('RunnerRuntime requestContextForRun', () => {
           ? {}
           : {
               'breakwater.connectorGrants':
-                leg.kind === 'resume' && mode === 'provider-revocation'
+                leg.kind === 'restart' ||
+                (leg.kind === 'resume' && mode === 'provider-revocation')
                   ? []
                   : [
                       leg.kind === 'start'
@@ -11945,6 +11947,84 @@ describe('RunnerRuntime.requestPause', () => {
     } finally {
       f.close();
     }
+  });
+
+  it('refuses to restart a paused run in a migration-locked deployment', async () => {
+    const f = await runtimeActivationFixture();
+    try {
+      const runId = 'activation-run';
+      await f.runtime.start(f.workflow.id, {
+        ...f.options(),
+        inputData: { suspend: true },
+      });
+      await f.runtime.requestPause(f.workflow.id, runId, principal, options);
+      const snapshot = await f.row();
+      const lifecycle = lifecycleFromRequestContext(snapshot?.requestContext);
+      assert(snapshot && lifecycle?.pause);
+      f.plant({
+        ...snapshot,
+        status: 'paused',
+        requestContext: {
+          ...snapshot.requestContext,
+          'flowsafe.runLifecycle': {
+            ...lifecycle,
+            pause: { ...lifecycle.pause, pausedAt: Date.now() },
+          },
+        },
+      });
+      await f.fence.transition({ expected: 'open', next: 'migration-locked' });
+      await expect(
+        f.runtime.resumePaused(f.workflow.id, runId, principal, {
+          expectedGeneration: lifecycle.pause.generation,
+        }),
+      ).rejects.toBeInstanceOf(ExecutionFencedError);
+      await expect(
+        f.runtime.status(f.workflow.id, runId),
+      ).resolves.toMatchObject({
+        status: 'paused',
+        pauseGeneration: lifecycle.pause.generation,
+      });
+      expect(f.effects).toHaveBeenCalledTimes(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it('preserves a newer pause when a caller supplies a stale generation', async () => {
+    const { app, workflow } = await strandedRun();
+    const runId = 'stranded-run';
+    await app.runtime.requestPause(workflow.id, runId, principal, options);
+    await app.runtime.resumePaused(workflow.id, runId, principal, {
+      expectedGeneration: 1,
+    });
+    await app.runtime.requestPause(workflow.id, runId, principal, options);
+
+    await expect(
+      app.runtime.resumePaused(workflow.id, runId, principal, {
+        expectedGeneration: 1,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'PAUSE_GENERATION_STALE' },
+    });
+    await expect(app.runtime.status(workflow.id, runId)).resolves.toMatchObject(
+      {
+        status: 'running',
+        pauseGeneration: 3,
+      },
+    );
+  });
+
+  it('refuses to resume a run with no pause', async () => {
+    const { app, workflow } = await strandedRun();
+    await expect(
+      app.runtime.resumePaused(workflow.id, 'stranded-run', principal, {
+        expectedGeneration: 1,
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'RUN_NOT_PAUSED' },
+    });
   });
 
   it('refuses an agent-target run', async () => {
