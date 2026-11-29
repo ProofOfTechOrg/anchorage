@@ -354,15 +354,26 @@ already rewritten to match.
   `statusTimeoutMs` (default 5 000) beside `admitTimeoutMs` (default 5 000).
   Each hook call's deadline is `min(admitTimeoutMs, remaining pass budget)`;
   each overlap status read has `statusTimeoutMs` (bounded the same way).
-  After the first `admission-unavailable` in a pass, later fires in that pass
+  ~~After the first `admission-unavailable` in a pass, later fires in that pass
   are refused `admission-unavailable` without calling the hook. When the
   budget is spent, the remaining due schedules are left untouched (they stay
   due; nothing is claimed or recorded) and the pass logs
-  `schedule-tick-pass-budget-spent` with the count left. What binds the
+  `schedule-tick-pass-budget-spent` with the count left.~~ Amended 29 Nov 2026
+  (CP-S3 risk lane SHOULDs 1-3, fix `5981ff2`): the budget is an admission
+  budget for the due-fire phase. After the first call that reaches
+  `admitTimeoutMs`, later fires that require admission in the same pass are
+  refused `admission-unavailable` without calling the hook; a throw or
+  malformed answer refuses only the affected fire. If the pass budget expires
+  before an admission call, or shortens its deadline and the call times out,
+  that fire and the remaining due fires stay due without a claim, refusal,
+  trigger or fire audit, and the pass logs `schedule-tick-pass-budget-spent`
+  with the count left, including the affected row. What binds the
   number: one pass runs inside the host's maintenance alarm, which must end
   well before the next alarm and the invocation's wall-time limit; 30 s
-  leaves room for the default 100-row page of claims and starts. Deferred
-  reconciliation runs before the due fires and is not cut short.
+  leaves room for the default 100-row page of claims and starts. ~~Deferred
+  reconciliation runs before the due fires and is not cut short.~~ The
+  admission budget starts after deferred reconciliation and applies only when
+  `admit` is configured.
 - **D-REV-8. `at` is an absolute instant only (supersedes D-S4's local
   form and the croner DST fallback in Remaining).** `at` is epoch
   milliseconds (safe integer) or an ISO 8601 string that ends in `Z` or an
