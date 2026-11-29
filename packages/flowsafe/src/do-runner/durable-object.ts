@@ -56,6 +56,7 @@ import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
+  RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
   type WorkflowRemoteStepContinuationReader,
   type WorkflowRemoteStepResumeData,
@@ -715,6 +716,40 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       { ...result, summary: state.summary, cleanup },
       assertNoJournal,
     );
+  }
+
+  async #resolveWorkflowRemoteReader(runtime: RunnerRuntime) {
+    this.#workflowRemoteReader ??= await this.workflowRemoteSteps(
+      this.env,
+      runtime,
+    );
+    return this.#workflowRemoteReader;
+  }
+
+  async #settleClosedRunInvocationsBestEffort(
+    workflowId: string,
+    runId: string,
+  ): Promise<void> {
+    try {
+      const reader = await this.#resolveWorkflowRemoteReader(
+        this.#ensureRuntime(),
+      );
+      await reader?.settleClosedRunInvocations?.(workflowId, runId);
+    } catch (error) {
+      const log = JSON.stringify({
+        type: 'remote-step-run-close-settlement-error',
+        workflowId,
+        runId,
+        error: errorMessageOf(error),
+        ...(error instanceof DoStatusError ? { status: error.status } : {}),
+      });
+      if (
+        error instanceof RemoteStepSettlementFencedError ||
+        error instanceof ExecutionFencedError
+      )
+        console.warn(log);
+      else console.error(log);
+    }
   }
 
   async #completeTerminalEffects(
@@ -2120,6 +2155,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                 recovery.owner,
                 recovered.transition,
               );
+      if (recovered.kind === 'lifecycle')
+        await this.#settleClosedRunInvocationsBestEffort(
+          recovery.workflowId,
+          recovery.runId,
+        );
       const reconciled = await this.#reconcileSuspensionDeadlinesBestEffort(
         recovery.workflowId,
         recovery.runId,
@@ -2439,6 +2479,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         owner ?? settled.replayPrincipal,
         settled.transition,
       );
+      await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
     }
     if (summary) {
       try {
@@ -2919,12 +2960,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       const invocationId = parsed.invocationId;
       return this.#withOperationLock(async () => {
         const runtime = this.#ensureRuntime();
-        const reader =
-          this.#workflowRemoteReader ??
-          (await this.workflowRemoteSteps(this.env, runtime));
+        const reader = await this.#resolveWorkflowRemoteReader(runtime);
         if (!reader)
           return json({ error: 'remote steps are unavailable' }, 503);
-        this.#workflowRemoteReader = reader;
         const invocation = await reader.getWorkflow(invocationId);
         const deploymentId =
           this.env &&
@@ -3179,6 +3217,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner ?? principal,
           result,
         );
+        await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
         await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,
@@ -3243,6 +3282,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           // already settled or CAS-stale, taken after #loadSnapshot succeeded
           // on the same store — so it is an ordinary re-derivation, not a
           // conclusion drawn from a read that might not have reached storage.
+          await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
           await this.#reconcileSuspensionDeadlinesBestEffort(
             workflowId,
             runId,
@@ -3257,6 +3297,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner ?? principal,
           result,
         );
+        await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
         await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,

@@ -343,6 +343,115 @@ describe('remote step journal dispatch admission', () => {
     };
   }
 
+  it('settles pending, dispatched, and result-retained invocations of a closed workflow', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { workflowId, runId } = h.address;
+    const retained = await h.retainWorkflowResult(1_500);
+    h.setSummary({
+      ...h.summary({ query: 'pending' }),
+      suspendedAt: { execute: 600 },
+    });
+    const pending = await journal.registerWorkflow(h.address, 3_000, PRINCIPAL);
+    h.setSummary({
+      ...h.summary({ query: 'dispatched' }),
+      suspendedAt: { execute: 700 },
+    });
+    const dispatched = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const permit = await journal.issuePermit(dispatched.invocationId, 500);
+    await journal.consumePermit(permit);
+    const other = { ...h.address, runId: 'other-run' };
+    h.sqlite
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(other.workflowId, other.runId, '{"status":"suspended"}');
+    h.setSummary({ ...h.summary({ query: 'other' }), runId: other.runId });
+    const otherInvocation = await journal.registerWorkflow(
+      other,
+      3_000,
+      PRINCIPAL,
+    );
+    h.sqlite
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE run_id = ?',
+      )
+      .run('{"status":"success"}', runId);
+    await h.fence.transition({ expected: 'open', next: 'draining' });
+    h.setWorkflowNow(2_000);
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 3 },
+    );
+    expect(await journal.getWorkflow(pending.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(await journal.getWorkflow(dispatched.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'deadline-expired',
+      permitGeneration: 1,
+      permitConsumedAt: 1_000,
+    });
+    expect(await journal.getWorkflow(retained.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(await journal.getWorkflow(otherInvocation.invocationId)).toEqual(
+      otherInvocation,
+    );
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 0 },
+    );
+  });
+
+  it.each([
+    'terminal',
+    'absent',
+    'live',
+  ] as const)('sweeps a retained workflow result according to its %s run snapshot', async (snapshot) => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { invocationId } = await h.retainWorkflowResult(2_000);
+    const retained = await journal.readRetainedResult(invocationId);
+    if (snapshot === 'live') {
+      h.setWorkflowNow(2_000);
+    } else {
+      h.sqlite.exec(
+        snapshot === 'terminal'
+          ? `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`
+          : 'DELETE FROM mastra_workflow_snapshot',
+      );
+    }
+
+    const sweep = createRemoteStepExpirySweep({ journal, limit: 1 });
+    const result = await sweep();
+    if (snapshot === 'live') {
+      expect(result.settled).toBe(0);
+      expect(await journal.getWorkflow(invocationId)).toMatchObject({
+        status: 'result-retained',
+      });
+      expect(await journal.readRetainedResult(invocationId)).toEqual(retained);
+    } else {
+      expect(result.settled).toBe(1);
+      expect(await journal.getWorkflow(invocationId)).toMatchObject({
+        status: 'failed',
+        settlementOutcome: 'terminal-not-success',
+      });
+      expect(
+        h.sqlite
+          .prepare(
+            `SELECT result_json, result_digest FROM ${REMOTE_STEP_TABLE} WHERE invocation_id = ?`,
+          )
+          .get(invocationId),
+      ).toMatchObject({
+        result_json: '{"answer":42}',
+        result_digest: retained?.resultDigest,
+      });
+    }
+  });
+
   it.each([
     'pending',
     'unconsumed',
