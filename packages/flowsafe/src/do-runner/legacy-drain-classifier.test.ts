@@ -73,8 +73,8 @@ async function fixture() {
     db,
     fence,
     runtime: {
-      authoritativeStartState: async () => undefined,
-      authoritativeStatus: async () => undefined,
+      authoritativeStartState: async () => null,
+      authoritativeStatus: async () => null,
     },
     deploymentId: DEPLOYMENT,
     tablePrefix: PREFIX,
@@ -435,7 +435,7 @@ describe('classifyLegacyDrainRow', () => {
   it.each([
     REMOTE_STEPS,
     START_RESERVATIONS,
-  ])('blocks %s without complete census attestation', async (category) => {
+  ] as const)('blocks %s without complete census attestation', async (category) => {
     const h = await fixture();
     h.step('open');
     await h.reservation('open');
