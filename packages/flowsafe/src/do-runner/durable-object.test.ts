@@ -11841,7 +11841,7 @@ describe('DurableObjectRunner interrupted legs', () => {
     });
   });
 
-  it('resumes a persisted answer once when a fresh run object wakes', async () => {
+  it('resumes a persisted answer once when a fresh run object wakes after backoff', async () => {
     const {
       evicted,
       freshRunner,
@@ -11861,18 +11861,30 @@ describe('DurableObjectRunner interrupted legs', () => {
     vi.spyOn(runtime, 'resume').mockRejectedValueOnce(
       new Error('resume interrupted'),
     );
-    await expect(
-      topology.questions.answer(question, OWNER_PRINCIPAL, {
-        answers: { confirm: true },
-        idempotencyKey: 'confirm-1',
-      }),
-    ).rejects.toMatchObject({ status: 500 });
-    expect(await journal.storage.getAlarm?.()).not.toBeNull();
-
+    const firstAttemptAt = Date.now();
     const fresh = makeRuntime();
-    const recovered = freshRunner(fresh);
-    await recovered.alarm();
-    await recovered.alarm();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(firstAttemptAt);
+    try {
+      await expect(
+        topology.questions.answer(question, OWNER_PRINCIPAL, {
+          answers: { confirm: true },
+          idempotencyKey: 'confirm-1',
+        }),
+      ).rejects.toMatchObject({ status: 500 });
+      expect(await journal.storage.getAlarm?.()).not.toBeNull();
+
+      const recovered = freshRunner(fresh);
+      const retryAt = firstAttemptAt + 60_000;
+      now.mockReturnValue(retryAt - 1);
+      await recovered.alarm();
+      expect(resumed).not.toHaveBeenCalled();
+
+      now.mockReturnValue(retryAt);
+      await recovered.alarm();
+      await recovered.alarm();
+    } finally {
+      now.mockRestore();
+    }
     expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: true });
     await expect(
       fresh.status('question-workflow', 'run-question'),

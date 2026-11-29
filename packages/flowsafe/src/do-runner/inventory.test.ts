@@ -509,6 +509,7 @@ describe('deployment drain inventory', () => {
       ...WORK_CATEGORIES,
       'schedules',
       'signal-subscriptions',
+      'open-questions',
       'expired-remote-steps',
       'abandoned-start-reservations',
     ]);

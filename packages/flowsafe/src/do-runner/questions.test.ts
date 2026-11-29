@@ -66,7 +66,7 @@ async function questionHarness({
   authorizeAnswer?: DurableObjectRunLifecycleHooks['authorizeAnswer'];
   audit?: DurableObjectRunLifecycleHooks['audit'];
 } = {}) {
-  const deployment = 'test-deployment';
+  const deployment = 'testdeployment';
   const db = deploymentIdentityDatabase(deployment);
   const { createStep, createWorkflow, runtime } = init({ DB: db });
   const resumed = vi.fn();

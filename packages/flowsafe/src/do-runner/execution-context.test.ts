@@ -18,6 +18,7 @@ const EXPECTED_RESERVED_EXECUTION_CONTEXT_KEYS = [
   'breakwater.workflowScope',
   'breakwater.isolationScope',
   'mastra:goal',
+  'flowsafe.questionAnswer',
   'flowsafe.runProvenance',
   'flowsafe.runLifecycle',
   'flowsafe.legOutcome',
