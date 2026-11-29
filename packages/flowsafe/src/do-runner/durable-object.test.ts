@@ -3950,7 +3950,7 @@ describe('DurableObjectRunner.fetch', () => {
             },
           }),
       );
-      const database = testDatabase(f.storage);
+      const database: ResourceOwnershipDatabase = testDatabase(f.storage);
       const prepare = database.prepare.bind(database);
       const failedWrite = vi.fn(() => {
         throw new Error('injected D1 terminal write failure');
