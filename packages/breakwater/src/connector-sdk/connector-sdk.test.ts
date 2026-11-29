@@ -5919,7 +5919,10 @@ describe('createConnector egress-fetch runtime', () => {
     expect(vendor.calls[0]?.url).toBe('https://api.vendor.com/v1');
   });
 
-  it.each(['direct', 'single-tenant'])('strips a credential declared by %s policies from runtime.fetch redirects', async (policyKind) => {
+  it.each([
+    'direct',
+    'single-tenant',
+  ])('strips a credential declared by %s policies from runtime.fetch redirects', async (policyKind) => {
     const receivedKeys: (string | null)[] = [];
     const policies = {
       credentialHeaders: ['X-API-Key'],

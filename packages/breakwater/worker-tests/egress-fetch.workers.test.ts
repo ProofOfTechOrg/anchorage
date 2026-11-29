@@ -38,7 +38,7 @@ describe('guarded fetch error mode inside workerd', () => {
 describe('guarded fetch redirects inside workerd', () => {
   it('removes built-in and declared credentials from a same-origin hop', async () => {
     const observedHeaders: Headers[] = [];
-    const guarded = egressFetch(['api.example.com'], {
+    const credentialGuard = egressFetch(['api.example.com'], {
       credentialHeaders: ['X-API-Key'],
       fetch: async (url: string, init?: EgressRequestInit) => {
         observedHeaders.push(new Headers(init?.headers as HeadersInit));
@@ -48,7 +48,7 @@ describe('guarded fetch redirects inside workerd', () => {
       },
     });
 
-    const response = await guarded('https://api.example.com/start', {
+    const response = await credentialGuard('https://api.example.com/start', {
       headers: { authorization: 'Bearer dummy', 'x-api-key': 'dummy-key' },
     });
 
@@ -66,12 +66,12 @@ describe('guarded fetch redirects inside workerd', () => {
     ['http://api.example.com:443/final', 'EGRESS_REDIRECT_SCHEME_DOWNGRADE'],
     ['https://api.example.com:8443/final', 'EGRESS_REDIRECT_PORT_CHANGED'],
   ])('refuses the hop to %s before invoking the transport', async (location, code) => {
-    const fetch = vi.fn(async () =>
-      new Response(null, { status: 302, headers: { location } }),
+    const fetch = vi.fn(
+      async () => new Response(null, { status: 302, headers: { location } }),
     );
-    const guarded = egressFetch(['api.example.com'], { fetch });
+    const redirectGuard = egressFetch(['api.example.com'], { fetch });
 
-    const error = await guarded('https://api.example.com/start').catch(
+    const error = await redirectGuard('https://api.example.com/start').catch(
       (failure: unknown) => failure,
     );
 

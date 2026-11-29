@@ -222,7 +222,9 @@ describe('egress decision metadata', () => {
       retryable: false,
       details: { host, hop: 1 },
     });
-    expect((failure as EgressDeniedError).message).not.toMatch(/hidden|dummy-key/);
+    expect((failure as EgressDeniedError).message).not.toMatch(
+      /hidden|dummy-key/,
+    );
     expect(JSON.stringify(failure)).not.toContain('hidden');
     expect(JSON.stringify(failure)).not.toContain('dummy-key');
     expect(calls.map((call) => call.url)).toEqual([
@@ -331,14 +333,17 @@ describe('egress decision metadata', () => {
 });
 
 describe('egressFetch construction', () => {
-  it.each(['', 'X API Key', 'X-API-Key:', 'X-API-Key\n', 'X-Café'])(
-    'rejects invalid credential header name %j at construction',
-    (name) => {
-      expect(() =>
-        egressFetch(['api.example.com'], { credentialHeaders: [name] }),
-      ).toThrow(TypeError);
-    },
-  );
+  it.each([
+    '',
+    'X API Key',
+    'X-API-Key:',
+    'X-API-Key\n',
+    'X-Café',
+  ])('rejects invalid credential header name %j at construction', (name) => {
+    expect(() =>
+      egressFetch(['api.example.com'], { credentialHeaders: [name] }),
+    ).toThrow(TypeError);
+  });
 
   it('rejects allowlist entries that are not bare hostnames', () => {
     // #given / #when / #then
@@ -631,10 +636,12 @@ describe('egressFetch redirect following', () => {
     );
     const guarded = egressFetch(['api.example.com'], { fetch: fn });
 
-    await expect(guarded('http://api.example.com/start')).rejects.toMatchObject({
-      code: 'EGRESS_REDIRECT_PORT_CHANGED',
-      details: { host: 'api.example.com', hop: 2 },
-    });
+    await expect(guarded('http://api.example.com/start')).rejects.toMatchObject(
+      {
+        code: 'EGRESS_REDIRECT_PORT_CHANGED',
+        details: { host: 'api.example.com', hop: 2 },
+      },
+    );
     expect(calls.map((call) => call.url)).toEqual([
       'http://api.example.com/start',
       'https://api.example.com/secure',
