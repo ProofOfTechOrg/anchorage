@@ -185,6 +185,15 @@ function compileSchema(schema: z.ZodType, bounds: Bounds) {
 type TextPart = { type: 'text'; text: string };
 type TextMessage = { role: 'user' | 'assistant'; content: TextPart[] };
 
+function textDBMessage({ role, content }: TextMessage): MastraDBMessage {
+  return {
+    id: crypto.randomUUID(),
+    role,
+    createdAt: new Date(),
+    content: { format: 2, parts: content.map((part) => ({ ...part })) },
+  };
+}
+
 const TEXT_ONLY = 'GuardedAgent: structuredOutput requires text-only messages';
 
 function textParts(parts: readonly unknown[]): TextPart[] {
@@ -272,14 +281,36 @@ type Model = Exclude<
   Awaited<ReturnType<Agent['getModel']>>,
   { specificationVersion: 'v1' }
 >;
-type ModelCall = Parameters<
-  Extract<Model, { specificationVersion: 'v2' }>['doGenerate']
+type ModelCall<Version extends Model['specificationVersion']> = Parameters<
+  Extract<Model, { specificationVersion: Version }>['doGenerate']
 >[0];
 type ModelJsonSchema = NonNullable<
-  Extract<ModelCall['responseFormat'], { type: 'json' }>['schema']
+  Extract<ModelCall<'v2'>['responseFormat'], { type: 'json' }>['schema']
 >;
 type ModelRequestSettings = Omit<ModelFallbackSettings, 'timeout'> &
-  Pick<ModelCall, 'headers' | 'providerOptions'>;
+  Pick<ModelCall<'v2'>, 'headers' | 'providerOptions'>;
+type V2ProviderOptions = NonNullable<ModelCall<'v2'>['providerOptions']>;
+type ModelEntryProviderOptions = NonNullable<
+  ModelCall<'v3'>['providerOptions']
+>;
+
+function v2ProviderOptionValue(
+  value: Exclude<ModelEntryProviderOptions[string][string], undefined>,
+): V2ProviderOptions[string][string] {
+  if (Array.isArray(value)) return value.map(v2ProviderOptionValue);
+  if (value === null || typeof value !== 'object') return value;
+  return v2ProviderOptionRecord(value);
+}
+
+function v2ProviderOptionRecord(
+  record: ModelEntryProviderOptions[string],
+): V2ProviderOptions[string] {
+  return Object.fromEntries(
+    Object.entries(record).flatMap(([key, value]) =>
+      value === undefined ? [] : [[key, v2ProviderOptionValue(value)] as const],
+    ),
+  );
+}
 
 // Model settings must not introduce tools or override the guarded request.
 const GENERATION_SETTING_KEYS = new Set<string>([
@@ -298,7 +329,7 @@ const SAMPLING_SETTING_KEYS = new Set(['temperature', 'topP', 'topK']);
 interface StructuredModel {
   model: Awaited<ReturnType<Agent['getModel']>>;
   modelSettings?: ModelFallbackSettings;
-  providerOptions?: ModelCall['providerOptions'];
+  providerOptions?: ModelEntryProviderOptions;
   headers?: Record<string, string>;
 }
 
@@ -543,7 +574,15 @@ export async function generateGuardedObject({
   try {
     for (let repairs = 0; repairs <= bounds.maxRepairs; repairs++) {
       abortSignal?.throwIfAborted();
-      const messageList = new MessageList().add(attempts, 'input');
+      const inputMessages = attempts.map(({ role, content }) => {
+        // Mastra's core-message adapter keeps empty text as a placeholder.
+        const nonempty = content.filter(({ text }) => text !== '');
+        return textDBMessage({
+          role,
+          content: nonempty.length > 0 ? nonempty : content,
+        });
+      });
+      const messageList = new MessageList().add(inputMessages, 'input');
       await policy.processInput({
         messages: messageList.get.input.db(),
         messageList,
@@ -583,7 +622,15 @@ export async function generateGuardedObject({
         );
         settings = {
           ...generationSettings,
-          providerOptions,
+          providerOptions: providerOptions
+            ? Object.fromEntries(
+                Object.entries(providerOptions).flatMap(([name, entries]) =>
+                  entries === undefined
+                    ? []
+                    : [[name, v2ProviderOptionRecord(entries)] as const],
+                ),
+              )
+            : undefined,
           headers: headers
             ? Object.fromEntries(
                 Object.entries(headers).map(([key, value]) => [
@@ -770,15 +817,10 @@ async function saveExchange(
   ];
   await memory.saveMessages({
     memoryConfig,
-    messages: messages.map(
-      ({ role, content }): MastraDBMessage => ({
-        id: crypto.randomUUID(),
-        role,
-        threadId,
-        resourceId,
-        createdAt: new Date(),
-        content: { format: 2, parts: content },
-      }),
-    ),
+    messages: messages.map((message) => ({
+      ...textDBMessage(message),
+      threadId,
+      resourceId,
+    })),
   });
 }
