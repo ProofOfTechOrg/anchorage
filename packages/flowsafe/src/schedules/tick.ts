@@ -127,6 +127,11 @@ export interface ScheduleTickStore {
   listHeldSchedules?(now: number, limit?: number): Promise<FlowsafeSchedule[]>;
   getSchedule(id: string): Promise<Schedule | null>;
   claimScheduleFire(claim: ScheduleFireClaim): Promise<boolean>;
+  /** Read a claim by ID when its write throws. */
+  getTrigger?(
+    scheduleId: string,
+    triggerId: string,
+  ): Promise<ScheduleTrigger | null>;
   holdScheduleFire?(hold: ScheduleFireHold): Promise<boolean>;
   /** Read the latest deferred or published dispatch, even after history expires. */
   latestDispatchedTrigger?(scheduleId: string): Promise<ScheduleTrigger | null>;
@@ -511,11 +516,7 @@ export interface ScheduleTickResult {
   fired: number;
   /** Fires skipped before dispatch or deliberately dropped at the target. */
   skipped: number;
-  /**
-   * Errors (invalid target + start threw); the schedule was still advanced. A
-   * fire whose run-cap check or claim throws after its claim is stored counts
-   * here, and again in the pass that settles that claim.
-   */
+  /** Errors (invalid target + start threw); the schedule was still advanced. */
   failed: number;
   /** Fires whose trigger stays deferred after this pass; a later pass reconciles them. */
   deferred: number;
@@ -2106,20 +2107,66 @@ export function createScheduleTick(
         reconcileAfter: at,
       }),
     };
-    const claimed = await store.claimScheduleFire({
-      ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
-      scheduleId: schedule.id,
-      ...advance,
-      expectedNextFireAt: heldFireAt ?? advance.expectedNextFireAt,
-      ...(checkOverlap
-        ? { expectedLastRunId: schedule.lastRunId ?? null }
-        : {}),
-      ...(oneOff ? { complete: true } : {}),
-      ...(heldFireAt === undefined ? {} : { held: true }),
-      actualFireAt: at,
-      runId,
-      trigger: claimTrigger,
-    });
+    const settleClaimFailure = (
+      reason: 'run-cap-error' | 'post-claim-error',
+      error: unknown,
+    ): Promise<boolean> =>
+      settleTrigger(
+        result,
+        () =>
+          store.failDeferredTrigger(
+            claimTrigger.id,
+            schedule.id,
+            error instanceof Error ? error.message : String(error),
+            fireMetadata({ reason }),
+          ),
+        'failed',
+        {
+          scheduleId: schedule.id,
+          target: targetType,
+          outcome: 'failed',
+          reason,
+        },
+        runId,
+      );
+
+    let claimed: boolean;
+    try {
+      claimed = await store.claimScheduleFire({
+        ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
+        scheduleId: schedule.id,
+        ...advance,
+        expectedNextFireAt: heldFireAt ?? advance.expectedNextFireAt,
+        ...(checkOverlap
+          ? { expectedLastRunId: schedule.lastRunId ?? null }
+          : {}),
+        ...(oneOff ? { complete: true } : {}),
+        ...(heldFireAt === undefined ? {} : { held: true }),
+        actualFireAt: at,
+        runId,
+        trigger: claimTrigger,
+      });
+    } catch (error) {
+      let storedClaim: ScheduleTrigger | null | undefined;
+      try {
+        storedClaim = store.getTrigger
+          ? await store.getTrigger(schedule.id, claimTrigger.id)
+          : (await store.listDeferredTriggers()).find(
+              (trigger) =>
+                trigger.scheduleId === schedule.id &&
+                trigger.id === claimTrigger.id,
+            );
+      } catch (readError) {
+        result.deferred += 1;
+        logBookkeepingError(schedule.id, runId, readError);
+        return;
+      }
+      if (!storedClaim) throw error;
+      if (storedClaim.outcome === 'deferred') {
+        await settleClaimFailure('post-claim-error', error);
+      }
+      return;
+    }
     if (!claimed) {
       result.lost += 1;
       try {
@@ -2141,26 +2188,24 @@ export function createScheduleTick(
       return;
     }
 
-    const recordUndispatched = (
-      auditTarget: ScheduleTickAuditEvent['target'],
+    const recordUndispatched = async (
       outcome: 'failed' | 'skipped',
       reason: string,
       error?: string,
-    ): Promise<boolean> =>
-      settleTrigger(
-        result,
-        () =>
-          store.recordTrigger({
-            ...claimTrigger,
-            runId: null,
-            outcome,
-            error,
-            metadata: fireMetadata({ reason }),
-          }),
+    ): Promise<void> => {
+      await store.recordTrigger({
+        ...claimTrigger,
+        runId: null,
         outcome,
-        { scheduleId: schedule.id, target: auditTarget, outcome, reason },
+        error,
+        metadata: fireMetadata({ reason }),
+      });
+      result[outcome] += 1;
+      await auditOrLog(
+        { scheduleId: schedule.id, target: targetType, outcome, reason },
         runId,
       );
+    };
 
     const recordPublished = (
       auditTarget: ScheduleTickAuditEvent['target'],
@@ -2187,56 +2232,110 @@ export function createScheduleTick(
         dispatchedRunId,
       );
 
-    // 4. The claim consumes the occurrence even when preflight refuses it.
-    if ('reason' in preflight) {
-      await recordUndispatched(
-        targetType,
-        'failed',
-        preflight.reason,
-        preflight.error,
-      );
-      return;
-    }
+    const buildClaimedDispatch = async () => {
+      let failureReason: 'run-cap-error' | 'post-claim-error' =
+        'post-claim-error';
+      try {
+        if ('reason' in preflight) {
+          await recordUndispatched('failed', preflight.reason, preflight.error);
+          return;
+        }
 
-    const { target } = preflight;
-    const consultRunCap = () =>
-      options.runCap
-        ? options.runCap({
+        const { target } = preflight;
+        const consultRunCap = async () => {
+          if (!options.runCap) return true;
+          const input = {
             schedule: structuredClone(scheduleOrigin),
             target: scheduleAdmissionTarget(target),
             dispatchId,
-          })
-        : true;
-    if (target.type === 'agent') {
-      const firedRunId = runId;
-      const threaded = target.threadId !== undefined;
-      const topologyThreadId =
-        target.threadId ?? mintPathSafeId('scheduleThread');
-      const providerOptions = agentScheduleProviderOptions(schedule.id, target);
-
-      if (threaded) {
-        if (!options.signalAgent) {
-          await recordUndispatched(
-            'agent',
-            'skipped',
-            'agent-target-unsupported',
+          };
+          failureReason = 'run-cap-error';
+          const allowed = await options.runCap(input);
+          failureReason = 'post-claim-error';
+          return allowed;
+        };
+        const identifiers = { scheduleId: schedule.id, dispatchId, runId };
+        if (target.type === 'agent') {
+          const threaded = target.threadId !== undefined;
+          const threadId = target.threadId ?? mintPathSafeId('scheduleThread');
+          const providerOptions = agentScheduleProviderOptions(
+            schedule.id,
+            target,
           );
+          const agent = {
+            ...identifiers,
+            target: 'agent' as const,
+            agentId: target.agentId,
+            threadId,
+            agentTarget: target,
+          };
+          if (threaded) {
+            const signalAgent = options.signalAgent;
+            if (!signalAgent) {
+              await recordUndispatched('skipped', 'agent-target-unsupported');
+              return;
+            }
+            return {
+              dispatch: {
+                ...agent,
+                mode: 'signal',
+              } satisfies ScheduleTickDispatchRef,
+              providerOptions,
+              signalAgent,
+            };
+          }
+
+          const startAgent = options.startAgent;
+          if (!startAgent) {
+            await recordUndispatched('skipped', 'agent-target-unsupported');
+            return;
+          }
+          if (!(await consultRunCap())) {
+            await recordUndispatched('skipped', 'run-capped');
+            return;
+          }
+          return {
+            dispatch: {
+              ...agent,
+              mode: 'start',
+            } satisfies ScheduleTickDispatchRef,
+            providerOptions,
+            startAgent,
+          };
+        }
+
+        if (!(await consultRunCap())) {
+          await recordUndispatched('skipped', 'run-capped');
           return;
         }
-        const dispatch: ScheduleTickDispatchRef = {
-          scheduleId: schedule.id,
-          target: 'agent',
-          agentId: target.agentId,
-          threadId: topologyThreadId,
-          runId: firedRunId,
-          mode: 'signal',
-          dispatchId: claimTrigger.id,
-          agentTarget: target,
+        return {
+          dispatch: {
+            ...identifiers,
+            target: 'workflow',
+            workflowId: target.workflowId,
+            workflowTarget: target,
+          } satisfies ScheduleTickDispatchRef,
         };
-        if (!(await prepareDispatch(dispatch, claimTrigger, result))) return;
+      } catch (error) {
+        await settleClaimFailure(failureReason, error);
+      }
+    };
+
+    const pending = await buildClaimedDispatch();
+    if (!pending) return;
+    if (!(await prepareDispatch(pending.dispatch, claimTrigger, result)))
+      return;
+    if (pending.providerOptions !== undefined) {
+      const { dispatch, providerOptions } = pending;
+      const {
+        agentTarget: target,
+        threadId: topologyThreadId,
+        runId: firedRunId,
+      } = dispatch;
+      if (pending.signalAgent) {
         let receipt: ScheduleAgentDispatchReceipt;
         try {
-          receipt = await options.signalAgent({
+          receipt = await pending.signalAgent.call(options, {
             ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
             scheduleId: schedule.id,
             schedule: scheduleOrigin,
@@ -2296,33 +2395,9 @@ export function createScheduleTick(
         );
         return;
       }
-
-      if (!options.startAgent) {
-        await recordUndispatched(
-          'agent',
-          'skipped',
-          'agent-target-unsupported',
-        );
-        return;
-      }
-      if (!(await consultRunCap())) {
-        await recordUndispatched('agent', 'skipped', 'run-capped');
-        return;
-      }
-      const dispatch: ScheduleTickDispatchRef = {
-        scheduleId: schedule.id,
-        dispatchId: claimTrigger.id,
-        target: 'agent',
-        agentId: target.agentId,
-        threadId: topologyThreadId,
-        runId: firedRunId,
-        mode: 'start',
-        agentTarget: target,
-      };
-      if (!(await prepareDispatch(dispatch, claimTrigger, result))) return;
       let summary: { runId: string };
       try {
-        summary = await options.startAgent({
+        summary = await pending.startAgent.call(options, {
           ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
           scheduleId: schedule.id,
           schedule: scheduleOrigin,
@@ -2333,7 +2408,7 @@ export function createScheduleTick(
             : {}),
           runId: firedRunId,
           topologyThreadId,
-          threaded,
+          threaded: false,
           entryPath: 'schedule.fire',
           requestContext: target.requestContext ?? {},
           streamRequestContext:
@@ -2360,24 +2435,8 @@ export function createScheduleTick(
       return;
     }
 
-    // 5. Workflow target: consult the run cap.
-    if (!(await consultRunCap())) {
-      // Capped: the schedule stays healthy (already advanced) and is audited.
-      await recordUndispatched('workflow', 'skipped', 'run-capped');
-      return;
-    }
-
-    // 7. Fire the workflow run (runId is defined by construction here).
-    const firedRunId = runId;
-    const dispatch: ScheduleTickDispatchRef = {
-      scheduleId: schedule.id,
-      dispatchId: claimTrigger.id,
-      target: 'workflow',
-      workflowId: target.workflowId,
-      runId: firedRunId,
-      workflowTarget: target,
-    };
-    if (!(await prepareDispatch(dispatch, claimTrigger, result))) return;
+    const { dispatch: workflowDispatch } = pending;
+    const { workflowTarget } = workflowDispatch;
     // The try wraps ONLY the start() dispatch. A post-dispatch bookkeeping
     // failure (a transient recordTrigger/audit throw) must NOT be reclassified as
     // a start failure — that would double-count and audit a run that actually ran
@@ -2389,21 +2448,21 @@ export function createScheduleTick(
         scheduleId: schedule.id,
         schedule: scheduleOrigin,
         dispatchId: claimTrigger.id,
-        workflowId: target.workflowId,
-        runId: firedRunId,
-        inputData: target.inputData,
-        initialState: target.initialState,
-        requestContext: target.requestContext ?? {},
+        workflowId: workflowTarget.workflowId,
+        runId,
+        inputData: workflowTarget.inputData,
+        initialState: workflowTarget.initialState,
+        requestContext: workflowTarget.requestContext ?? {},
       });
     } catch (error) {
       await reconcileStartError(
-        dispatch,
+        workflowDispatch,
         {
           ...claimTrigger,
           error: error instanceof Error ? error.message : String(error),
           metadata: triggerMetadata({
             ...(claimTrigger.metadata ?? {}),
-            dispatchRef: dispatch,
+            dispatchRef: workflowDispatch,
           }),
         },
         error,
@@ -2414,7 +2473,7 @@ export function createScheduleTick(
     // The run WAS dispatched. Record it as `published` (write-once at dispatch,
     // per core's ScheduleTriggerOutcome doc). Bookkeeping failures are logged
     // locally and do not reclassify the successful dispatch as a start failure.
-    await recordPublished('workflow', summary.runId ?? firedRunId, dispatch);
+    await recordPublished('workflow', summary.runId ?? runId, workflowDispatch);
   };
 
   const idlePass = (): ScheduleTickResult => ({
