@@ -10,6 +10,7 @@
 
 import type { RequestContext } from '@mastra/core/request-context';
 
+import type { AgentDecisionCode } from '../agent-decision.js';
 import type {
   ConnectorDecisionCode,
   ConnectorPolicyName,
@@ -202,7 +203,7 @@ export interface AuditEvent {
   resource: string;
   /** 'error' = the gate itself failed (evaluator/getActor threw), not a denial. */
   decision: 'allowed' | 'denied' | 'error';
-  decisionCode?: ConnectorDecisionCode;
+  decisionCode?: ConnectorDecisionCode | AgentDecisionCode;
   retryable?: boolean;
   policyKind?: ConnectorPolicyName;
   /** Human-readable decision or failure reason. */

@@ -57,7 +57,8 @@ const concatenateOutput = (value: unknown) => ({
   type: 'text',
   value: (value as typeof raw).first + (value as typeof raw).second,
 });
-const POLICY_FAILED = 'policy evaluation failed';
+const POLICY_FAILED =
+  'POLICY_EVALUATION_FAILED: a content policy could not be evaluated';
 const PROCESSOR_FAILED = 'input processor failed';
 const ASSET_ORIGIN_DENIED = 'input asset URL origin is not allowed';
 const ASSET_SCHEME_DENIED = 'input asset URL scheme is not allowed';
@@ -1877,7 +1878,7 @@ describe('RBACMiddleware actor lookups on both agent loops', () => {
   }
 
   const LOOKUPS: ReadonlyArray<
-    [string, () => Actor | undefined, string, 'error' | 'denied']
+    [string, () => Actor | undefined, string, 'error' | 'denied', string]
   > = [
     [
       'a lookup that throws',
@@ -1886,6 +1887,7 @@ describe('RBACMiddleware actor lookups on both agent loops', () => {
       },
       'actor lookup failed',
       'error',
+      'RBAC_ACTOR_LOOKUP_FAILED',
     ],
     [
       'an actor whose id getter throws',
@@ -1898,18 +1900,20 @@ describe('RBACMiddleware actor lookups on both agent loops', () => {
         }) as Actor,
       'actor lookup failed',
       'error',
+      'RBAC_ACTOR_LOOKUP_FAILED',
     ],
     [
       'an actor of an undeclared kind',
       () => ({ id: 'u', role: 'operator', kind: 'robot' }) as unknown as Actor,
       'principal kind is not declared',
       'denied',
+      'RBAC_PRINCIPAL_KIND_UNDECLARED',
     ],
   ];
 
   it.each(
     LOOKUPS,
-  )('denies %s with one audit record before the model, on generate, stream and the durable loop', async (_label, getActor, reason, decision) => {
+  )('denies %s with one audit record before the model, on generate, stream and the durable loop', async (_label, getActor, reason, decision, code) => {
     for (const loop of LOOPS) {
       // #given
       const prompts: unknown[] = [];
@@ -1929,7 +1933,7 @@ describe('RBACMiddleware actor lookups on both agent loops', () => {
       // #then
       expect({ loop, tripwire, prompts }).toEqual({
         loop,
-        tripwire: reason,
+        tripwire: expect.stringMatching(new RegExp(`^${code}:`)),
         prompts: [],
       });
       expect(eventsOf(audit, 'agent.input.authorize')).toMatchObject([
@@ -3082,7 +3086,7 @@ describe('a refused standard-loop call', () => {
       // #then
       expect({ loop, ...summary(output) }).toEqual({
         loop,
-        reason: "role 'operator' is not in allowed roles [admin]",
+        reason: expect.stringMatching(/^RBAC_ROLE_DENIED:/),
         processorId: 'breakwater-rbac',
         text: '',
         finishReason: 'other',
