@@ -27,6 +27,7 @@ import {
   beginIdempotentStart,
   type ExecutionFenceWiring,
   isPathSafeId,
+  type PauseRunOptions,
   type PersistedStartResult,
   type RunSummary,
   requireStartIdempotency,
@@ -35,7 +36,10 @@ import {
   type StartReservation,
   type StartReservationReading,
 } from '../do-runner/index.js';
-import { assertRunInputDepth } from '../do-runner/runtime.js';
+import {
+  assertRunInputDepth,
+  parsePauseRunOptions,
+} from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
 import { internalErrorResponse } from '../internal-error-response.js';
 import { queueApprovalForSuspension } from './approval-bridge.js';
@@ -103,6 +107,12 @@ export interface RunRouterOptions {
     runId: string,
     principal: ExecutionPrincipal,
     replayOnly: boolean,
+  ) => Promise<RunSummary>;
+  pause?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: PauseRunOptions,
   ) => Promise<RunSummary>;
   /** Host policy that must pass immediately before a validated run start. */
   beforeStart?: (
@@ -695,6 +705,20 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
             context.principal,
             replayOnly,
           ),
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
+        action === 'pause' &&
+        workflowId &&
+        runId &&
+        options.pause
+      ) {
+        const body = parsePauseRunOptions(await readJson(request));
+        return json(
+          await options.pause(workflowId, runId, context.principal, body),
         );
       }
 

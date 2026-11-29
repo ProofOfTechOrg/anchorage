@@ -20,6 +20,7 @@ import {
   type ProofEntryExpectation,
   RunAdmissionConflictError,
 } from './execution-admission.js';
+import { LEG_OUTCOME_CONTEXT_KEY } from './execution-context.js';
 import {
   admitsRunStart,
   captureExecutionFenceAdmissionSchema,
@@ -38,6 +39,7 @@ import {
   type InitialRunAdmission,
   type InitialTerminalizationRequest,
   type InitialTerminalizationResult,
+  isEntryBoundarySnapshot,
 } from './fenced-workflow-capability.js';
 import { definitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
 import { isPathSafeId } from './path-safe-id.js';
@@ -63,6 +65,7 @@ import {
 import { RESOURCE_OWNER_TABLE } from './run-storage-tables.js';
 import {
   isRunStatus,
+  isTerminalRunStatus,
   terminalStateFields,
   terminalStateUpdate,
 } from './run-terminal-state.js';
@@ -640,10 +643,21 @@ function mastraSnapshotRow(args: PersistInput, nowIso: string) {
           : typeof resource === 'object'
             ? JSON.stringify(resource)
             : resource,
-    snapshot: JSON.stringify(snapshot),
+    snapshot: JSON.stringify(withoutLegOutcome(snapshot)),
     createdAt: createdAt ? createdAt.toISOString() : nowIso,
     updatedAt: updatedAt ? updatedAt.toISOString() : nowIso,
   };
+}
+
+function withoutLegOutcome(snapshot: PersistInput['snapshot']) {
+  if (
+    !snapshot.requestContext ||
+    !(LEG_OUTCOME_CONTEXT_KEY in snapshot.requestContext)
+  )
+    return snapshot;
+  const requestContext = { ...snapshot.requestContext };
+  delete requestContext[LEG_OUTCOME_CONTEXT_KEY];
+  return { ...snapshot, requestContext };
 }
 
 const LIFECYCLE_JSON_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
@@ -764,13 +778,93 @@ function lifecycleMergeSql(stored: string, incoming: string): string {
     ELSE 'as written' END`;
 }
 
-const UPSERT_SNAPSHOT_SQL = `CASE (${lifecycleMergeSql('snapshot', 'excluded.snapshot')})
-    WHEN 'stored lifecycle' THEN json_set(excluded.snapshot, ${lifecyclePath()},
-      snapshot -> ${lifecyclePath()})
-    WHEN 'stored intent' THEN json_set(excluded.snapshot,
+function mergedLifecycleSql(stored: string, incoming: string): string {
+  return `CASE (${lifecycleMergeSql(stored, incoming)})
+    WHEN 'stored lifecycle' THEN json_set(${incoming}, ${lifecyclePath()},
+      ${stored} -> ${lifecyclePath()})
+    WHEN 'stored intent' THEN json_set(${incoming},
       ${lifecyclePath('transitionIntent')},
-      snapshot -> ${lifecyclePath('transitionIntent')})
-    ELSE excluded.snapshot END`;
+      ${stored} -> ${lifecyclePath('transitionIntent')})
+    ELSE ${incoming} END`;
+}
+
+function mergePauseSql(stored: string, merged: string): string {
+  return `CASE
+    WHEN ${lifecycleSql(stored, 'pause')} IS NOT NULL
+      AND json_type(${merged}, ${lifecyclePath()}) = 'object'
+    THEN json_set(${merged}, ${lifecyclePath('pause')},
+      ${stored} -> ${lifecyclePath('pause')})
+    ELSE ${merged} END`;
+}
+
+const UPSERT_SNAPSHOT_SQL = mergedLifecycleSql('snapshot', 'excluded.snapshot');
+const PAUSE_MERGE_SQL = mergePauseSql('snapshot', UPSERT_SNAPSHOT_SQL);
+const MAX_REVISION_SQL = Number.MAX_SAFE_INTEGER;
+
+function pauseBoundaryCandidateSql(table: string): string {
+  const merged = mergedLifecycleSql('snapshot', '?4');
+  // RETURNING reads the eligibility evaluated before the upsert writes.
+  return `WITH pause_candidate AS MATERIALIZED (
+    SELECT coalesce((SELECT CASE
+      WHEN NOT json_valid(snapshot) OR NOT json_valid(?4) THEN 0
+      WHEN ${STORED_UNSETTLED_SQL}
+        AND json_type(snapshot, ${lifecyclePath('pause')}) = 'object'
+        AND ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
+        AND ${lifecycleSql('snapshot', 'pause.honoringAt')} IS NULL
+        AND ${lifecycleSql('snapshot', 'transitionIntent')} IS NULL
+        AND ${lifecycleSql(merged, 'transitionIntent')} IS NULL
+        AND ${lifecycleSql(merged, 'revision')} < ${MAX_REVISION_SQL - 1}
+      THEN 1 ELSE 0 END FROM ${table}
+      WHERE workflow_name = ?1 AND run_id = ?2), 0) AS eligible
+  )`;
+}
+
+const STAMP_PAUSE_SQL = `json_set(${PAUSE_MERGE_SQL},
+  ${lifecyclePath('pause.honoringAt')}, json(?7),
+  ${lifecyclePath('revision')}, ${lifecycleSql(UPSERT_SNAPSHOT_SQL, 'revision')} + 1)`;
+
+async function persistPausedSnapshot(
+  database: InitialAdmissionDatabase,
+  table: string,
+  row: ReturnType<typeof mastraSnapshotRow>,
+  now: number,
+  revision: number,
+): Promise<boolean> {
+  const captured = captureStatementResult(
+    await database
+      .prepare(`
+    UPDATE ${table}
+    SET snapshot = json_set(?3, '$.status', 'paused',
+      ${lifecyclePath()}, json_remove(json_set(snapshot -> ${lifecyclePath()},
+        '$.pause.pausedAt', json(?4),
+        '$.pause.generation', ${lifecycleSql('snapshot', 'revision')} + 1,
+        '$.revision', ${lifecycleSql('snapshot', 'revision')} + 1), '$.pause.honoringAt')),
+      updatedAt = ?5
+    WHERE workflow_name = ?1 AND run_id = ?2
+      AND CASE WHEN json_valid(snapshot) AND json_valid(?3)
+        THEN ${STORED_UNSETTLED_SQL}
+          AND ${sameStartSql('snapshot', '?3')}
+          AND json_extract(snapshot, '$.status') = 'running'
+          AND coalesce(json_type(?3, '$.requestContext'), 'object') = 'object'
+          AND ${lifecycleSql('snapshot', 'pause.honoringAt')} IS NOT NULL
+          AND ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
+          AND ${lifecycleSql('snapshot', 'transitionIntent')} IS NULL
+          AND ${lifecycleSql('snapshot', 'revision')} = json(?6)
+        ELSE 0 END
+    RETURNING workflow_name
+  `)
+      .bind(
+        row.workflowName,
+        row.runId,
+        row.snapshot,
+        String(now),
+        row.updatedAt,
+        String(revision),
+      )
+      .all(),
+  );
+  return writtenRowCount(captured) === 1;
+}
 
 /**
  * A stored row's liveness for a leg's touch: 1 unsettled, 0 settled, NULL for
@@ -934,19 +1028,30 @@ function mergedSnapshot(
   incomingText: string,
   merge: LifecycleMerge,
 ): string {
-  if (merge === 'as written' || !incoming.snapshot || !stored.lifecycle)
+  if (!incoming.snapshot) return incomingText;
+  const terminal = isTerminalRunStatus(incoming.snapshot.status);
+  const pause = stored.lifecycle?.pause;
+  if (
+    merge === 'as written' &&
+    (!incoming.lifecycle ||
+      (terminal ? incoming.lifecycle.pause === undefined : pause === undefined))
+  )
     return incomingText;
   const context = (incoming.snapshot.requestContext ?? {}) as Record<
     string,
     unknown
   >;
-  const lifecycle =
+  const lifecycle: Record<string, unknown> =
     merge === 'stored lifecycle'
-      ? stored.lifecycle
+      ? { ...stored.lifecycle }
       : {
           ...incoming.lifecycle,
-          transitionIntent: stored.lifecycle.transitionIntent,
+          ...(merge === 'stored intent'
+            ? { transitionIntent: stored.lifecycle?.transitionIntent }
+            : {}),
         };
+  if (terminal) delete lifecycle.pause;
+  else if (pause !== undefined) lifecycle.pause = pause;
   return JSON.stringify({
     ...incoming.snapshot,
     requestContext: { ...context, [RUN_LIFECYCLE_CONTEXT_KEY]: lifecycle },
@@ -1293,6 +1398,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
       this.#admission = Object.freeze({
         database,
         tablePrefix,
+        supportsPause: true as const,
         withInitialAdmission: <T>(
           input: InitialRunAdmission,
           createRun: () => Promise<T>,
@@ -1458,7 +1564,11 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     const scope = this.#scopes.getStore();
     if (!scope) {
       const capability = this.#admission;
-      if (!capability) return super.persistWorkflowSnapshot(args);
+      if (!capability)
+        return super.persistWorkflowSnapshot({
+          ...args,
+          snapshot: withoutLegOutcome(args.snapshot),
+        });
       return this.#persistUnlessSettled(capability, args);
     }
     if (
@@ -1492,29 +1602,73 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     capability: FencedWorkflowAdmissionCapability,
     args: PersistInput,
   ): Promise<void> {
-    const row = mastraSnapshotRow(args, new Date().toISOString());
+    const now = Date.now();
+    const row = mastraSnapshotRow(args, new Date(now).toISOString());
     const { database, tablePrefix } = capability;
+    const table = `"${tablePrefix}mastra_workflow_snapshot"`;
     const leg = this.#storedRuns.getStore();
     const ownRun =
       leg?.workflowId === row.workflowName && leg.runId === row.runId
         ? leg
         : undefined;
+    const { snapshot } = args;
+    const pauseAbortRevision =
+      snapshot.status === 'canceled' ? ownRun?.pauseAbortRevision : undefined;
+    if (
+      pauseAbortRevision !== undefined &&
+      (await persistPausedSnapshot(
+        database,
+        table,
+        row,
+        now,
+        pauseAbortRevision,
+      ))
+    )
+      return;
+    const entry = snapshot.activePaths?.[0];
+    const boundary =
+      ownRun?.onPauseBoundary &&
+      entry !== undefined &&
+      isEntryBoundarySnapshot(snapshot) &&
+      snapshot.serializedStepGraph?.[entry + 1] !== undefined;
+    const eligible = '(SELECT eligible FROM pause_candidate)';
+    const terminal = isTerminalRunStatus(snapshot.status);
+    const merged = terminal
+      ? `json_remove(${UPSERT_SNAPSHOT_SQL}, ${lifecyclePath('pause')})`
+      : PAUSE_MERGE_SQL;
+    const pauseAbortFallback =
+      pauseAbortRevision === undefined
+        ? ''
+        : `AND CASE WHEN json_valid(snapshot)
+          THEN ${lifecycleSql('snapshot', 'transitionIntent')} IS NOT NULL
+          ELSE 0 END`;
     // The leg stored this run's row and the row is gone: another instance
     // settled the run and retention removed it, so inserting the row would
     // store the run again as unsettled.
     const insertGuard = ownRun?.rowStored
-      ? `AND EXISTS (SELECT 1 FROM "${tablePrefix}mastra_workflow_snapshot"
+      ? `AND EXISTS (SELECT 1 FROM ${table}
           WHERE workflow_name = ?1 AND run_id = ?2)`
       : '';
     const result = await database
-      .prepare(`INSERT INTO "${tablePrefix}mastra_workflow_snapshot"
+      .prepare(`${boundary ? pauseBoundaryCandidateSql(table) : ''}
+      INSERT INTO ${table}
       (workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt)
       SELECT ?1, ?2, ?3, ?4, ?5, ?6
-      WHERE json_valid(?4) ${insertGuard}
+      WHERE json_valid(?4) ${insertGuard} ${boundary ? `AND ${eligible} IN (0, 1)` : ''}
       ON CONFLICT (workflow_name, run_id) DO UPDATE
-        SET snapshot = ${UPSERT_SNAPSHOT_SQL}, updatedAt = excluded.updatedAt
+        SET snapshot = ${boundary ? `CASE WHEN ${eligible} = 1 THEN ${STAMP_PAUSE_SQL} ELSE ${merged} END` : merged},
+          updatedAt = excluded.updatedAt
         WHERE ${SETTLED_ROW_GUARD_SQL}
-      RETURNING workflow_name`)
+          AND CASE WHEN json_valid(snapshot)
+            THEN ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
+            ELSE 0 END
+          ${pauseAbortFallback}
+      RETURNING workflow_name${
+        boundary
+          ? `, ${eligible} AS honored,
+        snapshot -> ${lifecyclePath()} AS lifecycle`
+          : ''
+      }`)
       .bind(
         row.workflowName,
         row.runId,
@@ -1522,10 +1676,22 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         row.snapshot,
         row.createdAt,
         row.updatedAt,
+        ...(boundary ? [String(now)] : []),
       )
       .all();
-    if (writtenRowCount(captureStatementResult(result)) === 1) {
+    const captured = captureStatementResult(result);
+    if (writtenRowCount(captured) === 1) {
       if (ownRun) ownRun.rowStored = true;
+      if (boundary && captured.results[0]?.honored === 1) {
+        const value = captured.results[0].lifecycle;
+        const lifecycle =
+          typeof value === 'string'
+            ? parseRunLifecycle(JSON.parse(value))
+            : undefined;
+        if (lifecycle?.pause?.honoringAt === undefined)
+          throw new Error('pause boundary lifecycle is malformed');
+        ownRun?.onPauseBoundary?.(lifecycle);
+      }
       return;
     }
     // The guard refused a readable row, or the write is not storable; a row
@@ -1542,6 +1708,8 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         throw new RunStateNotStorableError(row.workflowName, row.runId);
       throw new RunSettledConflictError(row.workflowName, row.runId);
     }
+    if (pauseAbortRevision !== undefined)
+      throw new RunSettledConflictError(row.workflowName, row.runId);
     // Persists through this storage over one run's unreadable row run one at a
     // time, so they do not make each other's compare-and-set miss.
     await serializedByKey(

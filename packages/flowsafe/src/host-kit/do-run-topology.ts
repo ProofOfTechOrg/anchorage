@@ -21,6 +21,7 @@ import {
   deploymentIdentityHeaders,
   EXECUTION_PRINCIPAL_HEADER,
   InvalidRunRequestError,
+  type PauseRunOptions,
   type RunLifecycleCas,
   type RunSummary,
   stampMutationEpoch,
@@ -108,6 +109,12 @@ export interface DoRunLifecycleTopology extends DoRunTopology {
     principal: ExecutionPrincipal,
     replayOnly?: boolean,
   ): Promise<RunSummary>;
+  pause?(
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    options: PauseRunOptions,
+  ): Promise<RunSummary>;
   timeOut(
     workflowId: string,
     runId: string,
@@ -136,7 +143,7 @@ export interface DoRunRemoteStepTopology extends DoRunLifecycleTopology {
 export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
-): DoRunRemoteStepTopology {
+): DoRunRemoteStepTopology & Required<Pick<DoRunLifecycleTopology, 'pause'>> {
   // One DO per (workflowId, runId): the name join is unambiguous because
   // PATH_SAFE_ID_PATTERN excludes ':' from both ids.
   const stub = (workflowId: string, runId: string): RunnerStubLike =>
@@ -303,6 +310,20 @@ export function createDoRunTopology<Id>(
       return doSummary(response);
     },
     resume,
+    pause: async (workflowId, runId, principal, options) =>
+      doSummary(
+        await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/pause`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+              'content-type': 'application/json',
+              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+            }),
+            body: JSON.stringify(options),
+          },
+        ),
+      ),
     terminate: async (workflowId, runId, principal, replayOnly = false) =>
       doSummary(
         await stub(workflowId, runId).fetch(

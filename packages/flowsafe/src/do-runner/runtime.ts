@@ -63,6 +63,7 @@ import {
 } from './execution-admission.js';
 import {
   isReservedExecutionContextKey,
+  LEG_OUTCOME_CONTEXT_KEY,
   RUN_PROVENANCE_CONTEXT_KEY,
   stripReservedExecutionContext,
 } from './execution-context.js';
@@ -75,6 +76,7 @@ import {
 import {
   FENCED_WORKFLOW_STORAGE,
   type FencedWorkflowAdmissionCapability,
+  isEntryBoundarySnapshot,
 } from './fenced-workflow-capability.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
 import { mastraRegistryEntries } from './mastra-registry.js';
@@ -91,9 +93,13 @@ import {
   canonicalScheduleDispatch,
   failureEnvelope,
   hasDisputedSettlement,
+  isPauseLegAbort,
+  isPauseReason,
   isSettledLegAbort,
   legAbortReason,
   lifecycleFromRequestContext,
+  nextLifecycleRevision,
+  pauseLegAbortReason,
   projectTerminalLifecycle,
   RUN_FAILURE_MARKERS,
   RUN_LIFECYCLE_CONTEXT_KEY,
@@ -290,6 +296,57 @@ export class InvalidRunRequestError extends Error {
   }
 }
 
+export class PauseConflictError extends DoStatusError {
+  readonly status = 409;
+  readonly reason = { code: 'PAUSE_CONFLICT' } as const;
+
+  constructor() {
+    super('a different pause request is already recorded for this run');
+    this.name = 'PauseConflictError';
+  }
+}
+
+export class PauseUnsupportedError extends DoStatusError {
+  readonly status = 409;
+  readonly reason = { code: 'PAUSE_UNSUPPORTED' } as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'PauseUnsupportedError';
+  }
+}
+
+export class PauseHoldsScheduleError extends DoStatusError {
+  readonly status = 409;
+  readonly reason = { code: 'PAUSE_HOLDS_SCHEDULE' } as const;
+
+  constructor() {
+    super(
+      'the schedule overlap policy skip or queue_one will skip or hold fires while the run is paused',
+    );
+    this.name = 'PauseHoldsScheduleError';
+  }
+}
+
+export interface PauseRunOptions {
+  reason: string;
+  holdsSchedule?: boolean;
+}
+
+/** @internal Validate the pause request before passing it across a host boundary. */
+export function parsePauseRunOptions(value: unknown): PauseRunOptions {
+  if (value === null || typeof value !== 'object' || Array.isArray(value))
+    throw new InvalidRunRequestError('pause body must be an object');
+  const { reason, holdsSchedule } = value as Record<string, unknown>;
+  if (!isPauseReason(reason))
+    throw new InvalidRunRequestError(
+      'pause requires a reason of 1 to 500 characters',
+    );
+  if (holdsSchedule !== undefined && typeof holdsSchedule !== 'boolean')
+    throw new InvalidRunRequestError('holdsSchedule must be a boolean');
+  return { reason, ...(holdsSchedule === undefined ? {} : { holdsSchedule }) };
+}
+
 // Only core's own shapes of a caller-fixable refusal answer 400: anchored
 // leading text, never a substring a foreign error can carry. The schema
 // violation is read by id and category because `instanceof` fails across
@@ -323,6 +380,11 @@ function asClientError(error: unknown): InvalidRunRequestError | undefined {
 export interface RunSummary {
   runId: string;
   status: RunStatus;
+  pauseRequestedAt?: number;
+  pausedAt?: number;
+  pausedBy?: RunLifecyclePrincipal;
+  pauseReason?: string;
+  pauseGeneration?: number;
   /** Durable execution provenance used by approval reconciliation. */
   requestedBy?: string;
   /** Principal kind paired with `requestedBy`; absent on legacy snapshots. */
@@ -390,6 +452,7 @@ const RUN_STATE_FIELDS: WorkflowStateField[] = [
 const RESUME_STATE_FIELDS: WorkflowStateField[] = [
   ...RUN_STATE_FIELDS,
   'payload',
+  'serializedStepGraph',
 ];
 
 /** @internal One physical observation; this does not certify a logical root. */
@@ -568,6 +631,21 @@ function resolveResumeStep(
   return suspended.length === 1 ? suspended[0]?.split('.') : undefined;
 }
 
+function suspendedInsideForeach(
+  state: Pick<WorkflowState, 'suspendedPaths' | 'serializedStepGraph'>,
+  step?: string[],
+): boolean {
+  const paths = state.suspendedPaths ?? {};
+  const candidates = step
+    ? [paths[step.join('.')] ?? paths[step[0] ?? '']]
+    : Object.values(paths);
+  return candidates.some(
+    ([entry] = []) =>
+      entry !== undefined &&
+      state.serializedStepGraph?.[entry]?.type === 'foreach',
+  );
+}
+
 // The live attempt for a step. Repeated steps (foreach) store an array of
 // attempts, so the current suspension/resume is the latest; a single-run step
 // stores one entry.
@@ -661,6 +739,14 @@ function summarizeState(
     return summaryWithRequester(summary, requestedBy, requestedByKind);
   }
   summaryWithRequester(summary, requestedBy, requestedByKind);
+  const pause = lifecycle?.pause;
+  if (pause && !isTerminalRunStatus(state.status)) {
+    summary.pauseRequestedAt = pause.requestedAt;
+    summary.pausedBy = pause.requestedBy;
+    summary.pauseReason = pause.reason;
+    summary.pauseGeneration = pause.generation;
+    if (pause.pausedAt !== undefined) summary.pausedAt = pause.pausedAt;
+  }
   if (state.status === 'success') {
     summary.result = state.result;
   } else if (state.status === 'failed') {
@@ -1450,7 +1536,7 @@ export type InterruptedRunSettlement =
       /** Its first replay principal, for an owner already released. */
       replayPrincipal: RunLifecyclePrincipal;
     }
-  | { kind: 'interrupted'; summary: RunSummary };
+  | { kind: 'interrupted' | 'paused'; summary: RunSummary };
 
 type RecoveryTargetExpectation =
   | { readonly kind: 'workflow' }
@@ -1878,6 +1964,7 @@ export class RunnerRuntime {
             lifecycle,
           );
           active.requestContext = requestContext;
+          this.#enablePauseBoundary(active);
           if (options.onPreparedStartIdentity)
             await Reflect.apply(options.onPreparedStartIdentity, undefined, [
               execution,
@@ -2008,6 +2095,12 @@ export class RunnerRuntime {
             );
             const result = await executionPromise;
             this.#throwIfSettledLeg(active, workflowId, runId);
+            if (
+              result.status === 'canceled' &&
+              isPauseLegAbort(active.run?.abortController.signal.reason) &&
+              (await this.#commitPause(workflowId, runId, active))
+            )
+              return;
             await this.#reconcileTerminalState(
               workflowId,
               runId,
@@ -2132,6 +2225,9 @@ export class RunnerRuntime {
         const { requestContext, lifecycle, nextCounts } = prepared;
         active.requestContext = requestContext;
         active.lifecycle = lifecycle;
+        const resumedStep = resolveResumeStep(options.step, state);
+        if (!suspendedInsideForeach(state, resumedStep))
+          this.#enablePauseBoundary(active);
         const check = async () => {
           const current = await this.#assertRetainedResume(
             source,
@@ -2202,6 +2298,12 @@ export class RunnerRuntime {
           );
           const resumed = await executionPromise;
           this.#throwIfSettledLeg(active, workflowId, runId);
+          if (
+            resumed.status === 'canceled' &&
+            isPauseLegAbort(active.run?.abortController.signal.reason) &&
+            (await this.#commitPause(workflowId, runId, active))
+          )
+            return resumed;
           await this.#reconcileTerminalState(
             workflowId,
             runId,
@@ -2228,6 +2330,20 @@ export class RunnerRuntime {
           await this.#settleStartReservation(selected);
           return selected.summary;
         }
+        if (
+          source.storage === 'd1' &&
+          source.capability.supportsPause &&
+          (result.status === 'suspended' ||
+            isPauseLegAbort(active.run?.abortController.signal.reason))
+        ) {
+          const summary = await this.#summaryAfterPersist(
+            workflowId,
+            runId,
+            source,
+            provenance,
+          );
+          if (summary.pauseGeneration !== undefined) return summary;
+        }
         return summarize(
           runId,
           result,
@@ -2251,6 +2367,108 @@ export class RunnerRuntime {
         await leaveLeg();
       }
     });
+  }
+
+  /** Request a cooperative pause without waiting for the executing leg. */
+  async requestPause(
+    workflowId: string,
+    runId: string,
+    principal: RunLifecyclePrincipal,
+    options: PauseRunOptions,
+  ): Promise<RunSummary> {
+    const { reason, holdsSchedule } = parsePauseRunOptions(options);
+    if (
+      !isExecutionPrincipalKind(principal?.kind) ||
+      !isExecutionPrincipalId(principal?.id)
+    )
+      throw new InvalidRunRequestError('pause principal is malformed');
+    const requestedBy = { kind: principal.kind, id: principal.id };
+    this.#getWorkflow(workflowId);
+    return this.#withLifecycleLock(workflowId, runId, () =>
+      this.#retryOnRowChange(workflowId, runId, async () => {
+        const active = this.#activeRuns.get(this.#runKey(workflowId, runId));
+        const source =
+          active?.source ?? (await this.#captureWorkflowStorage(workflowId));
+        if (
+          source.storage !== 'd1' ||
+          !source.capability.supportsPause ||
+          !source.enterStoredRun ||
+          !source.replace ||
+          !source.touch
+        )
+          throw new PauseUnsupportedError('storage cannot honor a pause');
+        const { state, row } = await this.#readForTransition(
+          source,
+          workflowId,
+          runId,
+        );
+        if (!row) throw new RunStateUnreadableError(workflowId, runId);
+        const lifecycle = lifecycleFromRequestContext(state.requestContext);
+        const provenance = runProvenance(state);
+        if (lifecycle?.terminal || !TERMINABLE_RUN_STATUSES.has(state.status))
+          throw new RunTerminalConflictError(workflowId, runId, state.status);
+        if (lifecycle?.transitionIntent)
+          throw new RunTerminalConflictError(
+            workflowId,
+            runId,
+            state.status,
+            'ending',
+          );
+        if (
+          provenance?.version === 2 &&
+          provenance.startIdentity?.target.kind === 'agent'
+        )
+          throw new PauseUnsupportedError('agent runs cannot be paused');
+        if (state.status === 'suspended' && suspendedInsideForeach(state))
+          throw new PauseUnsupportedError('suspended inside foreach');
+        if (lifecycle?.scheduleDispatch && holdsSchedule !== true)
+          throw new PauseHoldsScheduleError();
+        if (lifecycle?.pause) {
+          const pause = lifecycle.pause;
+          if (
+            pause.reason !== reason ||
+            pause.requestedBy.kind !== requestedBy.kind ||
+            pause.requestedBy.id !== requestedBy.id
+          )
+            throw new PauseConflictError();
+          return summaryFromSelectedSnapshot(runId, state, row, provenance);
+        }
+        if (state.status === 'paused')
+          throw new PauseUnsupportedError(
+            'this paused run has no pause record',
+          );
+        const now = Date.now();
+        const next = advanceLifecycle(lifecycle, {
+          pause: {
+            requestedAt: now,
+            requestedBy,
+            reason,
+            generation: nextLifecycleRevision(lifecycle?.revision ?? 0),
+          },
+        });
+        await this.#persistIntent(
+          workflowId,
+          runId,
+          state,
+          next,
+          now,
+          source,
+          row,
+        );
+        return summaryFromSelectedSnapshot(
+          runId,
+          {
+            ...state,
+            requestContext: {
+              ...state.requestContext,
+              [RUN_LIFECYCLE_CONTEXT_KEY]: next,
+            },
+          },
+          { ...row, updatedAt: new Date(now).toISOString() },
+          provenance,
+        );
+      }),
+    );
   }
 
   /** Idempotently cancel a live run from its persisted snapshot. */
@@ -3357,6 +3575,85 @@ export class RunnerRuntime {
       : undefined;
   }
 
+  #enablePauseBoundary(active: ActiveRun): void {
+    const { storedRunScope, requestContext } = active;
+    if (!storedRunScope || !requestContext) return;
+    storedRunScope.onPauseBoundary = (lifecycle) => {
+      const controller = active.run?.abortController;
+      if (!controller || controller.signal.aborted) return;
+      if (!active.lifecycle || active.lifecycle.revision < lifecycle.revision)
+        active.lifecycle = lifecycle;
+      requestContext.set(LEG_OUTCOME_CONTEXT_KEY, 'paused');
+      storedRunScope.pauseAbortRevision = lifecycle.revision;
+      controller.abort(pauseLegAbortReason());
+    };
+  }
+
+  async #commitPause(
+    workflowId: string,
+    runId: string,
+    active: ActiveRun,
+  ): Promise<boolean> {
+    const { source, storedRunScope } = active;
+    const revision = storedRunScope?.pauseAbortRevision;
+    if (!source || revision === undefined) return false;
+    return this.#withLifecycleLock(workflowId, runId, () =>
+      this.#retryOnRowChange(workflowId, runId, async () => {
+        const { state, row } = await this.#readForTransition(
+          source,
+          workflowId,
+          runId,
+        );
+        if (state.status === 'paused') return true;
+        return row
+          ? this.#persistPausedBoundary(
+              source,
+              state,
+              row,
+              Date.now(),
+              revision,
+            )
+          : false;
+      }),
+    );
+  }
+
+  async #persistPausedBoundary(
+    source: CapturedWorkflowStorage,
+    state: WorkflowRunState,
+    row: RawWorkflowSnapshot,
+    now: number,
+    expectedRevision?: number,
+  ): Promise<boolean> {
+    const lifecycle = lifecycleFromRequestContext(state.requestContext);
+    if (
+      lifecycle?.pause?.honoringAt === undefined ||
+      lifecycle.pause.pausedAt !== undefined ||
+      (expectedRevision !== undefined &&
+        lifecycle.revision !== expectedRevision) ||
+      lifecycle.transitionIntent ||
+      RUN_SETTLING_MARKERS.some((marker) => lifecycle[marker] !== undefined) ||
+      !isEntryBoundarySnapshot(state)
+    )
+      return false;
+    const pause = {
+      ...lifecycle.pause,
+      pausedAt: now,
+      generation: nextLifecycleRevision(lifecycle.revision),
+    };
+    delete pause.honoringAt;
+    await this.#persistLifecycle(
+      row.workflowId,
+      row.runId,
+      { ...state, status: 'paused' },
+      advanceLifecycle(lifecycle, { pause }),
+      now,
+      source,
+      row,
+    );
+    return true;
+  }
+
   /** Run a leg's writes of its own run inside the storage's stored-run scope. */
   #inStoredRunScope<T>(
     active: ActiveRun,
@@ -3453,6 +3750,16 @@ export class RunnerRuntime {
             currentLifecycle?.transitionIntent
           )
             return { kind: 'live' };
+          if (await this.#persistPausedBoundary(source, current, silent, now))
+            return {
+              kind: 'paused',
+              summary: await this.#summaryAfterPersist(
+                workflowId,
+                runId,
+                source,
+                runProvenance(current),
+              ),
+            };
           await this.#persistLifecycle(
             workflowId,
             runId,
@@ -3967,7 +4274,11 @@ export class RunnerRuntime {
     active: ActiveRun,
     error: unknown,
   ): Promise<void> {
-    if (!isRunStateNotStorable(error)) return;
+    if (
+      !isRunStateNotStorable(error) ||
+      isPauseLegAbort(active.run?.abortController.signal.reason)
+    )
+      return;
     const { source, requestContext } = active;
     if (source?.storage === 'd1' && source.replace && requestContext) {
       const live = Object.fromEntries(requestContext.entries());

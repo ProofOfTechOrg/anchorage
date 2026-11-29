@@ -98,6 +98,20 @@ Resume:
 
 No JavaScript promise remains alive while a reviewer waits. The persisted suspension is the wait.
 
+### Pause a run
+
+Send `POST /runs/:workflowId/:runId/pause` with `{ "reason": "operator requested a hold" }`. The request uses the same ownership and role checks as resume and is available in every execution-fence state. Repeating it with the same principal and reason returns the existing pause. A different principal or reason receives `409 PAUSE_CONFLICT`.
+
+The current top-level graph entry finishes before the run pauses. A parallel group, branch, loop, `foreach`, or nested workflow counts as one entry. When the engine persists a boundary with another entry remaining, Flowsafe saves the finished entry's progress and stops the leg before the next entry starts. A workflow that filters out its running snapshots with `shouldPersistSnapshot` can leave a request pending until it completes.
+
+A request against a suspended run keeps the suspension and its approval binding. The pause takes effect at the first eligible boundary Mastra persists after resume. Mastra 1.73.0 can skip the top-level boundary when resuming inside a parallel group or branch, so the pause can take effect after a later entry. A suspension inside `foreach` rejects new pause requests with `PAUSE_UNSUPPORTED`. An intent recorded earlier stays pending through a `foreach` resume leg and can take effect at the first boundary of a later eligible leg.
+
+Storage without the fenced workflow capability and agent-target runs also return `PAUSE_UNSUPPORTED`.
+
+A paused run has no executing leg and still counts as unfinished work in drain inventory. The run keeps its deadline and can be terminated. For a scheduled run, pass `"holdsSchedule": true` to acknowledge that `skip` can skip fires and `queue_one` can hold a fire while the run is paused. The request returns `PAUSE_HOLDS_SCHEDULE` when that acknowledgment is missing.
+
+Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tracing span with the same status. Use `isPausedLegFinish(requestContext)` inside `onFinish` to identify this outcome. When a paused run later resumes, Mastra calls `onFinish` again when that leg ends. Before downgrading to a version without pause support, resume or terminate paused runs.
+
 Terminate:
 
 1. The Worker applies the run ownership policy to committed and reserved owners, then sends the trusted principal to the owner object. Custom ownership stores can implement `reservedOwner` to support first-leg termination.
@@ -533,6 +547,11 @@ interface RunSummary {
     message: string;
   };
   deadlineAt?: number;
+  pauseRequestedAt?: number;
+  pausedAt?: number;
+  pausedBy?: { kind: ExecutionPrincipalKind; id: string };
+  pauseReason?: string;
+  pauseGeneration?: number;
   suspended?: string[][];
   suspendPayload?: unknown;
   suspendedAt?: Record<string, number>;
@@ -548,7 +567,9 @@ interface RunSummary {
 
 The runtime maps serialized errors from existing failed runs to `error`. Flowsafe-owned `cancelled` and `timed_out` summaries use `errorEnvelope` without changing that failed-run shape. A `failed` run that the run object settled after its leg stopped also carries `errorEnvelope` with code `INTERRUPTED`, and one whose leg's write was refused as state that cannot be stored carries code `RUN_STATE_NOT_STORABLE`; a step error's name never produces either. `resumedAt` is informational because Mastra does not stamp it for every resume shape. Grant binding uses `resumeCount`. `suspensionTimers` holds the dot-joined keys of suspended steps the run object treats as timers, which approval bridges file no approval for; only `DurableObjectRunner` fills it ([timer suspensions](#timer-suspensions)). `requestedByKind` is paired with `requestedBy`; it is absent only on legacy snapshots written before principal kinds were persisted.
 
-Run WebSockets send the authoritative summary, without `suspensionTimers`, at start, resume, terminate, deadline expiry, and connection. Consumers can replace their cached summary rather than reconstructing state from deltas.
+`pauseRequestedAt` records when the intent was accepted. `pausedBy` and `pauseReason` identify the request. `pausedAt` appears when the run pauses, and `pauseGeneration` identifies the current version of the pause.
+
+Run WebSockets send a summary without `suspensionTimers` at start, resume, pause request, pause settlement, terminate, deadline expiry, and connection. Consumers can replace their cached summary.
 
 ## HTTP surface inside the object
 

@@ -11585,11 +11585,11 @@ function holdingApp(
  * clock reading before the row's last write.
  */
 async function strandedRun(
-  status: 'running' | 'waiting' | 'paused' = 'running',
+  status: 'running' | 'waiting' = 'running',
   storage: MastraCompositeStore = createD1Storage({
     binding: sqliteUnitDatabase(openSqlite()) as D1DatabaseBinding,
   }),
-  start: { deadlineMs?: number } = {},
+  start: Pick<StartRunOptions, 'deadlineMs' | 'scheduleDispatch'> = {},
 ) {
   await storage.init();
   const startedAt = Date.now();
@@ -11626,10 +11626,8 @@ describe('RunnerRuntime.settleInterruptedRun', () => {
   it.each([
     'running',
     'waiting',
-    'paused',
   ] as const)('fails a %s row no leg has touched for six minutes as INTERRUPTED', async (stored) => {
-    // #given a row left mid-step (`waiting` is an in-memory `.sleep()`,
-    // `paused` a per-step pause), read from a runtime that drives nothing
+    // #given a row left mid-step, read from a runtime that drives nothing
     const { app, workflow } = await strandedRun(stored);
 
     // #when
@@ -11881,6 +11879,152 @@ describe('RunnerRuntime.settleInterruptedRun', () => {
     const summary = await app.runtime.status(workflow.id, 'borrowed-name');
     expect(summary?.status).toBe('failed');
     expect(summary?.errorEnvelope).toBeUndefined();
+  });
+});
+
+describe('RunnerRuntime.requestPause', () => {
+  const principal = { kind: 'human', id: 'owner' } as const;
+  const options = { reason: 'operator requested a hold' };
+
+  it('records one revision for matching requests and refuses conflicting requests', async () => {
+    const { app, workflow } = await strandedRun();
+    const runId = 'stranded-run';
+    const request = (body = options, actor = principal) =>
+      app.runtime.requestPause(workflow.id, runId, actor, body);
+    const results = await Promise.all([request(), request()]);
+
+    expect(results).toMatchObject([
+      { status: 'running', pauseGeneration: 1, pausedBy: principal },
+      { status: 'running', pauseGeneration: 1, pausedBy: principal },
+    ]);
+    const state = await app.runtime.authoritativeStartState(workflow.id, runId);
+    expect(
+      lifecycleFromRequestContext(state?.snapshot.requestContext),
+    ).toMatchObject({
+      revision: 1,
+      pause: { reason: options.reason, generation: 1 },
+    });
+    await expect(request({ reason: 'different reason' })).rejects.toMatchObject(
+      {
+        status: 409,
+        reason: { code: 'PAUSE_CONFLICT' },
+      },
+    );
+    await expect(
+      app.runtime.requestPause(
+        workflow.id,
+        runId,
+        { kind: 'human', id: 'another-owner' },
+        options,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'PAUSE_CONFLICT' },
+    });
+  });
+
+  it('records a pause in a migration-locked deployment', async () => {
+    const f = await runtimeActivationFixture();
+    try {
+      await f.runtime.start(f.workflow.id, {
+        ...f.options(),
+        inputData: { suspend: true },
+      });
+      await f.fence.transition({ expected: 'open', next: 'migration-locked' });
+      await expect(
+        f.runtime.requestPause(
+          f.workflow.id,
+          'activation-run',
+          principal,
+          options,
+        ),
+      ).resolves.toMatchObject({
+        status: 'suspended',
+        pauseReason: options.reason,
+      });
+    } finally {
+      f.close();
+    }
+  });
+
+  it('refuses an agent-target run', async () => {
+    const f = await runtimeActivationFixture();
+    try {
+      const execution = await unkeyedTargetPendingFixture(f);
+      await expect(
+        f.runtime.requestPause(
+          f.workflow.id,
+          execution.runId,
+          principal,
+          options,
+        ),
+      ).rejects.toMatchObject({
+        status: 409,
+        reason: { code: 'PAUSE_UNSUPPORTED' },
+      });
+    } finally {
+      f.close();
+    }
+  });
+
+  it('refuses a run on storage without the fenced workflow capability', async () => {
+    const { app } = abortableApp(new InMemoryStore(), { suspends: true });
+    await app.runtime.start(WORKFLOW_ID, { runId: 'unfenced', inputData: {} });
+    await expect(
+      app.runtime.requestPause(WORKFLOW_ID, 'unfenced', principal, options),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'PAUSE_UNSUPPORTED' },
+    });
+    await expect(
+      app.runtime.status(WORKFLOW_ID, 'unfenced'),
+    ).resolves.not.toHaveProperty('pauseRequestedAt');
+  });
+
+  it('requires acknowledgment before recording an intent on a scheduled run', async () => {
+    const { storage } = await d1Storage();
+    const { app, workflow } = await strandedRun('running', storage, {
+      scheduleDispatch: { scheduleId: 'schedule', dispatchId: 'dispatch' },
+    });
+    await expect(
+      app.runtime.requestPause(workflow.id, 'stranded-run', principal, options),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'PAUSE_HOLDS_SCHEDULE' },
+    });
+    await expect(
+      app.runtime.status(workflow.id, 'stranded-run'),
+    ).resolves.not.toHaveProperty('pauseRequestedAt');
+    await expect(
+      app.runtime.requestPause(workflow.id, 'stranded-run', principal, {
+        ...options,
+        holdsSchedule: true,
+      }),
+    ).resolves.toMatchObject({
+      status: 'running',
+      pauseReason: options.reason,
+    });
+  });
+
+  it('refuses a run with a recorded terminate intent and after termination', async () => {
+    const { app, workflow } = await strandedRun();
+    const runId = 'stranded-run';
+    await app.runtime.cancelActiveExecution(workflow.id, runId, 'cancelled', [
+      principal,
+    ]);
+    await expect(
+      app.runtime.requestPause(workflow.id, runId, principal, options),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'RUN_TERMINAL_CONFLICT', conflict: 'ending' },
+    });
+    await app.runtime.terminate(workflow.id, runId);
+    await expect(
+      app.runtime.requestPause(workflow.id, runId, principal, options),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'RUN_TERMINAL_CONFLICT', conflict: 'terminal' },
+    });
   });
 });
 

@@ -44,6 +44,7 @@ import {
 } from '../do-runner/index.js';
 import { internalErrorResponse } from '../internal-error-response.js';
 import { reconcileApprovalsOnStatus } from './approval-bridge.js';
+import { publicRunSummary } from './do-response.js';
 import { createDoRunTopology } from './do-run-topology.js';
 import { RunRouteError } from './run-route-error.js';
 import { createRunRouter, type RunRouterOptions } from './run-router.js';
@@ -102,6 +103,7 @@ interface HarnessOptions {
     runId: string,
   ) => Promise<RunSummary | undefined>;
   resume?: RunRouterOptions['resume'];
+  pause?: RunRouterOptions['pause'];
   terminate?: NonNullable<RunRouterOptions['terminate']>;
   reconcileApprovals?: RunRouterOptions['reconcileApprovals'];
   // Feed the resolver's allowSelfDecision now (the run-router no longer
@@ -237,6 +239,7 @@ function makeHarness(options: HarnessOptions = {}) {
         return { runId, status: 'success' };
       }),
     ...(options.terminate ? { terminate: options.terminate } : {}),
+    pause: options.pause,
     reconcileApprovals: options.reconcileApprovals,
   });
   return {
@@ -1556,6 +1559,95 @@ describe('createRunRouter — run input nested past 256 levels', () => {
     // #then it is refused as a bad request before the host resume
     expect(response?.status).toBe(400);
     expect(resumed).toEqual([]);
+  });
+});
+
+describe('createRunRouter — POST pause', () => {
+  const body = { reason: 'operator requested a hold', holdsSchedule: true };
+
+  it.each([
+    ['write ownership', 'open-flow', REVIEWER, OPERATOR, 404],
+    ['start role', 'open-flow', REVIEWER, REVIEWER, 403],
+    ['workflow roles', 'restricted-flow', OPERATOR, OPERATOR, 403],
+  ] as const)('enforces %s before forwarding a pause', async (_gate, workflow, actor, resourceOwner, status) => {
+    const pause = vi.fn<NonNullable<RunRouterOptions['pause']>>();
+    const { handle } = makeHarness({ pause, resourceOwner });
+    expect(
+      (await handle(req(`/runs/${workflow}/r1/pause`, { body, actor })))
+        ?.status,
+    ).toBe(status);
+    expect(pause).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {},
+    { reason: '' },
+    { reason: 'r'.repeat(501) },
+    { reason: 'valid', holdsSchedule: 'true' },
+    '{',
+  ])('rejects an invalid pause body before forwarding it', async (invalid) => {
+    const pause = vi.fn<NonNullable<RunRouterOptions['pause']>>();
+    const { handle } = makeHarness({ pause });
+    expect(
+      (await handle(req('/runs/open-flow/r1/pause', { body: invalid })))
+        ?.status,
+    ).toBe(400);
+    expect(pause).not.toHaveBeenCalled();
+  });
+
+  it('forwards a valid pause with the authenticated principal', async () => {
+    const pause = vi.fn<NonNullable<RunRouterOptions['pause']>>(async () => ({
+      runId: 'r1',
+      status: 'running',
+      pauseGeneration: 1,
+    }));
+    const { handle } = makeHarness({ pause });
+    const response = await handle(
+      req('/runs/open-flow/r1/pause', {
+        body: { ...body, requestedBy: 'different-principal' },
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(pause).toHaveBeenCalledWith(
+      'open-flow',
+      'r1',
+      humanPrincipal({ id: OPERATOR.id, role: 'operator' }),
+      body,
+    );
+    await expect(response?.json()).resolves.toMatchObject({
+      pauseGeneration: 1,
+    });
+  });
+
+  it('preserves the committed pause generation and projects the principal on a public read', async () => {
+    const { handle } = makeHarness({
+      status: async () =>
+        publicRunSummary(
+          {
+            runId: 'r1',
+            status: 'paused',
+            pauseRequestedAt: 111,
+            pausedAt: 222,
+            pausedBy: { kind: 'human', id: OPERATOR.id, role: OPERATOR.role },
+            pauseReason: body.reason,
+            pauseGeneration: 3,
+          },
+          'r1',
+        ),
+    });
+    const response = await handle(req('/runs/open-flow/r1'));
+
+    expect(response?.status).toBe(200);
+    await expect(response?.json()).resolves.toEqual({
+      runId: 'r1',
+      status: 'paused',
+      pauseRequestedAt: 111,
+      pausedAt: 222,
+      pausedBy: { kind: 'human', id: OPERATOR.id },
+      pauseReason: body.reason,
+      pauseGeneration: 3,
+    });
   });
 });
 

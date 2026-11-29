@@ -2064,6 +2064,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           start: topology.start,
           status: topology.status,
           resume: topology.resume,
+          pause: topology.pause,
           terminate: topology.terminate,
           // Both halves come from this env's own bindings: the store from the
           // per-database memo (so the runtime inside the run object settles the

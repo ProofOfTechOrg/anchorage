@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { WorkflowRunState } from '@mastra/core/workflows';
+
 import type {
   D1RunExecutionIdentity,
   ProofEntryExpectation,
   StartIdentity,
 } from './execution-admission.js';
 import type { ExecutionFenceStore } from './execution-fence.js';
-import type { RunTerminalCleanup } from './run-lifecycle.js';
+import type { RunLifecycleState, RunTerminalCleanup } from './run-lifecycle.js';
 import type {
   StartIdempotencyStore,
   StartReservationReading,
@@ -78,6 +80,7 @@ export type InitialTerminalizationResult =
 export interface FencedWorkflowAdmissionCapability {
   readonly database: InitialAdmissionDatabase;
   readonly tablePrefix: string;
+  readonly supportsPause?: true;
   /** Invokes only createRun as a plain function, never the returned Run's start. */
   withInitialAdmission<T>(
     input: InitialRunAdmission,
@@ -170,7 +173,32 @@ export interface FencedWorkflowAdmissionCapability {
       readonly workflowId: string;
       readonly runId: string;
       rowStored: boolean;
+      onPauseBoundary?: (lifecycle: RunLifecycleState) => void;
+      pauseAbortRevision?: number;
     },
     operation: () => Promise<T>,
   ): Promise<T>;
+}
+
+/** @internal A top-level entry has finished and no step is executing. */
+export function isEntryBoundarySnapshot(snapshot: WorkflowRunState): boolean {
+  const { activePaths, activeStepsPath, context } = snapshot;
+  return (
+    snapshot.status === 'running' &&
+    Array.isArray(activePaths) &&
+    activePaths.length === 1 &&
+    Number.isSafeInteger(activePaths[0]) &&
+    typeof activeStepsPath === 'object' &&
+    activeStepsPath !== null &&
+    !Array.isArray(activeStepsPath) &&
+    Object.keys(activeStepsPath).length === 0 &&
+    typeof context === 'object' &&
+    context !== null &&
+    !Array.isArray(context) &&
+    Object.entries(context).every(
+      ([id, step]) =>
+        id === 'input' ||
+        !['running', 'waiting', 'suspended', 'paused'].includes(step?.status),
+    )
+  );
 }

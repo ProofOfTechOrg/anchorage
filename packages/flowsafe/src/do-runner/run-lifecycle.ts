@@ -50,6 +50,23 @@ export function terminalLegAbortReason(status: RunTerminalStatus): Error {
   return legAbortReason(Object.assign(new Error(message), { name }));
 }
 
+export function pauseLegAbortReason(): Error {
+  return legAbortReason(
+    Object.assign(new Error('run paused at an entry boundary'), {
+      name: 'RunPausedError',
+    }),
+  );
+}
+
+export function isPauseLegAbort(reason: unknown): boolean {
+  return (
+    reason instanceof Error &&
+    reason.name === 'AbortError' &&
+    reason.cause instanceof Error &&
+    reason.cause.name === 'RunPausedError'
+  );
+}
+
 /** The terminal status a {@link terminalLegAbortReason} names, if `reason` is one. */
 export function terminalStatusOfLegAbort(
   reason: unknown,
@@ -84,11 +101,6 @@ export interface RunTerminalErrorEnvelope {
   code: (typeof RUN_TERMINAL_ERROR_CODES)[number];
   message: string;
 }
-
-/** The envelope a stored terminal record carries; an interruption has none. */
-type RunTerminalRecordError = RunTerminalErrorEnvelope & {
-  code: 'CANCELLED' | 'TIMED_OUT';
-};
 
 export function isRunTerminalErrorCode(
   value: unknown,
@@ -203,6 +215,14 @@ export interface RunLifecycleState {
   stateNotStorableAt?: number;
   economicOperations?: RunEconomicOperation[];
   scheduleDispatch?: RunScheduleDispatch;
+  pause?: {
+    requestedAt: number;
+    requestedBy: RunLifecyclePrincipal;
+    reason: string;
+    generation: number;
+    honoringAt?: number;
+    pausedAt?: number;
+  };
   transitionIntent?: {
     status: RunTerminalStatus;
     requestedAt: number;
@@ -212,7 +232,7 @@ export interface RunLifecycleState {
   };
   terminal?: {
     status: RunTerminalStatus;
-    error: RunTerminalRecordError;
+    error: RunTerminalErrorEnvelope & { code: 'CANCELLED' | 'TIMED_OUT' };
     transitionedAt: number;
     /** Exact identities allowed to replay this terminal transition after ownership release. */
     replayPrincipals: RunLifecyclePrincipal[];
@@ -336,7 +356,9 @@ export function projectTerminalLifecycle(
 } {
   const base = lifecycle
     ? Object.fromEntries(
-        Object.entries(lifecycle).filter(([key]) => key !== 'transitionIntent'),
+        Object.entries(lifecycle).filter(
+          ([key]) => key !== 'transitionIntent' && key !== 'pause',
+        ),
       )
     : { version: 1 as const, revision: 0 };
   return {
@@ -363,6 +385,35 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function validTime(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+export function isPauseReason(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 500;
+}
+
+function parsePause(value: unknown): NonNullable<RunLifecycleState['pause']> {
+  const pause = record(value);
+  const requestedBy = record(pause?.requestedBy);
+  if (
+    !pause ||
+    !validTime(pause.requestedAt) ||
+    !isExecutionPrincipalKind(requestedBy?.kind) ||
+    !isExecutionPrincipalId(requestedBy?.id) ||
+    !isPauseReason(pause.reason) ||
+    !validTime(pause.generation) ||
+    pause.generation === 0 ||
+    (pause.honoringAt !== undefined && !validTime(pause.honoringAt)) ||
+    (pause.pausedAt !== undefined && !validTime(pause.pausedAt))
+  )
+    throw new Error('stored run lifecycle is malformed');
+  return {
+    requestedAt: pause.requestedAt,
+    requestedBy: { kind: requestedBy.kind, id: requestedBy.id },
+    reason: pause.reason,
+    generation: pause.generation,
+    ...(pause.honoringAt === undefined ? {} : { honoringAt: pause.honoringAt }),
+    ...(pause.pausedAt === undefined ? {} : { pausedAt: pause.pausedAt }),
+  };
 }
 
 function economicOperations(
@@ -551,6 +602,7 @@ export function parseRunLifecycle(
     ...(stored.scheduleDispatch === undefined
       ? {}
       : { scheduleDispatch: scheduleDispatch(stored.scheduleDispatch) }),
+    ...(stored.pause === undefined ? {} : { pause: parsePause(stored.pause) }),
     ...(stored.transitionIntent === undefined
       ? {}
       : { transitionIntent: transitionIntent(stored.transitionIntent) }),

@@ -111,6 +111,7 @@ export {
 export {
   assertNoReservedExecutionContext,
   findReservedExecutionContextKey,
+  isPausedLegFinish,
   isReservedExecutionContextKey,
   RESERVED_EXECUTION_CONTEXT_KEYS,
   ReservedExecutionContextError,
@@ -249,6 +250,7 @@ export {
 export type {
   RunEconomicOperation,
   RunLifecyclePrincipal,
+  RunLifecycleState,
   RunScheduleDispatch,
   RunTerminalCleanup,
   RunTerminalErrorEnvelope,
@@ -256,6 +258,7 @@ export type {
 } from './run-lifecycle.js';
 export type {
   AuthoritativeStartState,
+  PauseRunOptions,
   RecoveredStart,
   RequestContextProvider,
   ResumeRunOptions,
@@ -270,6 +273,9 @@ export type {
 } from './runtime.js';
 export {
   InvalidRunRequestError,
+  PauseConflictError,
+  PauseHoldsScheduleError,
+  PauseUnsupportedError,
   RunAlreadyExistsError,
   RunLifecycleBlockedError,
   RunNotSuspendedError,

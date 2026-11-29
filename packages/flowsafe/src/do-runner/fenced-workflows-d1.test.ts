@@ -35,6 +35,7 @@ import {
   type InitialAdmissionDatabase,
   type InitialRunAdmission,
   type InitialTerminalizationRequest,
+  isEntryBoundarySnapshot,
 } from './fenced-workflow-capability.js';
 import { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
@@ -221,6 +222,196 @@ async function direct(
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('cooperative pause entry boundary', () => {
+  const schema = z.object({});
+  const step = (id: string) =>
+    createStep({
+      id,
+      inputSchema: schema,
+      outputSchema: schema,
+      execute: async () => ({}),
+    });
+
+  it('recognizes recorded engine boundaries for steps, parallel groups, branches, loops and foreach', async () => {
+    const { domain, storage } = await fixture();
+    const nested = createWorkflow({
+      id: 'nested',
+      inputSchema: schema,
+      outputSchema: schema,
+    })
+      .then(step('inner'))
+      .commit();
+    const workflow = createWorkflow({
+      id: 'boundary',
+      inputSchema: schema,
+      outputSchema: schema,
+    })
+      .then(step('linear'))
+      .parallel([step('left'), step('right')])
+      .map(async () => ({}))
+      .branch([[async () => true, step('chosen')]])
+      .dowhile(step('loop'), async () => false)
+      .then(
+        createStep({
+          id: 'make-list',
+          inputSchema: schema,
+          outputSchema: z.array(schema),
+          execute: async () => [{}],
+        }),
+      )
+      .foreach(step('item'))
+      .then(
+        createStep({
+          id: 'consume-list',
+          inputSchema: z.array(schema),
+          outputSchema: schema,
+          execute: async () => ({}),
+        }),
+      )
+      .then(nested)
+      .then(
+        createStep({
+          id: 'gate',
+          inputSchema: schema,
+          outputSchema: schema,
+          suspendSchema: schema,
+          execute: async ({ suspend }) => suspend({}),
+        }),
+      )
+      .commit();
+    new Mastra({ storage, workflows: { workflow, nested } });
+    const recorded: { workflowName: string; snapshot: WorkflowRunState }[] = [];
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    vi.spyOn(domain, 'persistWorkflowSnapshot').mockImplementation(
+      async (args) => {
+        recorded.push({
+          workflowName: args.workflowName,
+          snapshot: structuredClone(args.snapshot),
+        });
+        return persist(args);
+      },
+    );
+    const run = await workflow.createRun({ runId: 'boundary-run' });
+
+    await expect(run.start({ inputData: {} })).resolves.toMatchObject({
+      status: 'suspended',
+    });
+    const snapshots = recorded
+      .filter((row) => row.workflowName === workflow.id)
+      .map((row) => row.snapshot);
+    expect(
+      new Set(
+        snapshots
+          .filter(isEntryBoundarySnapshot)
+          .map(
+            (snapshot) =>
+              snapshot.serializedStepGraph[snapshot.activePaths[0]!]?.type,
+          ),
+      ),
+    ).toEqual(
+      new Set([
+        'step',
+        'parallel',
+        'conditional',
+        'loop',
+        'mapping',
+        'foreach',
+      ]),
+    );
+    const starting = snapshots.find(
+      (snapshot) => snapshot.context.linear?.status === 'running',
+    );
+    const suspended = snapshots.find(
+      (snapshot) => snapshot.status === 'suspended',
+    );
+    const innerWrite = recorded.find(
+      (row) =>
+        row.workflowName === nested.id &&
+        row.snapshot.context.inner?.status === 'running',
+    );
+    expect(starting).toBeDefined();
+    expect(suspended).toBeDefined();
+    expect(innerWrite).toBeDefined();
+    for (const snapshot of [starting, suspended, innerWrite?.snapshot]) {
+      if (snapshot) expect(isEntryBoundarySnapshot(snapshot)).toBe(false);
+    }
+  });
+
+  it('notifies the owning leg when a pending pause is first stamped', async () => {
+    const { domain, storage, capability } = await fixture();
+    const nested = createWorkflow({
+      id: 'nested',
+      inputSchema: schema,
+      outputSchema: schema,
+    })
+      .then(step('inner-first'))
+      .then(step('inner-second'))
+      .commit();
+    const workflow = createWorkflow({
+      id: 'boundary',
+      inputSchema: schema,
+      outputSchema: schema,
+    })
+      .then(nested)
+      .then(step('second'))
+      .then(step('third'))
+      .commit();
+    new Mastra({ storage, workflows: { workflow, nested } });
+    const writes: string[] = [];
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    vi.spyOn(domain, 'persistWorkflowSnapshot').mockImplementation((args) => {
+      writes.push(args.workflowName);
+      return persist(args);
+    });
+    const runInScope = async (
+      runId: string,
+      requestContext: RequestContext,
+    ) => {
+      const onPauseBoundary = vi.fn((_lifecycle: unknown) => writes.at(-1));
+      const run = await workflow.createRun({ runId });
+      await capability.withStoredRun?.(
+        { workflowId: workflow.id, runId, rowStored: true, onPauseBoundary },
+        () => run.start({ inputData: {}, requestContext }),
+      );
+      return onPauseBoundary;
+    };
+    expect(
+      await runInScope('unrequested', new RequestContext()),
+    ).not.toHaveBeenCalled();
+    const notified = await runInScope(
+      'requested',
+      new RequestContext([
+        [
+          RUN_LIFECYCLE_CONTEXT_KEY,
+          {
+            version: 1,
+            revision: 1,
+            pause: {
+              requestedAt: 1,
+              requestedBy: OWNER,
+              reason: 'hold',
+              generation: 1,
+            },
+          },
+        ],
+      ]),
+    );
+    expect(notified).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        revision: 2,
+        pause: expect.objectContaining({ honoringAt: expect.any(Number) }),
+      }),
+    );
+    expect(notified).toHaveReturnedWith(workflow.id);
+    await expect(
+      domain.loadWorkflowSnapshot({
+        workflowName: workflow.id,
+        runId: 'requested',
+      }),
+    ).resolves.toMatchObject({ status: 'success' });
+  });
+});
 
 async function terminalFixture() {
   const h = await fixture({ keyed: true, state: 'proof-only' });

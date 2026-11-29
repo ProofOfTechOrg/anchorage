@@ -74,6 +74,7 @@ import {
   type InterruptedRunSettlement,
   InvalidRunRequestError,
   type PendingStartTerminal,
+  parsePauseRunOptions,
   type RecoveredStart,
   type ResumeRunOptions,
   RunAlreadyExistsError,
@@ -2464,7 +2465,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       return;
     }
     let summary: RunSummary | undefined;
-    if (settled.kind === 'interrupted') {
+    if (settled.kind === 'paused') {
+      summary = settled.summary;
+    } else if (settled.kind === 'interrupted') {
       summary = settled.summary;
       console.error(
         JSON.stringify({
@@ -3177,6 +3180,26 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         this.#broadcastRunSummary(summary);
         return json(await this.#withSuspensionTimers(workflowId, summary));
       });
+    }
+    if (
+      request.method === 'POST' &&
+      segments.length === 4 &&
+      action === 'pause' &&
+      workflowId &&
+      runId
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+      const options = parsePauseRunOptions(await readJson<unknown>(request));
+      // The active leg holds the operation lock until it sees the pause.
+      const summary = await this.#ensureRuntime().requestPause(
+        workflowId,
+        runId,
+        principal,
+        options,
+      );
+      this.#broadcastRunSummary(summary);
+      return json(await this.#withSuspensionTimers(workflowId, summary));
     }
     if (
       request.method === 'POST' &&

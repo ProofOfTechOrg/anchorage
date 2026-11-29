@@ -141,9 +141,19 @@ Durable-agent records produce `tool-call` scope. Workflow gates produce exact `s
 
 The same durable tool call may retry with its persisted `toolCallId`; a new model tool call requires approval. Legacy records without explicit scope and legacy connector ID arrays fail closed.
 
+## Pause a workflow run
+
+Send `POST /runs/:workflowId/:runId/pause` with a `reason` of 1 to 500 characters. See the [runtime lifecycle guide](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#pause-a-run) for scheduled runs and workflows that suspend inside `foreach`.
+
+| Run summary | Workflow state |
+| --- | --- |
+| `running` with `pauseRequestedAt` | The pause is pending. The running entry can finish. |
+| `suspended` with `pauseRequestedAt` | The run still waits on its current suspension. |
+| `paused` with `pausedAt` | The run holds no execution. Its deadline and terminate remain available. |
+
 ## Terminate runs and enforce deadlines
 
-The composed host mounts `POST /runs/:workflowId/:runId/terminate`. It transitions `running`, waiting, retry, and suspended runs to `cancelled`. The summary contains this exact structured reason:
+The composed host mounts `POST /runs/:workflowId/:runId/terminate`. It transitions `running`, waiting, retry, suspended, and paused runs to `cancelled`. The summary contains this exact structured reason:
 
 ```json
 {
