@@ -110,6 +110,7 @@ export interface ScheduleFireSkip extends MutationEpochContext {
   expectedNextFireAt: number;
   expectedHeldFireAt?: number;
   newNextFireAt: number;
+  nominalFireAt?: number;
   status?: 'paused';
   completedAt?: number;
   admissionRefusals: number;
@@ -227,6 +228,7 @@ interface ScheduleRow {
   admissionRefusals: number;
   heldFireAt: number | null;
   nominalFireAt: number | null;
+  fireStateNextFireAt: number | null;
   firePolicy: string | null;
 }
 
@@ -264,6 +266,7 @@ const SCHEDULE_COLUMNS = [
   'admissionRefusals',
   'heldFireAt',
   'nominalFireAt',
+  'fireStateNextFireAt',
   'firePolicy',
 ] as const;
 
@@ -276,6 +279,7 @@ const SCHEDULE_ADDED_COLUMNS = {
   admissionRefusals: 'INTEGER NOT NULL DEFAULT 0',
   heldFireAt: 'INTEGER',
   nominalFireAt: 'INTEGER',
+  fireStateNextFireAt: 'INTEGER',
   firePolicy: 'TEXT',
 };
 
@@ -418,6 +422,7 @@ function mutationScheduleRow(row: Record<string, unknown>): ScheduleRow {
     'completedAt',
     'heldFireAt',
     'nominalFireAt',
+    'fireStateNextFireAt',
   ];
   if (
     text.some((key) => typeof row[key] !== 'string') ||
@@ -484,6 +489,7 @@ function captureSchedule(schedule: FlowsafeSchedule): ScheduleRow {
     admissionRefusals: admissionRefusals ?? 0,
     heldFireAt: heldFireAt ?? null,
     nominalFireAt: nominalFireAt ?? null,
+    fireStateNextFireAt: nextFireAt,
     firePolicy:
       overlapPolicy === undefined &&
       catchUp === undefined &&
@@ -536,7 +542,9 @@ function captureSchedulePatch(
     ...(timingChanged || status === 'paused' || heldFireAt === null
       ? { heldFireAt: null }
       : {}),
-    ...(timingChanged ? { nominalFireAt: null } : {}),
+    ...(timingChanged
+      ? { nominalFireAt: null, admissionRefusals: 0, fireStateNextFireAt: null }
+      : {}),
     ...(policyChanged
       ? { firePolicy: JSON.stringify({ overlapPolicy, catchUp, jitterMs }) }
       : {}),
@@ -671,6 +679,8 @@ function deletionFacts(result: ScheduleStatementResult): ScheduleDeletionFacts {
 
 function rowToSchedule(row: ScheduleRow): FlowsafeSchedule {
   const target = parseJsonOrUndefined<Schedule['target']>(row.target);
+  // Older writers can advance nextFireAt without updating its associated state.
+  const fireStateMatches = row.fireStateNextFireAt === row.nextFireAt;
   const schedule: FlowsafeSchedule = {
     id: row.id,
     // Legacy read-shim: base.d.ts mandates every SchedulesStorage run row
@@ -698,11 +708,13 @@ function rowToSchedule(row: ScheduleRow): FlowsafeSchedule {
     ...(row.ownerId !== null ? { ownerId: row.ownerId } : {}),
     ...(row.at !== null ? { at: row.at } : {}),
     ...(row.completedAt !== null ? { completedAt: row.completedAt } : {}),
-    ...(row.admissionRefusals !== 0
+    ...(fireStateMatches && row.admissionRefusals !== 0
       ? { admissionRefusals: row.admissionRefusals }
       : {}),
     ...(row.heldFireAt !== null ? { heldFireAt: row.heldFireAt } : {}),
-    ...(row.nominalFireAt !== null ? { nominalFireAt: row.nominalFireAt } : {}),
+    ...(fireStateMatches && row.nominalFireAt !== null
+      ? { nominalFireAt: row.nominalFireAt }
+      : {}),
     ...decodeFirePolicy(row),
   };
   return row.creatorRole !== null &&
@@ -1076,7 +1088,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(`SELECT COUNT(*) AS total,
         EXISTS(SELECT 1 FROM ${this.#schedules} WHERE id COLLATE BINARY = ?1) AS id_exists
-        FROM ${this.#schedules}`)
+        FROM ${this.#schedules} WHERE completedAt IS NULL`)
           .bind(row.id),
         this.#insertScheduleStatement(row, prepared, maxSchedules),
         this.#db
@@ -1201,26 +1213,24 @@ export class D1SchedulesStorage extends SchedulesStorage {
     );
     const bound = limit !== undefined ? stmt.bind(now, limit) : stmt.bind(now);
     const { results } = await bound.all<ScheduleRow>();
-    if (limit !== undefined && limit >= 0 && results.length >= limit) {
-      return results.map(rowToSchedule);
-    }
+    return results.map(rowToSchedule);
+  }
 
-    const held = this.#db.prepare(
+  async listHeldSchedules(
+    now: number,
+    limit?: number,
+  ): Promise<FlowsafeSchedule[]> {
+    await this.#ensureSchema();
+    const limitClause = limit !== undefined ? ' LIMIT ?' : '';
+    const stmt = this.#db.prepare(
       `SELECT * FROM ${this.#schedules}
        WHERE status = 'active' AND deletionRequestedAt IS NULL
          AND heldFireAt IS NOT NULL AND nextFireAt > ?
        ORDER BY heldFireAt ASC${limitClause}`,
     );
-    const heldBound =
-      limit === undefined
-        ? held.bind(now)
-        : held.bind(now, limit < 0 ? limit : limit - results.length);
-    const heldRows = await heldBound.all<ScheduleRow>();
-    const dueIds = new Set(results.map((row) => row.id));
-    return [
-      ...results,
-      ...heldRows.results.filter((row) => !dueIds.has(row.id)),
-    ].map(rowToSchedule);
+    const bound = limit !== undefined ? stmt.bind(now, limit) : stmt.bind(now);
+    const { results } = await bound.all<ScheduleRow>();
+    return results.map(rowToSchedule);
   }
 
   async updateSchedule(
@@ -1263,6 +1273,8 @@ export class D1SchedulesStorage extends SchedulesStorage {
         status: 'active',
         nextFireAt,
         nominalFireAt: null,
+        admissionRefusals: 0,
+        fireStateNextFireAt: null,
         updatedAt: Date.now(),
       },
       epoch,
@@ -1422,8 +1434,10 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(
             `UPDATE ${this.#schedules}
-         SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16
+         SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16,
+             nominalFireAt = NULL, admissionRefusals = 0, fireStateNextFireAt = NULL
          WHERE id = ?17 AND nextFireAt = ?18 AND status = 'active'
+           AND nextFireAt <= ?14 AND at IS NULL
            AND deletionRequestedAt IS NULL AND ${scheduleMutationGuard(prepared)}
          RETURNING id`,
           )
@@ -1472,13 +1486,16 @@ export class D1SchedulesStorage extends SchedulesStorage {
                 status: 'paused',
                 completedAt: actualFireAt,
                 nominalFireAt: null,
+                fireStateNextFireAt: null,
               }
             : {
                 nextFireAt: newNextFireAt,
                 nominalFireAt: nominalFireAt ?? null,
+                fireStateNextFireAt: newNextFireAt,
               }),
       },
       trigger,
+      actualFireAt,
     );
   }
 
@@ -1489,6 +1506,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
       expectedNextFireAt,
       expectedHeldFireAt,
       newNextFireAt,
+      nominalFireAt,
       status,
       completedAt,
       admissionRefusals,
@@ -1498,11 +1516,15 @@ export class D1SchedulesStorage extends SchedulesStorage {
       epoch,
       scheduleId,
       expectedHeldFireAt ?? expectedNextFireAt,
-      expectedHeldFireAt !== undefined ? 'held' : 'due',
+      expectedHeldFireAt !== undefined ? 'held' : 'skip',
       {
         admissionRefusals,
         ...(expectedHeldFireAt === undefined
-          ? { nextFireAt: newNextFireAt, nominalFireAt: null }
+          ? {
+              nextFireAt: newNextFireAt,
+              nominalFireAt: nominalFireAt ?? null,
+              fireStateNextFireAt: newNextFireAt,
+            }
           : {}),
         ...(expectedHeldFireAt !== undefined || status === 'paused'
           ? { heldFireAt: null }
@@ -1532,6 +1554,8 @@ export class D1SchedulesStorage extends SchedulesStorage {
         nextFireAt: newNextFireAt,
         heldFireAt,
         nominalFireAt: nominalFireAt ?? null,
+        admissionRefusals: 0,
+        fireStateNextFireAt: newNextFireAt,
       },
     );
   }
@@ -1540,19 +1564,22 @@ export class D1SchedulesStorage extends SchedulesStorage {
     epoch: number | undefined,
     scheduleId: string,
     expectedFireAt: number,
-    operation: 'due' | 'hold' | 'held' | 'complete',
+    operation: 'due' | 'hold' | 'held' | 'complete' | 'skip',
     patch: Partial<ScheduleRow>,
     trigger?: ScheduleTrigger & { id: string },
+    actualFireAt: number | null = null,
   ): Promise<boolean> {
     const triggerId = trigger?.id;
+    const triggerActualFireAt = trigger?.actualFireAt;
+    const triggerOutcome = trigger?.outcome;
     const triggerValues = trigger
       ? [
           triggerId,
           trigger.scheduleId,
           trigger.runId,
           trigger.scheduledFireAt,
-          trigger.actualFireAt,
-          trigger.outcome,
+          triggerActualFireAt,
+          triggerOutcome,
           trigger.error ?? null,
           trigger.triggerKind ?? 'schedule-fire',
           trigger.parentTriggerId ?? null,
@@ -1566,13 +1593,24 @@ export class D1SchedulesStorage extends SchedulesStorage {
     const fields = Object.entries({ ...patch, updatedAt: Date.now() });
     const sets = fields.map(([key], index) => `${key} = ?${index + 15}`);
     if (operation === 'complete') sets.push('nextFireAt = at');
+    if (operation === 'held' && triggerOutcome === 'skipped') {
+      sets.push(
+        'nominalFireAt = CASE WHEN fireStateNextFireAt = nextFireAt THEN nominalFireAt END',
+        'fireStateNextFireAt = nextFireAt',
+      );
+    }
     const fireColumn = operation === 'held' ? 'heldFireAt' : 'nextFireAt';
-    const phaseGuard =
-      operation === 'hold'
-        ? ' AND heldFireAt IS NULL'
-        : operation === 'complete'
-          ? ' AND at IS NOT NULL'
-          : '';
+    const phaseGuard = {
+      due: ' AND at IS NULL',
+      hold: ' AND at IS NULL AND heldFireAt IS NULL',
+      held: ' AND at IS NULL',
+      complete: ' AND at IS NOT NULL',
+      skip: '',
+    }[operation];
+    const requiresDue = operation !== 'held' && operation !== 'hold';
+    const dueGuard = requiresDue
+      ? ` AND nextFireAt <= ?${fields.length + 15}`
+      : '';
     const prepared = await this.#prepareMutation(epoch, 'fire');
     const results = await this.#executeMutation(
       prepared,
@@ -1582,7 +1620,8 @@ export class D1SchedulesStorage extends SchedulesStorage {
           .prepare(
             `UPDATE ${this.#schedules} SET ${sets.join(', ')}
          WHERE id = ?13 AND ${fireColumn} = ?14 AND status = 'active'
-           AND deletionRequestedAt IS NULL${phaseGuard} AND ${scheduleMutationGuard(prepared)}
+           AND deletionRequestedAt IS NULL${phaseGuard}${dueGuard}
+           AND ${scheduleMutationGuard(prepared)}
          RETURNING id`,
           )
           .bind(
@@ -1590,6 +1629,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
             scheduleId,
             expectedFireAt,
             ...fields.map(([, value]) => value),
+            ...(requiresDue
+              ? [operation === 'skip' ? triggerActualFireAt : actualFireAt]
+              : []),
           ),
         ...(triggerValues
           ? [
@@ -1960,7 +2002,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
                SELECT CASE WHEN json_valid(metadata)
                  THEN NULLIF(metadata -> '$.scheduleOrigin', 'null')
                END
-               FROM ${this.#triggers} WHERE id = ?1
+               FROM ${this.#triggers} WHERE id = ?1 AND scheduleId = ?2
              ) AS origin
            ) AS prior
            WHERE EXISTS (SELECT 1 FROM ${this.#schedules} WHERE id = ?2)`,
@@ -2244,7 +2286,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
         `INSERT INTO ${this.#schedules} (${SCHEDULE_COLUMNS.join(', ')})
          SELECT ${SCHEDULE_COLUMNS.map((_, index) => `?${index + 13}`).join(', ')}
          WHERE ${scheduleMutationGuard(prepared)}
-           ${maxSchedules === undefined ? '' : `AND (SELECT COUNT(*) FROM ${this.#schedules}) < ?${SCHEDULE_COLUMNS.length + 13}`}
+           ${maxSchedules === undefined ? '' : `AND (SELECT COUNT(*) FROM ${this.#schedules} WHERE completedAt IS NULL) < ?${SCHEDULE_COLUMNS.length + 13}`}
          ON CONFLICT (id) DO NOTHING RETURNING *`,
       )
       .bind(
