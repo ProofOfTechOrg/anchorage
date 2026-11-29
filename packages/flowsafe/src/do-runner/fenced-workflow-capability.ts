@@ -176,6 +176,7 @@ export interface FencedWorkflowAdmissionCapability {
       onPauseBoundary?: (lifecycle: RunLifecycleState) => void;
       onPauseCommitted?: () => void;
       pauseAbortRevision?: number;
+      restart?: { attemptToken: string; onFirstWrite?: () => void };
     },
     operation: () => Promise<T>,
   ): Promise<T>;

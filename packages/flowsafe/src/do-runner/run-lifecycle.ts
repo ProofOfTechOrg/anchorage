@@ -222,6 +222,7 @@ export interface RunLifecycleState {
     generation: number;
     honoringAt?: number;
     pausedAt?: number;
+    restartAttemptToken?: string;
   };
   transitionIntent?: {
     status: RunTerminalStatus;
@@ -403,7 +404,11 @@ function parsePause(value: unknown): NonNullable<RunLifecycleState['pause']> {
     !validTime(pause.generation) ||
     pause.generation === 0 ||
     (pause.honoringAt !== undefined && !validTime(pause.honoringAt)) ||
-    (pause.pausedAt !== undefined && !validTime(pause.pausedAt))
+    (pause.pausedAt !== undefined && !validTime(pause.pausedAt)) ||
+    (pause.restartAttemptToken !== undefined &&
+      (!isPathSafeId(pause.restartAttemptToken) ||
+        pause.pausedAt === undefined ||
+        pause.honoringAt !== undefined))
   )
     throw new Error('stored run lifecycle is malformed');
   return {
@@ -413,6 +418,9 @@ function parsePause(value: unknown): NonNullable<RunLifecycleState['pause']> {
     generation: pause.generation,
     ...(pause.honoringAt === undefined ? {} : { honoringAt: pause.honoringAt }),
     ...(pause.pausedAt === undefined ? {} : { pausedAt: pause.pausedAt }),
+    ...(pause.restartAttemptToken === undefined
+      ? {}
+      : { restartAttemptToken: pause.restartAttemptToken }),
   };
 }
 

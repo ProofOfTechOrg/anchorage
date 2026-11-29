@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DurableObjectState } from '@cloudflare/workers-types';
+import type { RequestContext } from '@mastra/core/request-context';
 import type { MastraCompositeStore } from '@mastra/core/storage';
 import type {
   DefaultEngineType,
@@ -7,6 +8,12 @@ import type {
   WorkflowFinishCallbackResult,
   WorkflowRunState,
 } from '@mastra/core/workflows';
+import {
+  CONNECTOR_GRANTS_CONTEXT_KEY,
+  type ConnectorApprovalGrant,
+  createConnector,
+  invokeConnector,
+} from '@proofoftech/breakwater';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { nestedArray } from '../../test-support/deep-json.js';
@@ -22,6 +29,7 @@ import {
   type ApprovalRecord,
   type ApprovalRole,
   ApprovalService,
+  approvalGrantProvider,
   createActorResolver,
   D1ResourceOwnershipStore,
   type ExecutionPrincipal,
@@ -10538,6 +10546,9 @@ describe('DurableObjectRunner cooperative pause', () => {
       suspends?: boolean;
       suspendsAfter?: boolean;
       skipCanceled?: boolean;
+      persistRunning?: () => boolean;
+      requestContextForRun?: RequestContextProvider;
+      executeAfter?: (requestContext: RequestContext) => Promise<void>;
     } = {},
   ) {
     const storage = testStorage();
@@ -10567,7 +10578,8 @@ describe('DurableObjectRunner cooperative pause', () => {
         {
           executionFence: newTestExecutionFence(storage),
           startIdempotency: newTestStartIdempotency(storage),
-          requestContextForRun: (_workflowId, _runId, leg) => ({
+          requestContextForRun: async (flowId, instanceId, leg) => ({
+            ...(await options.requestContextForRun?.(flowId, instanceId, leg)),
             'test.leg': leg.kind,
           }),
         },
@@ -10582,10 +10594,12 @@ describe('DurableObjectRunner cooperative pause', () => {
             onFinish: (result) => {
               onFinish(result);
             },
-            ...(options.skipCanceled
+            ...(options.skipCanceled || options.persistRunning
               ? {
                   shouldPersistSnapshot: ({ workflowStatus }) =>
-                    workflowStatus !== 'canceled',
+                    !(options.skipCanceled && workflowStatus === 'canceled') &&
+                    (workflowStatus !== 'running' ||
+                      (options.persistRunning?.() ?? true)),
                 }
               : {}),
           },
@@ -10621,10 +10635,12 @@ describe('DurableObjectRunner cooperative pause', () => {
             inputSchema: schema,
             outputSchema: schema,
             suspendSchema: z.object({ reason: z.string() }),
-            execute: async ({ requestContext, suspend }) =>
-              options.suspendsAfter
-                ? suspend({ reason: 'review required' })
-                : after(requestContext.get('test.leg')),
+            execute: async ({ requestContext, suspend }) => {
+              if (options.suspendsAfter)
+                return suspend({ reason: 'review required' });
+              await options.executeAfter?.(requestContext);
+              return after(requestContext.get('test.leg'));
+            },
           }),
         )
         .commit();
@@ -10868,7 +10884,110 @@ describe('DurableObjectRunner cooperative pause', () => {
     });
   });
 
-  it('settles an evicted restart before its first engine write as interrupted', async () => {
+  it.each([
+    true,
+    false,
+  ])('scopes restart grants (provider: %s)', async (mint) => {
+    const store = new InMemoryApprovalStore();
+    const grantProvider = approvalGrantProvider(store);
+    const schema = z.object({ written: z.boolean() });
+    const execute = vi.fn(async () => ({ written: true }));
+    const connector = (id: string) =>
+      createConnector({
+        id,
+        description: 'Writes an approved change',
+        inputSchema: z.object({}),
+        outputSchema: schema,
+        permissions: { sideEffect: 'write', requiresApproval: true },
+        execute,
+      });
+    const standing = connector('standing-write');
+    const suspended = connector('suspension-write');
+    let spent: ConnectorApprovalGrant[] = [];
+    const h = fixture({
+      suspends: true,
+      requestContextForRun: async (flowId, instanceId, leg) => {
+        if (leg.kind === 'restart' && !mint) return;
+        const values: Record<string, unknown> =
+          (await grantProvider(flowId, instanceId, leg)) ?? {};
+        const grants = values[
+          CONNECTOR_GRANTS_CONTEXT_KEY
+        ] as ConnectorApprovalGrant[];
+        if (leg.kind === 'resume')
+          spent = grants.filter((grant) => grant.scope === 'suspension');
+        if (leg.kind === 'restart')
+          return { [CONNECTOR_GRANTS_CONTEXT_KEY]: [...grants, ...spent] };
+        return values;
+      },
+      executeAfter: async (requestContext) => {
+        await expect(
+          invokeConnector(suspended, {}, { requestContext }),
+        ).rejects.toMatchObject({ code: 'APPROVAL_GRANT_MISSING' });
+        const write = invokeConnector(standing, {}, { requestContext });
+        if (mint) await write;
+        else
+          await expect(write).rejects.toMatchObject({
+            code: 'APPROVAL_GRANT_MISSING',
+          });
+      },
+    });
+    const started = (await (await h.start()).json()) as RunSummary;
+    const suspendedAt = started.suspendedAt?.hold;
+    if (suspendedAt === undefined) throw new Error('missing suspension');
+    const decidedAt = new Date().toISOString();
+    const approved = {
+      workflowId,
+      runId,
+      priority: 'normal',
+      status: 'approved',
+      createdAt: decidedAt,
+      updatedAt: decidedAt,
+      decidedAt,
+    } as const;
+    await store.create({
+      ...approved,
+      id: 'standing-approval',
+      title: 'Approve writes for this run',
+      connectors: ['standing-write'],
+      runScoped: true,
+      grantScope: 'run',
+    });
+    await store.create({
+      ...approved,
+      id: 'suspension-approval',
+      title: 'Approve one suspension',
+      connectors: ['suspension-write'],
+      stepPath: ['hold'],
+      suspendedAt,
+      grantScope: 'suspension',
+    });
+    await h.pause();
+    h.release.resolve();
+    const paused = (await (
+      await h.runner.fetch(
+        post(`${path}/resume`, {
+          step: ['hold'],
+          resumeData: { approved: true },
+        }),
+      )
+    ).json()) as RunSummary;
+    expect(paused.status).toBe('paused');
+    expect(spent).toMatchObject([
+      { scope: 'suspension', connectorId: 'suspension-write' },
+    ]);
+
+    const restarted = await h.runner.fetch(
+      post(`${path}/resume-paused`, {
+        expectedGeneration: paused.pauseGeneration,
+      }),
+    );
+    await expect(restarted.json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(execute).toHaveBeenCalledTimes(mint ? 1 : 0);
+  });
+
+  it('retries a pause after eviction before the first write', async () => {
     const h = fixture();
     await h.pauseActive();
     const domain = await h.domain();
@@ -10888,7 +11007,6 @@ describe('DurableObjectRunner cooperative pause', () => {
           blocked = true;
           claimed.resolve();
           await releaseRead.promise;
-          return load(args);
         }
         return snapshot;
       });
@@ -10904,14 +11022,80 @@ describe('DurableObjectRunner cooperative pause', () => {
       await expect(
         fresh.runtime.status(workflowId, runId),
       ).resolves.toMatchObject({
-        status: 'failed',
-        errorEnvelope: { code: 'INTERRUPTED' },
+        status: 'paused',
+        pauseGeneration: 3,
       });
+      expect(h.frames.at(-1)).toMatchObject({ status: 'paused' });
     } finally {
       releaseRead.resolve();
       await restart;
       injection.mockRestore();
     }
+    expect(h.after).not.toHaveBeenCalled();
+    const retried = await h
+      .build()
+      .runner.fetch(post(`${path}/resume-paused`, { expectedGeneration: 3 }));
+    await expect(retried.json()).resolves.toMatchObject({ status: 'success' });
+    expect(h.before).toHaveBeenCalledOnce();
+    expect(h.after).toHaveBeenCalledOnce();
+  });
+
+  it('restores a pause when the first restart write throws', async () => {
+    let persistRunning = true;
+    const h = fixture({ persistRunning: () => persistRunning });
+    await h.pauseActive();
+    persistRunning = false;
+    const domain = await h.domain();
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementationOnce(async () => {
+        throw new Error('injected restart write failure');
+      });
+    const restart = () =>
+      h.runner.fetch(post(`${path}/resume-paused`, { expectedGeneration: 3 }));
+    try {
+      expect((await restart()).status).toBe(500);
+    } finally {
+      injection.mockRestore();
+    }
+    expect(h.frames.at(-1)).toMatchObject({
+      status: 'paused',
+      pauseGeneration: 3,
+    });
+    expect(h.after).not.toHaveBeenCalled();
+    await expect((await restart()).json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(h.after).toHaveBeenCalledOnce();
+  });
+
+  it('refuses to restart a paused run at its deadline', async () => {
+    const h = fixture();
+    await h.pauseActive(60_000);
+    const paused = await h.runtime.status(workflowId, runId);
+    if (paused?.deadlineAt === undefined) throw new Error('missing deadline');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(paused.deadlineAt);
+    try {
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: paused.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        reason: {
+          code: 'RUN_TERMINAL_CONFLICT',
+          conflict: 'ending',
+          runStatus: 'timed_out',
+        },
+      });
+    } finally {
+      now.mockRestore();
+    }
+    await expect(h.runtime.status(workflowId, runId)).resolves.toMatchObject({
+      status: 'paused',
+      pauseGeneration: paused.pauseGeneration,
+    });
     expect(h.after).not.toHaveBeenCalled();
   });
 

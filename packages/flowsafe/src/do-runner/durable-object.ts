@@ -3153,7 +3153,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
               try {
                 this.#broadcastRunSummary(summary);
               } catch (error) {
-                console.error('restart claim broadcast failed', error);
+                console.error('restart state broadcast failed', error);
               }
             },
           );

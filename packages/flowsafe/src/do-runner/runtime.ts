@@ -44,6 +44,7 @@ import {
 import {
   BREAKWATER_ACTOR_KEY,
   BREAKWATER_CONNECTOR_EXECUTION_KEY,
+  BREAKWATER_CONNECTOR_GRANTS_KEY,
   BREAKWATER_ISOLATION_SCOPE_KEY,
   BREAKWATER_WORKFLOW_SCOPE_KEY,
 } from './breakwater-keys.js';
@@ -797,7 +798,11 @@ function summarizeState(
   }
   summaryWithRequester(summary, requestedBy, requestedByKind);
   const pause = lifecycle?.pause;
-  if (pause && !isTerminalRunStatus(state.status)) {
+  if (
+    pause &&
+    pause.restartAttemptToken === undefined &&
+    !isTerminalRunStatus(state.status)
+  ) {
     summary.pauseRequestedAt = pause.requestedAt;
     summary.pausedBy = pause.requestedBy;
     summary.pauseReason = pause.reason;
@@ -2332,7 +2337,7 @@ export class RunnerRuntime {
     runId: string,
     principal: RunLifecyclePrincipal,
     options: { expectedGeneration: number; legAbort?: AbortController },
-    onClaimed?: (summary: RunSummary) => void,
+    onRestartState?: (summary: RunSummary) => void,
   ): Promise<RunSummary> {
     return this.#resume(
       workflowId,
@@ -2342,7 +2347,7 @@ export class RunnerRuntime {
         requestedByKind: principal.kind,
         legAbort: options.legAbort,
       },
-      { generation: options.expectedGeneration, onClaimed },
+      { generation: options.expectedGeneration, onRestartState },
     );
   }
 
@@ -2350,7 +2355,10 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     options: ResumeRunOptions,
-    restart?: { generation: number; onClaimed?: (summary: RunSummary) => void },
+    restart?: {
+      generation: number;
+      onRestartState?: (summary: RunSummary) => void;
+    },
   ): Promise<RunSummary> {
     const { legAbort } = options;
     assertLegAbort(legAbort);
@@ -2374,6 +2382,7 @@ export class RunnerRuntime {
       let provenance: RunProvenance | undefined;
       let engineEntered = false;
       let outcomeReadStarted = false;
+      let restorePersistenceOverride: (() => void) | undefined;
       try {
         const source = await this.#captureWorkflowStorage(workflowId);
         active.source = source;
@@ -2475,16 +2484,43 @@ export class RunnerRuntime {
             async () => {
               await check();
               if (restart) {
+                const { storedRunScope } = active;
+                if (!storedRunScope)
+                  throw new PauseUnsupportedError(
+                    'storage cannot restart a pause',
+                  );
                 const claimedLifecycle = await this.#claimPausedRun(
                   source,
                   workflowId,
                   runId,
                   restart.generation,
                   prior?.startToken,
-                  restart.onClaimed,
+                  prepared.provenance.attemptToken,
+                  restart.onRestartState,
                 );
                 active.lifecycle = claimedLifecycle;
                 requestContext.set(RUN_LIFECYCLE_CONTEXT_KEY, claimedLifecycle);
+                // The restart must record step entry before the step runs,
+                // even when the workflow normally filters running snapshots.
+                const engine = run.executionEngine;
+                const override = engine.getRunPersistenceOverride(runId);
+                const persistFirstWrite = () => true;
+                const restore = () => {
+                  const currentOverride =
+                    engine.getRunPersistenceOverride(runId);
+                  if (currentOverride !== persistFirstWrite) return;
+                  if (override) {
+                    engine.setRunPersistenceOverride(runId, override);
+                  } else {
+                    engine.clearRunPersistenceOverride(runId);
+                  }
+                };
+                storedRunScope.restart = {
+                  attemptToken: prepared.provenance.attemptToken,
+                  onFirstWrite: restore,
+                };
+                restorePersistenceOverride = restore;
+                engine.setRunPersistenceOverride(runId, persistFirstWrite);
               }
               active.run = run;
               engineEntered = true;
@@ -2557,7 +2593,36 @@ export class RunnerRuntime {
           lifecycle?.deadlineAt,
         );
       } catch (error) {
-        if (engineEntered && provenance && !outcomeReadStarted) {
+        const claim = active.storedRunScope?.restart;
+        const source = active.source;
+        if (claim?.onFirstWrite && source) {
+          try {
+            const restored = await this.#withLifecycleLock(
+              workflowId,
+              runId,
+              () =>
+                this.#retryOnRowChange(workflowId, runId, async () => {
+                  const { state, row } = await this.#readForTransition(
+                    source,
+                    workflowId,
+                    runId,
+                  );
+                  return row
+                    ? this.#restorePausedRestart(
+                        source,
+                        state,
+                        row,
+                        Date.now(),
+                        claim.attemptToken,
+                      )
+                    : undefined;
+                }),
+            );
+            if (restored) restart?.onRestartState?.(restored);
+          } catch (restoreError) {
+            console.error('restart pause recovery failed', restoreError);
+          }
+        } else if (engineEntered && provenance && !outcomeReadStarted) {
           await this.#failUnstorableLeg(workflowId, runId, active, error);
           const recovered = await this.#summaryForAttempt(
             workflowId,
@@ -2568,6 +2633,7 @@ export class RunnerRuntime {
         }
         throw asClientError(error) ?? error;
       } finally {
+        restorePersistenceOverride?.();
         await leaveLeg();
       }
     });
@@ -2579,7 +2645,8 @@ export class RunnerRuntime {
     runId: string,
     expectedGeneration: number,
     startToken: string | undefined,
-    onClaimed: ((summary: RunSummary) => void) | undefined,
+    attemptToken: string,
+    onRestartState: ((summary: RunSummary) => void) | undefined,
   ): Promise<RunLifecycleState> {
     return this.#retryOnRowChange(workflowId, runId, async () => {
       const { state, row } = await this.#readForTransition(
@@ -2590,10 +2657,15 @@ export class RunnerRuntime {
       const provenance = runProvenance(state);
       if (!row || provenance?.startToken !== startToken)
         throw new RunStateUnreadableError(workflowId, runId);
-      const { lifecycle } = pauseForResume(state, expectedGeneration);
+      const { lifecycle, pause } = pauseForResume(state, expectedGeneration);
       if (state.status !== 'paused') throw new RunNotPausedError();
+      const now = Date.now();
       const ending =
-        lifecycle.terminal?.status ?? lifecycle.transitionIntent?.status;
+        lifecycle.terminal?.status ??
+        lifecycle.transitionIntent?.status ??
+        (lifecycle.deadlineAt !== undefined && lifecycle.deadlineAt <= now
+          ? 'timed_out'
+          : undefined);
       if (ending)
         throw new RunTerminalConflictError(
           workflowId,
@@ -2603,19 +2675,16 @@ export class RunnerRuntime {
         );
       const next = advanceLifecycle(lifecycle, {});
       delete next.pause;
-      const now = Date.now();
-      // Mastra accepts a running checkpoint and the watchdog can settle it
-      // if the leg stops before the engine's first write.
       const running = await this.#persistLifecycle(
         workflowId,
         runId,
         { ...state, status: 'running' },
-        next,
+        { ...next, pause: { ...pause, restartAttemptToken: attemptToken } },
         now,
         source,
         row,
       );
-      onClaimed?.(
+      onRestartState?.(
         summaryFromSelectedSnapshot(
           runId,
           running,
@@ -2625,6 +2694,41 @@ export class RunnerRuntime {
       );
       return next;
     });
+  }
+
+  async #restorePausedRestart(
+    source: CapturedWorkflowStorage,
+    state: WorkflowRunState,
+    row: RawWorkflowSnapshot,
+    now: number,
+    attemptToken: string,
+  ): Promise<RunSummary | undefined> {
+    const lifecycle = lifecycleFromRequestContext(state.requestContext);
+    if (
+      !lifecycle?.pause ||
+      lifecycle.pause.restartAttemptToken !== attemptToken ||
+      lifecycle.transitionIntent ||
+      RUN_SETTLING_MARKERS.some((marker) => lifecycle[marker] !== undefined) ||
+      !isEntryBoundarySnapshot(state)
+    )
+      return;
+    const pause = { ...lifecycle.pause };
+    delete pause.restartAttemptToken;
+    const paused = await this.#persistLifecycle(
+      row.workflowId,
+      row.runId,
+      { ...state, status: 'paused' },
+      advanceLifecycle(lifecycle, { pause }),
+      now,
+      source,
+      row,
+    );
+    return summaryFromSelectedSnapshot(
+      row.runId,
+      paused,
+      { ...row, updatedAt: new Date(now).toISOString() },
+      runProvenance(state),
+    );
   }
 
   /** Request a cooperative pause without waiting for the executing leg. */
@@ -4010,6 +4114,17 @@ export class RunnerRuntime {
             currentLifecycle?.transitionIntent
           )
             return { kind: 'live' };
+          const restartAttempt = currentLifecycle?.pause?.restartAttemptToken;
+          if (restartAttempt !== undefined) {
+            const summary = await this.#restorePausedRestart(
+              source,
+              current,
+              silent,
+              now,
+              restartAttempt,
+            );
+            if (summary) return { kind: 'paused', summary };
+          }
           if (await this.#persistPausedBoundary(source, current, silent, now))
             return {
               kind: 'paused',
@@ -4174,10 +4289,14 @@ export class RunnerRuntime {
     if (lifecycle !== undefined) {
       base[RUN_LIFECYCLE_CONTEXT_KEY] = lifecycle;
     }
+    if (leg.kind === 'restart') {
+      // Mastra fills missing keys from the prior snapshot.
+      base[BREAKWATER_CONNECTOR_GRANTS_KEY] = [];
+    }
     // No isolation scope is minted here: a deployment serves exactly one
     // organization. The isolation-scope context key is RESERVED, so a provider
     // can never mint a scope that desyncs from the execution identity below.
-    if (leg.kind === 'start') {
+    if (leg.kind === 'start' || leg.kind === 'restart') {
       base[BREAKWATER_CONNECTOR_EXECUTION_KEY] = {
         kind: 'start',
         workflowId,

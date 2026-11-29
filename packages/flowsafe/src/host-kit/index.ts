@@ -171,6 +171,7 @@ export { assertWorkflowsRegistered } from './registration.js';
 export { requireResourceAccess } from './resource-access.js';
 export { RunRouteError, runRouteReason } from './run-route-error.js';
 export type {
+  RunResumeAction,
   RunRouter,
   RunRouterOptions,
   // The type of RunRouterOptions.startIdempotency, published because that

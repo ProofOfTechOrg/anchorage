@@ -114,7 +114,9 @@ Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tr
 
 Send `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` set to the `pauseGeneration` from the run summary. The route applies the same access checks, host policy, and execution fence as a regular resume. A committed pause restarts at the next top-level entry. A pending pause clears without starting a leg. A stale generation returns `409 PAUSE_GENERATION_STALE`. If the engine is honoring the pause, retry with the committed generation after it pauses (`409 PAUSE_IN_PROGRESS`). A run with no pause record returns `409 RUN_NOT_PAUSED`.
 
-On a restart, `requestContextForRun` receives `{ kind: 'restart' }` and computes context for the new leg. Restart keeps the run deadline and step resume counts. The principal who resumes the run becomes `requestedBy` and the original `runRequester` stays attached to the run.
+On a restart, `requestContextForRun` receives `{ kind: 'restart' }` and computes context for the new leg. The leg accepts run-scoped connector grants supplied for that leg. Suspension-bound grants still require their matching suspension. Restart keeps the run deadline and step resume counts. The principal who resumes the run becomes `requestedBy` and the original `runRequester` stays attached to the run.
+
+A restart at or after the run deadline returns `409 RUN_TERMINAL_CONFLICT`. Deadline maintenance settles the paused run. Flowsafe requires the restart's first snapshot write even if the workflow normally filters that write. If Mastra throws before the write commits, Flowsafe restores the pause. If the run object is evicted in that window, its alarm restores the pause after the row has been silent. Retry with the same `expectedGeneration` once the run reads `paused`.
 
 Terminate:
 
@@ -139,7 +141,7 @@ The run object records each leg it drives:
 
 1. Before the engine runs, it arms a wake within the 60-second recovery cadence and writes a leg marker to its own storage.
 2. While the leg runs, an in-memory frame records that this isolate is executing it, and every 30 seconds the runtime sets the run row's `updatedAt` in D1 without writing the snapshot.
-3. When the leg returns a suspended or terminal run, the marker is removed. A leg that throws removes it only when an authoritative read shows a suspended or terminal run, because a cancelled invocation rejects the engine's promise mid-step.
+3. When the leg returns a paused, suspended, or terminal run, the marker is removed. A leg that throws removes it only when an authoritative read shows a paused, suspended, or terminal run, because a cancelled invocation rejects the engine's promise mid-step.
 
 The `updatedAt` touch is the evidence that a leg is still running. When a deploy or a partition replaces the object, the outgoing instance keeps executing an in-flight leg that does not touch the object's own storage, while new events, including the alarm, reach the new instance. The touch goes to D1 from whichever instance runs the leg. A Workers runtime update also replaces the object, but it gives in-flight requests at most 30 seconds, so it interrupts a leg that runs longer.
 
@@ -150,7 +152,7 @@ Each wake first handles a marker:
 - A leg frame in this isolate means the leg is still executing as far as the isolate can tell. The wake re-arms the cadence and returns without waiting for the leg's lock.
 - A leg frame older than two hours is reset with `ctx.abort()`. Such a frame belongs to an invocation that ended without settling the leg's promise, which still holds the object's locks, or to a leg whose client stayed connected for two hours. The interrupted alarm retries on a fresh instance.
 - With no leg in this isolate, the wake reads authoritative state. An absent run, a suspended run, or a terminal run whose cleanup has completed clears the marker. Otherwise the run is settled only once its row has gone six minutes without a write. Six minutes exceeds the largest Workers CPU limit, the longest a busy step can delay a touch, so a live leg is settled only when its touches stop reaching D1. The settlement write is a compare-and-set against the row read silent: a touch or write that lands after that read makes it miss, and the next wake reads the run again.
-- A settled run with a recorded cancellation or timeout intent, or a terminal transition whose cleanup is unfinished, completes that transition and its cleanup. Any other non-pending run becomes `failed` with `errorEnvelope.code: 'INTERRUPTED'`, its start reservation is settled, and the summary is broadcast. The pending initial row stays with start recovery, which repairs it as an unknown outcome.
+- A settled run with a recorded cancellation or timeout intent, or a terminal transition whose cleanup is unfinished, completes that transition and its cleanup. If the row is at a pause boundary with a pause or restart in progress, the wake restores it to `paused`. Other non-pending runs become `failed` with `errorEnvelope.code: 'INTERRUPTED'`, their start reservation is settled, and their summary is broadcast. The pending initial row stays with start recovery, which repairs it as an unknown outcome.
 - A marker that cannot be settled keeps the cadence for a day after its leg began, then is dropped with a log line.
 
 Settling runs in every execution-fence state, because it ends work rather than starting it. Settling runs before start recovery in the same wake, so a stranded start reaches the journal duty as a terminal run.

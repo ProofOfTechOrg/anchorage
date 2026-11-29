@@ -48,6 +48,8 @@ import { requireResourceAccess } from './resource-access.js';
 import { RunRouteError, runRouteErrorBody } from './run-route-error.js';
 import type { WorkflowMeta } from './workflow-meta.js';
 
+export type RunResumeAction = 'resume' | 'restart';
+
 export interface RunRouterOptions {
   /**
    * The catalog: GET /workflows lists these; POST /runs resolves against them
@@ -128,12 +130,13 @@ export interface RunRouterOptions {
     inputData: unknown,
     requestContext: Record<string, unknown> | undefined,
   ) => Promise<void>;
-  /** Host policy that must pass immediately before a validated resume request. */
+  /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
     workflowId: string,
     runId: string,
     body: unknown,
+    action: RunResumeAction,
   ) => Promise<void>;
   /**
    * Self-healing hook invoked after a status() read reports the run
@@ -734,7 +737,13 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         const body = {
           expectedGeneration: parsePauseGeneration(input?.expectedGeneration),
         };
-        await options.beforeResume?.(context, workflowId, runId, body);
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'restart',
+        );
         return json(
           await options.resumePaused(
             workflowId,
@@ -761,7 +770,13 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
               field === 'resumeData' ? field : 'a resume body field',
               value,
             );
-        await options.beforeResume?.(context, workflowId, runId, body);
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'resume',
+        );
         return json(
           await options.resume(
             workflowId,

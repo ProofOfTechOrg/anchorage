@@ -672,6 +672,7 @@ function lifecycleSql(column: string, path: string): string {
 }
 
 const START_TOKEN_PATH = `'$.requestContext."${PROVENANCE}".startToken'`;
+const ATTEMPT_TOKEN_PATH = `'$.requestContext."${PROVENANCE}".attemptToken'`;
 
 /**
  * Whether a write names the start the stored row records, by its run
@@ -788,17 +789,29 @@ function mergedLifecycleSql(stored: string, incoming: string): string {
     ELSE ${incoming} END`;
 }
 
-function mergePauseSql(stored: string, merged: string): string {
+function mergePauseSql(
+  stored: string,
+  incoming: string,
+  merged: string,
+): string {
   return `CASE
+    WHEN ${lifecycleSql(stored, 'pause.restartAttemptToken')} IS NOT NULL
+    THEN json_remove(${merged}, ${lifecyclePath('pause')})
     WHEN ${lifecycleSql(stored, 'pause')} IS NOT NULL
       AND json_type(${merged}, ${lifecyclePath()}) = 'object'
     THEN json_set(${merged}, ${lifecyclePath('pause')},
       ${stored} -> ${lifecyclePath('pause')})
+    WHEN ${lifecycleSql(incoming, 'pause.restartAttemptToken')} IS NOT NULL
+    THEN json_remove(${merged}, ${lifecyclePath('pause')})
     ELSE ${merged} END`;
 }
 
 const UPSERT_SNAPSHOT_SQL = mergedLifecycleSql('snapshot', 'excluded.snapshot');
-const PAUSE_MERGE_SQL = mergePauseSql('snapshot', UPSERT_SNAPSHOT_SQL);
+const PAUSE_MERGE_SQL = mergePauseSql(
+  'snapshot',
+  'excluded.snapshot',
+  UPSERT_SNAPSHOT_SQL,
+);
 const MAX_REVISION_SQL = Number.MAX_SAFE_INTEGER;
 
 function pauseBoundaryCandidateSql(table: string): string {
@@ -820,7 +833,7 @@ function pauseBoundaryCandidateSql(table: string): string {
 }
 
 const STAMP_PAUSE_SQL = `json_set(${PAUSE_MERGE_SQL},
-  ${lifecyclePath('pause.honoringAt')}, json(?7),
+  ${lifecyclePath('pause.honoringAt')}, json(?8),
   ${lifecyclePath('revision')}, ${lifecycleSql(UPSERT_SNAPSHOT_SQL, 'revision')} + 1)`;
 
 async function persistPausedSnapshot(
@@ -1612,6 +1625,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         ? leg
         : undefined;
     const { snapshot } = args;
+    const restart = ownRun?.restart;
     const pauseAbortRevision =
       snapshot.status === 'canceled' ? ownRun?.pauseAbortRevision : undefined;
     if (
@@ -1661,9 +1675,13 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         SET snapshot = ${boundary ? `CASE WHEN ${eligible} = 1 THEN ${STAMP_PAUSE_SQL} ELSE ${merged} END` : merged},
           updatedAt = excluded.updatedAt
         WHERE ${SETTLED_ROW_GUARD_SQL}
-          AND CASE WHEN json_valid(snapshot)
-            THEN ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
-            ELSE 0 END
+          AND CASE
+            WHEN NOT json_valid(snapshot) THEN 0
+            WHEN ?7 IS NULL THEN ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
+            WHEN ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NOT NULL
+              THEN ${lifecycleSql('snapshot', 'pause.restartAttemptToken')} = ?7
+            ELSE json_extract(snapshot, ${ATTEMPT_TOKEN_PATH}) = ?7
+          END
           ${pauseAbortFallback}
       RETURNING workflow_name${
         boundary
@@ -1678,12 +1696,17 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         row.snapshot,
         row.createdAt,
         row.updatedAt,
+        restart?.attemptToken ?? null,
         ...(boundary ? [String(now)] : []),
       )
       .all();
     const captured = captureStatementResult(result);
     if (writtenRowCount(captured) === 1) {
       if (ownRun) ownRun.rowStored = true;
+      if (restart?.onFirstWrite) {
+        restart.onFirstWrite();
+        delete restart.onFirstWrite;
+      }
       if (boundary && captured.results[0]?.honored === 1) {
         const value = captured.results[0].lifecycle;
         const lifecycle =
@@ -1710,7 +1733,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         throw new RunStateNotStorableError(row.workflowName, row.runId);
       throw new RunSettledConflictError(row.workflowName, row.runId);
     }
-    if (pauseAbortRevision !== undefined)
+    if (pauseAbortRevision !== undefined || restart)
       throw new RunSettledConflictError(row.workflowName, row.runId);
     // Persists through this storage over one run's unreadable row run one at a
     // time, so they do not make each other's compare-and-set miss.

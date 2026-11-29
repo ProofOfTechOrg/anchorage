@@ -151,6 +151,8 @@ Send `POST /runs/:workflowId/:runId/pause` with a `reason` of 1 to 500 character
 | `suspended` with `pauseRequestedAt` | The run still waits on its current suspension. |
 | `paused` with `pausedAt` | The run holds no execution. Its deadline and terminate remain available. |
 
+Send `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` set to the run summary's `pauseGeneration` to continue the run.
+
 ## Terminate runs and enforce deadlines
 
 The composed host mounts `POST /runs/:workflowId/:runId/terminate`. It transitions `running`, waiting, retry, suspended, and paused runs to `cancelled`. The summary contains this exact structured reason:
