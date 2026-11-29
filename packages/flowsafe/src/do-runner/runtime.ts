@@ -2138,7 +2138,8 @@ export class RunnerRuntime {
                 }
                 active.run = run;
                 engineEntered = true;
-                const startPromise = run.start({
+                // Mastra's WorkflowResult omits the engine's 'canceled' status.
+                const startPromise: Promise<CoreRunResult> = run.start({
                   inputData: options.inputData,
                   initialState: options.initialState,
                   requestContext,
@@ -2524,16 +2525,15 @@ export class RunnerRuntime {
               }
               active.run = run;
               engineEntered = true;
-              return {
-                executionPromise:
-                  restart === undefined
-                    ? run.resume({
-                        step: options.step,
-                        resumeData: options.resumeData,
-                        requestContext,
-                      })
-                    : run.restart({ requestContext }),
-              };
+              const legPromise: Promise<CoreRunResult> =
+                restart === undefined
+                  ? run.resume({
+                      step: options.step,
+                      resumeData: options.resumeData,
+                      requestContext,
+                    })
+                  : run.restart({ requestContext });
+              return { executionPromise: legPromise };
             },
           );
           const resumed = await executionPromise;

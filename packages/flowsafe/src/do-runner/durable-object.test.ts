@@ -11223,7 +11223,7 @@ describe('DurableObjectRunner cooperative pause', () => {
 
   it('recovers a paused run after the atomic canceled write fails', async () => {
     const h = fixture();
-    const db = testDatabase(h.env.storage);
+    const db: Pick<SnapshotDatabase, 'prepare'> = testDatabase(h.env.storage);
     const prepare = db.prepare.bind(db);
     const failed = vi.fn();
     const injection = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
