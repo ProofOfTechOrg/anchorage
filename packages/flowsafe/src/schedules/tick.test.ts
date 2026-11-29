@@ -612,9 +612,9 @@ describe('createScheduleTick', () => {
       scheduledFireAt: NOW - 1_000,
       timing: 'cron',
     };
-    const start = vi.fn<ScheduleTickOptions['start']>(async (input) => {
-      const { scheduleId, dispatchId, runId } = input;
-      expect(input.schedule).toEqual(expected);
+    const start = vi.fn<ScheduleTickOptions['start']>(async (startInput) => {
+      const { scheduleId, dispatchId, runId } = startInput;
+      expect(startInput.schedule).toEqual(expected);
       await expect(
         source.resolveScheduleOrigin(scheduleId, dispatchId, runId),
       ).resolves.toEqual(expected);

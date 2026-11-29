@@ -1565,7 +1565,7 @@ export function createScheduleTick(
     const recordPublished = (
       auditTarget: ScheduleTickAuditEvent['target'],
       dispatchedRunId: string,
-      dispatch: ScheduleTickDispatchRef,
+      dispatchRef: ScheduleTickDispatchRef,
     ): Promise<boolean> =>
       settleTrigger(
         result,
@@ -1575,7 +1575,7 @@ export function createScheduleTick(
             runId: dispatchedRunId,
             outcome: 'published',
             error: undefined,
-            metadata: fireMetadata({ dispatchRef: dispatch }),
+            metadata: fireMetadata({ dispatchRef }),
           }),
         'fired',
         {
