@@ -1752,7 +1752,9 @@ describe('createFlowsafeWorker maintenance duties', () => {
       new Request('http://maintenance/status', { headers }),
     );
     expect(status.status).toBe(200);
-    expect(await status.json()).toMatchObject({ lastTickError: 'unknown error' });
+    expect(await status.json()).toMatchObject({
+      lastTickError: 'unknown error',
+    });
   });
 
   it('schedules the configured remote-step expiry duty and reports its health', async () => {
