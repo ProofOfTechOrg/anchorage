@@ -8,6 +8,7 @@ import { prepareForDurableExecution } from '@mastra/core/agent/durable';
 import { MessageList } from '@mastra/core/agent/message-list';
 import { createScorer } from '@mastra/core/evals';
 import type {
+  GatewayLanguageModel,
   MastraModelConfig,
   MastraModelGatewayInterface,
 } from '@mastra/core/llm';
@@ -81,7 +82,7 @@ class PrivateFieldPolicy implements PolicyEvaluator {
 function testModel(
   text: string | readonly string[] = 'model answer',
   onCall: (prompt: unknown) => void = () => {},
-): MastraModelConfig {
+): Extract<GatewayLanguageModel, { specificationVersion: 'v2' }> {
   const parts = typeof text === 'string' ? [text] : text;
   return {
     specificationVersion: 'v2',
@@ -2384,7 +2385,7 @@ describe('guarded model allowlists', () => {
   });
 
   it('refuses an SDK model even with a listed base URL label', () => {
-    const model: MastraModelConfig = Object.assign(testModel(), {
+    const model = Object.assign(testModel(), {
       baseURL: 'https://models.example/v1',
     });
 
@@ -2664,12 +2665,9 @@ describe('guarded model allowlists', () => {
 
   it('refuses a replaced fallback before generating', async () => {
     const onCall = vi.fn();
-    const model: MastraModelConfig = Object.assign(
-      testModel('answer', onCall),
-      {
-        provider: 'unlisted',
-      },
-    );
+    const model = Object.assign(testModel('answer', onCall), {
+      provider: 'unlisted',
+    });
     const agent = guarded({
       model: [{ id: 'primary', model: testModel() }],
       allowedProviders: ['breakwater-test'],
@@ -2704,7 +2702,7 @@ describe('guarded model allowlists', () => {
     const agent = mastraAgent(
       guarded({ allowedProviders: ['breakwater-test'] }),
     );
-    const replacement: MastraModelConfig = Object.assign(testModel(), {
+    const replacement = Object.assign(testModel(), {
       provider: 'unlisted',
     });
     agent.model = replacement;
