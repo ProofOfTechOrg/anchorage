@@ -750,8 +750,8 @@ export function streamGuardedObject(
   call: StructuredCall,
 ): GuardedObjectStream<unknown> {
   let totalUsage: GuardedObjectUsage | undefined;
-  const object = generateGuardedObject(call, (usage) => {
-    totalUsage = { ...usage };
+  const object = generateGuardedObject(call, (attemptUsage) => {
+    totalUsage = { ...attemptUsage };
   }).then((result) => result.object);
   const readUsage = () => totalUsage;
   const usage = object.then(readUsage, readUsage);
