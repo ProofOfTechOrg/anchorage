@@ -29,9 +29,11 @@ export type {
   SnapshotDatabase,
   SnapshotStatement,
   SweepExpiredRunDeadlinesOptions,
+  UnreadableRunDeadlineCursor,
 } from './d1-storage.js';
 export {
   BACKGROUND_TASK_TTL_PURGE_TABLES,
+  countUnreadableExpiredRunDeadlines,
   createD1Storage,
   d1Changes,
   NOTIFICATION_TTL_PURGE_TABLES,

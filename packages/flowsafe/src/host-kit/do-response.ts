@@ -20,6 +20,7 @@ import {
   type StartExecutionIdentity,
 } from '../do-runner/execution-admission.js';
 import type { RunSummary } from '../do-runner/index.js';
+import { ownDataCopy } from '../do-runner/own-data-copy.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import { isRunTerminalErrorCode } from '../do-runner/run-lifecycle.js';
 import { isRunRequester } from '../do-runner/run-requester.js';
@@ -180,19 +181,9 @@ const EXECUTION_AUTHORITY_FIELDS = new Set([
 
 /** @internal Strict private transport objects never invoke accessors. */
 export function persistedStartRecord(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  return ownDataCopy(value, () => {
     throw new RunRouteError(503, 'persisted start is not readable');
-  }
-  const result: Record<string, unknown> = Object.create(null);
-  for (const [key, descriptor] of Object.entries(
-    Object.getOwnPropertyDescriptors(value),
-  )) {
-    if (!('value' in descriptor)) {
-      throw new RunRouteError(503, 'persisted start is not readable');
-    }
-    result[key] = descriptor.value;
-  }
-  return result;
+  });
 }
 
 /** @internal Canonical complete identity for protected replay only. */

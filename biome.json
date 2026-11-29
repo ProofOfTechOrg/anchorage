@@ -59,6 +59,28 @@
       }
     },
     {
+      "includes": [
+        "packages/breakwater/src/connector-sdk/**",
+        "!packages/breakwater/src/connector-sdk/egress-fetch.ts",
+        "packages/showcase/worker/workflows/**",
+        "packages/agent-starter/src/agent.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "fetch": "Use the connector runtime's guarded fetch."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "includes": ["packages/showcase/public/**"],
       "linter": {
         "rules": {

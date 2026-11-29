@@ -140,7 +140,12 @@ export interface DoRunRemoteStepTopology extends DoRunLifecycleTopology {
 export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
-): DoRunRemoteStepTopology {
+): DoRunRemoteStepTopology & {
+  authoritativeStatus(
+    workflowId: string,
+    runId: string,
+  ): Promise<RunSummary | null>;
+} {
   // One DO per (workflowId, runId): the name join is unambiguous because
   // PATH_SAFE_ID_PATTERN excludes ':' from both ids.
   const stub = (workflowId: string, runId: string): RunnerStubLike =>
@@ -292,6 +297,17 @@ export function createDoRunTopology<Id>(
       );
       if (response.status === 404) return undefined;
       return doSummary(response);
+    },
+    authoritativeStatus: async (workflowId, runId) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId)) {
+        throw new RunRouteError(400, 'invalid run identity');
+      }
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/authoritative-status`,
+        { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
+      );
+      // An older runner returns 404 for this route, so only 204 proves absence.
+      return response.status === 204 ? null : doSummary(response);
     },
     persistedStart: async (workflowId, runId) => {
       const response = await stub(workflowId, runId).fetch(
