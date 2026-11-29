@@ -239,6 +239,11 @@ function json(payload: unknown, status = 200): Response {
   });
 }
 
+function targetRefusalResponse(status: number): Response {
+  if (status === 400) return json({ error: 'invalid-target' }, status);
+  return json({ error: status === 404 ? 'not found' : 'forbidden' }, status);
+}
+
 function sameOwner(left: ResourceOwner, right: ResourceOwner): boolean {
   return left.kind === right.kind && left.id === right.id;
 }
@@ -1261,12 +1266,7 @@ export function createScheduleRouter(
         );
         if (!targetDecision.allowed) {
           await audit('rejected', targetDecision.reason);
-          return json(
-            {
-              error: targetDecision.status === 404 ? 'not found' : 'forbidden',
-            },
-            targetDecision.status,
-          );
+          return targetRefusalResponse(targetDecision.status);
         }
         await requireTargetOwner(
           context,
@@ -1479,12 +1479,7 @@ export function createScheduleRouter(
         );
         if (!targetDecision.allowed) {
           await audit('rejected', targetDecision.reason);
-          return json(
-            {
-              error: targetDecision.status === 404 ? 'not found' : 'forbidden',
-            },
-            targetDecision.status,
-          );
+          return targetRefusalResponse(targetDecision.status);
         }
         const scheduleOwner = await context.resourceOwnerFor(
           'schedule',

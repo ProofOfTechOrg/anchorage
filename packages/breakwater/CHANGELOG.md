@@ -38,7 +38,7 @@
 
   Security: For `PolicyEngine` and `createContentPolicyGate` denials, evaluator reasons, classifier echoes, configured patterns, length limits, and detector names reach neither the caller nor the policy audit record. Audit events identify the policy in `detail.policy` and use static denial or failure reasons.
 
-  Migration: Hosts that parse denial reasons match `policyDenialReason(...)`, read the audit event's `detail.policy`, or record the diagnostic information they need inside their own evaluator.
+  Migration: Use `policyDenialReason(policyName, phase)` to match a content denial. The agent decision-code release prefixes the reason with `POLICY_CONTENT_DENIED: `. Switch literal matches to the helper before upgrading. For audit consumers, the policy name remains available in `detail.policy`.
 
 - 9feb010: Require `@mastra/core` `1.73.0` exactly. The Node.js runtime floor remains `22.13.0`.
 

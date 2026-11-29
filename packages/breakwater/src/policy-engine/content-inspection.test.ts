@@ -1321,12 +1321,14 @@ describe('classifierPolicy', () => {
       // #given
       const sentinel = 'sk_live_sentinel';
       const message = 'classifier exploded';
+      const audit = new AuditLogger();
       const engine = new PolicyEngine({
         policies: [
           classifierPolicy({
             classify: () => classify(`${message} on ${sentinel}`),
           }),
         ],
+        audit,
       });
 
       // #when / #then
@@ -1344,7 +1346,16 @@ describe('classifierPolicy', () => {
         expect(text).not.toContain(message);
       }
       expect(failure.cause).toBeUndefined();
-      expect(failure.message).toBe('policy evaluation failed');
+      expect(failure.message).toMatch(/^POLICY_EVALUATION_FAILED:/);
+      expect(audit.events()).toMatchObject([
+        {
+          decision: 'error',
+          decisionCode: 'POLICY_CLASSIFIER_FAILED_CLOSED',
+          reason: 'policy evaluation failed',
+          detail: { policy: 'classifier', channel: 'answer' },
+        },
+      ]);
+      expect(JSON.stringify(audit.events())).not.toContain(sentinel);
     });
 
     it('fails closed when classify exceeds timeoutMs', async () => {
@@ -1363,7 +1374,7 @@ describe('classifierPolicy', () => {
         // #when
         const failure = expect(
           engine.processOutputResult(makeOutputArgs('anything')),
-        ).rejects.toThrow('policy evaluation failed');
+        ).rejects.toThrow(/^POLICY_EVALUATION_FAILED:/);
         await vi.advanceTimersByTimeAsync(20);
 
         // #then
@@ -1393,7 +1404,7 @@ describe('classifierPolicy', () => {
         // #when
         const failure = expect(
           engine.processOutputResult(makeOutputArgs('anything')),
-        ).rejects.toThrow('policy evaluation failed');
+        ).rejects.toThrow(/^POLICY_EVALUATION_FAILED:/);
         await vi.advanceTimersByTimeAsync(5);
 
         // #then

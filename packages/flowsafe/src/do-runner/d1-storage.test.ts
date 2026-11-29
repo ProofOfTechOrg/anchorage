@@ -3,8 +3,18 @@
 // ISO-cutoff comparisons execute in SQLite, while the Wrangler harness owns
 // D1 concurrency, transaction, and runtime fidelity.
 
+import {
+  InMemoryDB,
+  InMemoryKnowledgeStorage,
+  InMemoryWorkflowDefinitionsStorage,
+} from '@mastra/core/storage';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
+import {
+  nestedArray,
+  PAST_SQLITE_JSON_DEPTH,
+  withDeepValue,
+} from '../../test-support/deep-json.js';
 import {
   openSqlite,
   type SqliteDatabase,
@@ -33,6 +43,7 @@ import { createSignalStorageDomains } from '../signals/storage.js';
 import { D1ThreadStateStorage } from '../signals/thread-state-d1.js';
 import type { D1DatabaseBinding } from './cf-types.js';
 import {
+  countUnreadableExpiredRunDeadlines,
   createD1Storage,
   type PurgeExpiredRunsOptions,
   parseRunRetentionCursor,
@@ -49,6 +60,7 @@ import {
   type SnapshotDatabase,
   type SnapshotStatement,
   sweepExpiredRunDeadlines,
+  type UnreadableRunDeadlineCursor,
 } from './d1-storage.js';
 import { normalizeStartExecutionIdentity } from './execution-admission.js';
 import { FENCED_WORKFLOW_STORAGE } from './fenced-workflow-capability.js';
@@ -183,6 +195,7 @@ function seedDeadlineRun(
     economicOperations?: Array<{ id: string; settlementState: string }>;
     cleanupCompletedAt?: number;
     prefix?: string;
+    snapshotText?: (snapshot: Record<string, unknown>) => string;
   },
 ): void {
   const iso = new Date(NOW).toISOString();
@@ -226,7 +239,7 @@ function seedDeadlineRun(
   ).run(
     'wf',
     options.runId,
-    JSON.stringify({
+    (options.snapshotText ?? JSON.stringify)({
       status: options.status,
       runId: options.runId,
       requestContext: { 'flowsafe.runLifecycle': lifecycle },
@@ -375,6 +388,184 @@ const PUBLIC_PURGE_CASES = [
 ] satisfies PublicPurgeCase[];
 
 describe('sweepExpiredRunDeadlines', () => {
+  it('routes a legacy expired deadline through the transition with its stored CAS', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    seedDeadlineRun(db, {
+      runId: 'legacy',
+      status: 'suspended',
+      revision: 3,
+      deadlineAt: NOW - 1,
+      snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+    });
+    const transition = vi.fn(async () => {});
+
+    await expect(
+      sweepExpiredRunDeadlines(d1Like(db), { now: () => NOW, transition }),
+    ).resolves.toBe(1);
+    expect(transition.mock.calls).toEqual([
+      [
+        { workflowId: 'wf', runId: 'legacy', revision: 3, deadlineAt: NOW - 1 },
+        NOW,
+      ],
+    ]);
+  });
+
+  it('skips non-JSON bytes and advances the unreadable cursor', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    seedDeadlineRun(db, {
+      runId: 'non-json',
+      status: 'running',
+      revision: 1,
+      deadlineAt: NOW - 1,
+      snapshotText: () => 'invalid {',
+    });
+    const advanceUnreadableCursor = vi.fn(async () => {});
+    const transition = vi.fn(async () => {});
+
+    await expect(
+      sweepExpiredRunDeadlines(d1Like(db), {
+        now: () => NOW,
+        advanceUnreadableCursor,
+        transition,
+      }),
+    ).resolves.toBe(0);
+    expect(transition).not.toHaveBeenCalled();
+    expect(advanceUnreadableCursor.mock.calls).toEqual([
+      [{ workflowId: 'wf', runId: 'non-json' }],
+      [undefined],
+    ]);
+  });
+
+  it('excludes a disputed economic operation from the legacy deadline pass', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    seedDeadlineRun(db, {
+      runId: 'disputed',
+      status: 'running',
+      revision: 1,
+      deadlineAt: NOW - 1,
+      economicOperations: [{ id: 'charge', settlementState: 'disputed' }],
+      snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+    });
+    const transition = vi.fn(async () => {});
+
+    await expect(
+      sweepExpiredRunDeadlines(d1Like(db), { now: () => NOW, transition }),
+    ).resolves.toBe(0);
+    expect(transition).not.toHaveBeenCalled();
+  });
+
+  it('logs a lifecycle SQLite cannot parse without failing the sweep', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    seedDeadlineRun(db, {
+      runId: 'deep-lifecycle',
+      status: 'running',
+      revision: 1,
+      deadlineAt: NOW - 1,
+    });
+    const row = db
+      .prepare('SELECT snapshot FROM mastra_workflow_snapshot')
+      .get() as { snapshot: string };
+    const snapshot = JSON.parse(row.snapshot);
+    snapshot.requestContext['flowsafe.runLifecycle'].deep = nestedArray(
+      PAST_SQLITE_JSON_DEPTH,
+    );
+    db.prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?').run(
+      JSON.stringify(snapshot),
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    const transition = vi.fn(async () => {});
+
+    await expect(
+      sweepExpiredRunDeadlines(d1Like(db), { now: () => NOW, transition }),
+    ).resolves.toBe(0);
+    expect(transition).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      JSON.stringify({ type: 'deadline-sweep-unreadable-lifecycle', count: 1 }),
+    );
+  });
+
+  it('reaches the second unreadable page without a cursor callback', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    for (let index = 0; index <= 10; index += 1) {
+      seedDeadlineRun(db, {
+        runId: `legacy-${String(index).padStart(2, '0')}`,
+        status: 'running',
+        revision: 1,
+        deadlineAt: index === 10 ? NOW - 1 : NOW + 1,
+        snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+      });
+    }
+    const binding = d1Like(db);
+    const transition = vi.fn(async () => {});
+    const pass = () =>
+      sweepExpiredRunDeadlines(binding, { now: () => NOW, transition });
+
+    await expect(pass()).resolves.toBe(0);
+    await expect(pass()).resolves.toBe(1);
+    expect(transition.mock.calls).toEqual([
+      [
+        {
+          workflowId: 'wf',
+          runId: 'legacy-10',
+          revision: 1,
+          deadlineAt: NOW - 1,
+        },
+        NOW,
+      ],
+    ]);
+  });
+
+  it('wraps after a short unreadable page and revisits a deadline that became due', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    for (let index = 0; index <= 10; index += 1) {
+      seedDeadlineRun(db, {
+        runId: `legacy-${String(index).padStart(2, '0')}`,
+        status: 'running',
+        revision: 1,
+        deadlineAt: index === 0 ? NOW + 1 : NOW + 2,
+        snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+      });
+    }
+    let cursor: UnreadableRunDeadlineCursor | undefined;
+    const advanceUnreadableCursor = async (
+      next: UnreadableRunDeadlineCursor | undefined,
+    ) => {
+      cursor = next;
+    };
+    const transition = vi.fn(async () => {});
+    const pass = (now: number) =>
+      sweepExpiredRunDeadlines(d1Like(db), {
+        now: () => now,
+        unreadableCursor: cursor,
+        advanceUnreadableCursor,
+        transition,
+      });
+
+    await expect(pass(NOW)).resolves.toBe(0);
+    expect(cursor).toEqual({ workflowId: 'wf', runId: 'legacy-09' });
+    await expect(pass(NOW + 1)).resolves.toBe(0);
+    expect(cursor).toBeUndefined();
+    await expect(pass(NOW + 1)).resolves.toBe(1);
+    expect(transition.mock.calls).toEqual([
+      [
+        {
+          workflowId: 'wf',
+          runId: 'legacy-00',
+          revision: 1,
+          deadlineAt: NOW + 1,
+        },
+        NOW + 1,
+      ],
+    ]);
+  });
+
   it.each([
     'transition',
     'cursor',
@@ -669,6 +860,47 @@ describe('sweepExpiredRunDeadlines', () => {
   });
 });
 
+describe('countUnreadableExpiredRunDeadlines', () => {
+  it('counts expired legacy rows page by page without writing', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db, 'tenant_');
+    for (let index = 0; index <= 10; index += 1) {
+      seedDeadlineRun(db, {
+        prefix: 'tenant_',
+        runId: `legacy-${String(index).padStart(2, '0')}`,
+        status: 'running',
+        revision: 1,
+        deadlineAt: index === 0 || index === 10 ? NOW - 1 : NOW + 1,
+        snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+      });
+    }
+    seedDeadlineRun(db, {
+      prefix: 'tenant_',
+      runId: 'readable',
+      status: 'running',
+      revision: 1,
+      deadlineAt: NOW - 1,
+    });
+    const before = db.prepare('SELECT total_changes() AS changes').get();
+    const options = { tablePrefix: 'tenant_', now: () => NOW };
+
+    const first = await countUnreadableExpiredRunDeadlines(d1Like(db), options);
+    expect(first).toEqual({
+      count: 1,
+      nextCursor: { workflowId: 'wf', runId: 'legacy-09' },
+    });
+    await expect(
+      countUnreadableExpiredRunDeadlines(d1Like(db), {
+        ...options,
+        cursor: first.nextCursor,
+      }),
+    ).resolves.toEqual({ count: 1 });
+    expect(db.prepare('SELECT total_changes() AS changes').get()).toEqual(
+      before,
+    );
+  });
+});
+
 describe('createD1Storage table prefix', () => {
   it('rejects non-string prefixes without coercion', () => {
     const coerce = vi.fn(() => 'safe_');
@@ -721,10 +953,9 @@ describe('createD1Storage table prefix', () => {
   it('preserves own, inherited and non-enumerable domain overrides', async () => {
     const binding = sqliteUnitDatabase(openSqlite()) as D1DatabaseBinding;
     const custom = new FencedWorkflowsStorageD1({ binding: binding as never });
-    // @mastra/cloudflare-d1 backs neither of these domains, so a host-supplied
-    // store is the only value either can resolve to.
-    const definitions = { upsert: async () => undefined };
-    const knowledge = { query: async () => [] };
+    const db = new InMemoryDB();
+    const definitions = new InMemoryWorkflowDefinitionsStorage({ db });
+    const knowledge = new InMemoryKnowledgeStorage({ db });
     for (const mode of ['own', 'inherited', 'non-enumerable']) {
       for (const workflows of [false, custom]) {
         const values = {
