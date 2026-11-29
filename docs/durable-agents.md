@@ -376,13 +376,33 @@ The router writes through Mastra's objective helpers into the goal lane of `mast
 
 Create a `D1SchedulesStorage`, expose `createScheduleRouter()`, and pass `createScheduleTick()` to the maintenance singleton with a dedicated tick interval.
 
+For a one-off workflow or agent schedule, send `at` in place of `cron`. Use epoch milliseconds or an ISO 8601 date-time ending in `Z` or a numeric offset. Resolve local times before sending the request. The instant must be at least `minFireIntervalMs` in the future and within 366 days. An active one-off that comes due during downtime becomes eligible on the next tick. The claim pauses the schedule and sets `completedAt`. The schedule view keeps `at` and returns an empty `cron`.
+
+Resume a user-paused one-off before its scheduled instant. A completed schedule returns `409` with `schedule-completed` on resume. Set a new `at` or `cron` with `PATCH` to reactivate it and keep its trigger history. A timing update on a user-paused schedule preserves its pause unless the request sets its status to active.
+
+The workflow start, agent start and agent signal seams receive a read-only `schedule` origin snapshot. Pass the resource ownership store as the tick's `ownership` option to include the registered owner. The trigger keeps the snapshot in `metadata.scheduleOrigin`. Use `createScheduleStartSource(store).resolveScheduleOrigin(scheduleId, dispatchId, runId)` to read it while the dispatch is prepared and deferred. On a run, `scheduleDispatch.dispatchId` is the trigger id. Use `D1SchedulesStorage.getTrigger(scheduleId, dispatchId)` to read the snapshot from trusted host code after settlement. The HTTP trigger history omits the snapshot.
+
+Set `admit` on the tick to apply host policy to a due fire after target preflight. The hook receives the schedule origin, target identifiers, dispatch ID and the deployment tag when configured. It runs before the claim, so concurrent passes can call it with dispatch IDs that never become trigger records. Keep the hook side-effect free or make it idempotent by schedule ID and scheduled fire time.
+
+Return `{ admit: true }` to continue to the claim and the existing run-cap check where applicable. Return `{ admit: false, reason }` to record a skipped trigger and audit event without calling the run cap or starting a run. Use 1 to 64 characters from `[a-z0-9._:-]` for the reason. The tick records `admission-invalid-reason` for a string outside that range or character set.
+
+A deliberate refusal advances a cron schedule and completes a one-off. Use `pause: true` to pause either schedule without completing it. To retry, return a finite `retryAt` in epoch milliseconds. The tick rounds it to the nearest millisecond before checking that it falls after the pass time, within 24 hours of it, and before the next nominal occurrence for a cron schedule. The eleventh consecutive request for a valid retry pauses the schedule.
+
+A hook that throws, reaches `admitTimeoutMs` or returns a malformed decision causes an `admission-unavailable` skip. The cron schedule advances and stays active. A one-off becomes due one minute after the pass time. Repeated outages for the same occurrence update its skipped trigger with the latest attempt time and count.
+
+`admitTimeoutMs` defaults to 5,000 milliseconds. Once a call reaches that timeout, the tick refuses later fires that need admission in that pass as `admission-unavailable` without calling the hook. A throw or malformed decision affects only its own fire.
+
+When you configure `admit`, the tick starts `passBudgetMs` after deferred reconciliation. The budget defaults to 30,000 milliseconds and can shorten an admission call. If the budget cuts a call short or expires before it starts, that fire and the remaining fires stay due for the next pass without a claim, refusal, or trigger record.
+
+For a custom schedule store, implement `skipScheduleFire` to apply the refusal and record its trigger atomically. A refusal on a store without that method is audited as `admission-unsupported` and leaves the fire due.
+
 Your `signalAgent` and `startAgent` seams report a refusal with the status the thread Durable Object answered, as `ScheduleTickSignalAgent` and `ScheduleTickStartAgent` document in the [API reference](api-reference.md#flowsafe-subpath-exports). A seam that starts the agent through `RunnerRuntime` in process can let the runtime's refusal escape as it is: the refusal carries the status the run object answers it with, so the tick records it as it records that answer. A signal the thread refuses with status 400, 403, 404 or 422, a content denial included, is recorded as `failed` while the schedule keeps firing. A threadless start refused with one of those statuses is recorded as `failed` once the `status` lookup states that the run does not exist, and is resolved from the run once the lookup returns it, at that fire or on a later reconcile pass; it stays deferred until then. A threadless start with no recorded refusal, such as one whose start response was lost or one an earlier version left deferred after a refusal, is recorded as `failed` with reason `dispatch-unresolved` once the `status` lookup throws with status 404 and its fire is an hour old. A lookup that returns `undefined` records any threadless start as `failed` at once, with reason `start-error-confirmed`. The [operations runbook](operations-runbook.md#deferred-schedule-fires) shows how to list the fires still deferred.
 
 Use the same database object for the schedule store and its `ExecutionFenceStore`. A fenced custom facade must advertise `FENCED_SCHEDULE_STORAGE` before serving requests, including before epoch activation. `D1SchedulesStorage` and `createScheduleStorageDomains()` provide that capability. An explicit `executionFence: 'none'` supports a custom facade without the atomic storage contract.
 
-Supply the artifact epoch through trusted resolver configuration or the composed Worker's `mutationEpoch` option. The router retains that authenticated value through asynchronous work. Direct D1 authoring methods accept a trailing `MutationEpochContext` and require transactional `batch()`. Context-free calls through Core refuse once the epoch requirement is active. Request bodies and external headers cannot supply this authority.
+Supply the artifact epoch through trusted resolver configuration or the composed Worker's `mutationEpoch` option. The router retains that authenticated value through asynchronous work. Direct D1 authoring methods accept a `MutationEpochContext` and require transactional `batch()`. Context-free calls through Core refuse once the epoch requirement is active. Request bodies and external headers cannot supply this authority.
 
-Create, update and resume require an open fence. Pause and delete retain their state allowance but require the current epoch after activation. The router checks the epoch even when the requested pause/resume status matches the row. Direct `pauseSchedule` accepts no patch; `resumeSchedule` takes the observed cron/timezone with the computed next fire and rejects a concurrent configuration change. Admitted trigger settlement can finish a pending deletion after the fence changes.
+Create, update and resume require an open fence. Pause and delete retain their state allowance but require the current epoch after activation. The router checks the epoch even when the requested pause/resume status matches the row. Direct `pauseSchedule` accepts no patch. Pass the observed timing and computed next fire to `resumeSchedule` so it can detect a concurrent timing change. Admitted trigger settlement can finish a pending deletion after the fence changes.
 
 `SCHEDULE_MUTATION_CONFLICT` is a 409 for a changed fence frame or resume configuration. `SCHEDULE_MUTATION_OUTCOME_UNKNOWN` is a 503 when the write cannot be confirmed; it can follow a committed write and supplies no rollback authority. A later matching row is not an invocation receipt. See the [API reference](api-reference.md#flowsafe-subpath-exports) for the schedules entry.
 
@@ -419,15 +439,48 @@ signal immediately before an isolate loss but had not yet stored that receipt,
 lease takeover can deliver it again. Scheduled instructions and any tools they
 invoke must therefore use `dispatchId` as their idempotency key.
 
-The cap callbacks are optional library seams. An omitted callback means
-uncapped execution; the reference starter labels that posture explicitly and
-requires a shared durable quota before commercial unattended execution.
+Set `runCap({ schedule, target, dispatchId })` to check a quota before starting a workflow or a threadless agent. The tick calls it after claiming the fire. Return `false` to record a `run-capped` skip. Existing zero-argument callbacks still work. A host that calls a `ScheduleTickRunCap` directly must pass a `ScheduleRunCapInput`.
+
+An omitted cap callback means uncapped execution. The reference starter requires a shared durable quota before commercial unattended execution.
 
 The shared execution-context boundary strips reserved keys from persisted compatibility paths and rejects them at external HTTP boundaries. Reserved keys include every `breakwater.*` key, `mastra:goal`, run/thread/resource ids, and JavaScript prototype meta-keys.
 
 Runtime workflow and execution values overwrite sanitized context. The exact-leg connector grant then overwrites any prior grant, including with an empty list, and trusted actor/audit correlation is merged last. The runtime drops provider-supplied isolation scope. A row planted directly in D1 cannot override a grant, principal, workflow scope, run id, thread id, resource id, or goal context.
 
 Schedules are standing configuration and have no TTL. Trigger history has an opt-in retention duty.
+
+### Preview cron fires and set fire policy
+
+Call `GET /api/schedules/:id/preview?count=10` with the same read access as `GET /api/schedules/:id`. The count defaults to 10 and accepts integers from 1 to 50. The response includes the schedule ID, status, completion flag, effective `overlapPolicy`, and a list of fires. Each fire lists its nominal time as `scheduledFireAt` and its due time as `fireAt`, both in epoch milliseconds.
+
+An active one-off returns its `at` instant. A paused or completed schedule returns an empty list. For a cron schedule, the preview uses the stored due time for an already scheduled occurrence and computes the jitter for future occurrences. The preview projects timing without evaluating catch-up, overlap, or admission. From host code, use `previewScheduleFires(schedule, { after, count })` from `@proofoftech/flowsafe/schedules`.
+
+Cron previews use the same Mastra cron implementation as the tick. With the pinned Croner version, a daily time in a spring-forward gap shifts forward by the size of the gap. A daily time in a repeated hour runs at the first occurrence.
+
+Set a policy when you create or update a cron schedule.
+
+- Set `jitterMs` to an integer from 0 to 900,000, strictly below the cron's sampled fire interval. The offset depends on the schedule ID and nominal fire time. The planner caps the delay so it ends before the next nominal occurrence. The tick stores the due time with this offset and uses the nominal time as the trigger's `scheduledFireAt`. The trigger records the applied delay as `metadata.jitterOffsetMs` when it fires from a jittered due time.
+- Set `catchUp: { maxMissed, windowMs }` to retain the latest `maxMissed + 1` occurrences newer than the start of the window. Use an integer from 0 to 10 for `maxMissed` and an integer from 60,000 to 86,400,000 for `windowMs`. The tick replays one retained occurrence per pass, with no added jitter for an overdue replay. With `overlapPolicy: 'skip'`, it can skip a replay while the previous run is still active.
+
+The tick groups dropped occurrences into one skipped trigger with reason `catch-up-exceeded`. Its metadata gives the count and nominal time range in `skippedCount`, `firstScheduledFireAt`, and `lastScheduledFireAt`. When the window has expired for the entire backlog, the tick records the skip and arms the next future occurrence. Without a catch-up policy, the tick fires the stored occurrence once and advances past the pass time. It uses the same fallback and logs `schedule-catch-up-enumeration-capped` if catch-up would examine more than 1,500 occurrences.
+
+If you provide a custom tick store, persist the supplied `nominalFireAt` alongside `newNextFireAt` in claims, skips, and holds. Implement `skipScheduleFire` to advance and record dropped occurrences atomically. A store without this operation leaves the group due and audits `catch-up-unsupported`.
+
+### Control overlapping schedule runs
+
+Use `overlapPolicy` on a workflow or threadless agent cron schedule to control what happens while its previous run is active. A host can set `defaultOverlapPolicy` on the router and tick to apply a policy to those schedules without a stored value. The default is `allow`. One-off schedules fire independently, and threaded agent schedules follow their thread’s `ifActive` policy. The router reports `allow` for both.
+
+- `allow` starts the occurrence without checking the previous run.
+- `skip` advances to the next occurrence and records a skipped trigger with reason `overlap`.
+- `queue_one` holds one occurrence while the previous run is active and skips further overlaps. Due schedules take priority over held occurrences in each pass.
+
+The tick uses the run authority’s status. An unresolved dispatch, an unknown or missing status on a returned run, or a failed lookup counts as active. A terminal status or an `undefined` result lets the occurrence proceed. Return `undefined` when your authority confirms the run is absent. The overlap lookup uses `statusTimeoutMs`, which defaults to 5,000 milliseconds and can be shortened by the configured admission pass budget.
+
+The held occurrence keeps its original scheduled time regardless of the catch-up window. It passes target preflight and admission before it starts. A target preflight refusal records a failed trigger. An admission refusal clears the hold and records a skipped trigger. `pause: true` still pauses the schedule, and `retryAt` has no effect on the held occurrence.
+
+The D1 schedules store keeps the last published dispatch reference with the schedule so the tick can check the run after trigger history expires. It adds the nullable column on first use. A legacy published trigger without a dispatch reference cannot identify the previous run and lets the occurrence proceed.
+
+For custom stores, implement `latestDispatchedTrigger` and preserve the latest published dispatch reference across trigger-history expiry. Compare `expectedLastRunId` during `claimScheduleFire` when the tick supplies it, and implement `skipScheduleFire` to record overlap skips. For `queue_one`, also implement `holdScheduleFire`, `listHeldSchedules`, held claims, and held admission refusals. When the tick needs an unsupported overlap operation, it audits `overlap-unsupported` and leaves the occurrence eligible for another pass.
 
 ## Add background tasks
 
