@@ -534,7 +534,9 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     // #given — the other direction: a category nothing feeds is a promise the
     // index makes and no query keeps.
     const claimed = CENSUS.flatMap((entry) =>
-      'category' in entry.accounting ? [entry.accounting.category] : [],
+      'category' in entry.accounting
+        ? [entry.accounting.category, ...(entry.accounting.informational ?? [])]
+        : [],
     );
 
     // #then — a bijection between categories and the tables that claim them.

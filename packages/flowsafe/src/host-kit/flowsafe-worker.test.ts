@@ -19,6 +19,7 @@ import {
 } from '../audit-export/index.js';
 import {
   DeploymentIdentityError,
+  deploymentIdentityHeaders,
   EXECUTION_PRINCIPAL_HEADER,
   executionFenceFor,
   InvalidMutationEpochError,
@@ -36,6 +37,7 @@ import {
 import type { ResumeRunFn } from './approval-bridge.js';
 import type { RunnerStubLike } from './do-run-topology.js';
 import {
+  createFlowsafeMaintenanceDurableObject,
   createFlowsafeRunnerLifecycle,
   createFlowsafeWorker,
   type FlowsafeWorkerConfig,
@@ -43,6 +45,7 @@ import {
   MAINTENANCE_INSTANCE_NAME,
   type MaintenanceHealth,
   type MaintenancePurgeDutyContext,
+  type MaintenanceStorageTransaction,
 } from './flowsafe-worker.js';
 import { approvalStoreFactoryFor } from './host-approval-service.js';
 import { MAINTENANCE_RECEIPT_HEADER } from './maintenance-capability.js';
@@ -1663,6 +1666,111 @@ describe('createFlowsafeWorker fetch pipeline', () => {
 });
 
 describe('createFlowsafeWorker maintenance duties', () => {
+  it('schedules the configured remote-step expiry duty and reports its health', async () => {
+    const now = 100_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const interval = 1_000;
+    const { env } = makeEnv();
+    const tick = vi.fn(async () => ({ settled: 1 }));
+    const builder = vi.fn(() => tick);
+    const config = {
+      workflows: WORKFLOWS,
+      systemPrincipalId: 'composer-system',
+      buildVerifier: () => staticTokenVerifier(ACTORS),
+      maintenance: { sweepIntervalMs: 60_000, purgeIntervalMs: 60_000 },
+    } satisfies FlowsafeWorkerConfig<FlowsafeWorkerEnv>;
+    const active = {
+      ...config,
+      maintenance: {
+        ...config.maintenance,
+        remoteStepExpiryIntervalMs: interval,
+      },
+      remoteStepExpiryTick: builder,
+    };
+    expect(() =>
+      createFlowsafeMaintenanceDurableObject({
+        ...config,
+        maintenance: active.maintenance,
+      }),
+    ).toThrow(/remoteStepExpiryIntervalMs and remoteStepExpiryTick/);
+
+    const state = () => {
+      const data = new Map<string, unknown>();
+      let alarmAt: number | null = null;
+      const transaction: MaintenanceStorageTransaction = {
+        get: async <T>(key: string) => data.get(key) as T | undefined,
+        put: async (key, value) => {
+          data.set(key, value);
+        },
+        setAlarm: async (value) => {
+          alarmAt = Number(value);
+        },
+      };
+      return {
+        id: { name: MAINTENANCE_INSTANCE_NAME },
+        storage: {
+          get: transaction.get,
+          getAlarm: async () => alarmAt,
+          setAlarm: transaction.setAlarm,
+          transaction: async <T>(
+            run: (storage: MaintenanceStorageTransaction) => Promise<T>,
+          ) => run(transaction),
+        },
+      };
+    };
+    const ensure = () =>
+      new Request('http://maintenance/ensure', {
+        method: 'POST',
+        headers: deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET),
+      });
+    const status = () =>
+      new Request('http://maintenance/status', {
+        headers: deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET),
+      });
+    const Disabled = createFlowsafeMaintenanceDurableObject(config);
+    const disabled = new Disabled(state(), env);
+    expect(await (await disabled.fetch(ensure())).json()).not.toHaveProperty(
+      'nextRemoteStepExpiryAt',
+    );
+    const Enabled = createFlowsafeMaintenanceDurableObject(active);
+    const enabled = new Enabled(state(), env);
+    expect(await (await enabled.fetch(ensure())).json()).toMatchObject({
+      nextRemoteStepExpiryAt: now,
+    });
+
+    const logs = capturedLogs();
+    for (let alarm = 0; alarm < 4; alarm += 1) await enabled.alarm();
+    expect(tick).toHaveBeenCalledOnce();
+    expect(linesOfType(logs.lines(), 'remote-step-expiry')).toContainEqual({
+      type: 'remote-step-expiry',
+      trigger: 'remoteStepExpiry',
+      result: { settled: 1 },
+    });
+    expect(await (await enabled.fetch(status())).json()).toMatchObject({
+      nextRemoteStepExpiryAt: now + interval,
+      lastRemoteStepExpiryAt: now,
+      lastRemoteStepExpiryAttemptAt: now,
+    });
+
+    tick.mockRejectedValueOnce(new Error('expiry scan failed'));
+    clock.mockReturnValue(now + interval);
+    await enabled.alarm();
+    expect(await (await enabled.fetch(status())).json()).toMatchObject({
+      nextRemoteStepExpiryAt: now + 2 * interval,
+      lastRemoteStepExpiryAt: now,
+      lastRemoteStepExpiryAttemptAt: now + interval,
+      lastRemoteStepExpiryError: 'Error: expiry scan failed',
+    });
+
+    await executionFenceFor(env.DB).transition({
+      expected: 'open',
+      next: 'migration-locked',
+    });
+    clock.mockReturnValue(now + 2 * interval);
+    await enabled.alarm();
+    expect(builder).toHaveBeenCalledTimes(2);
+  });
+
   it('validates the storage table prefix when the host is constructed', () => {
     expect(() => makeWorker({ storageTablePrefix: 'tenant-prod_' })).toThrow(
       'Invalid storageTablePrefix: use an empty prefix or start with a letter or underscore and continue with letters, numbers, or underscores.',
