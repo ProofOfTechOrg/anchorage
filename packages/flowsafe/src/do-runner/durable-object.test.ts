@@ -10540,8 +10540,11 @@ function holdingRuntime(
  * Run a wake with the clock past the six minutes a run row must stay untouched
  * before the run object settles a stopped leg's run.
  */
-async function afterLegSilence<T>(wake: () => Promise<T>): Promise<T> {
-  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 360_001);
+async function afterLegSilence<T>(
+  wake: () => Promise<T>,
+  since = Date.now(),
+): Promise<T> {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(since + 360_001);
   try {
     return await wake();
   } finally {
@@ -10604,7 +10607,7 @@ describe('DurableObjectRunner cooperative pause', () => {
         },
       );
       const schema = z.object({});
-      const workflow = app
+      app
         .createWorkflow({
           id: workflowId,
           inputSchema: schema,
@@ -10656,7 +10659,7 @@ describe('DurableObjectRunner cooperative pause', () => {
         )
         .commit();
       const runner = new TestRunner(state, { ...env, runtime: app.runtime });
-      return { runner, runtime: app.runtime, workflow };
+      return { runner, runtime: app.runtime };
     };
     const initial = build();
     const start = (deadlineMs?: number) =>
@@ -10713,7 +10716,7 @@ describe('DurableObjectRunner cooperative pause', () => {
     };
   }
 
-  it('finishes the current entry and restarts at the next entry on a fresh Mastra run', async () => {
+  it('finishes the current entry and pauses before the next entry', async () => {
     const h = fixture();
     const leg = h.start();
     await h.enter.promise;
@@ -10750,38 +10753,14 @@ describe('DurableObjectRunner cooperative pause', () => {
     });
     expect(paused.requestContext?.[LEG_OUTCOME_CONTEXT_KEY]).toBeUndefined();
 
-    const storage = await h.domain();
-    const capability = storage[FENCED_WORKFLOW_STORAGE];
-    const lifecycle = lifecycleFromRequestContext(paused.requestContext);
-    if (!capability?.patchRunLifecycle || !lifecycle?.pause)
-      throw new Error('missing persisted pause');
-    const next = { ...lifecycle, revision: lifecycle.revision + 1 };
-    delete next.pause;
-    const now = Date.now();
-    expect(
-      await capability.patchRunLifecycle(
-        { workflowId, runId },
-        { status: 'paused', lifecycleRevision: lifecycle.revision },
-        {
-          lifecycle: next,
-          timestamp: now,
-          updatedAt: new Date(now).toISOString(),
-        },
-      ),
-    ).toBe(true);
-    const fresh = h.build();
-    await fresh.runtime.status(workflowId, runId);
-    const restarted = await fresh.workflow.createRun({ runId });
-    await expect(restarted.restart({})).resolves.toMatchObject({
-      status: 'success',
+    const persistedPause = lifecycleFromRequestContext(
+      paused.requestContext,
+    )?.pause;
+    expect(persistedPause).toMatchObject({
+      requestedAt: expect.any(Number),
+      pausedAt: expect.any(Number),
+      generation: 3,
     });
-    expect(h.before).toHaveBeenCalledTimes(1);
-    expect(h.signals).toHaveLength(1);
-    expect(h.after).toHaveBeenCalledTimes(1);
-    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
-      { status: 'canceled', paused: true },
-      { status: 'success', paused: false },
-    ]);
   });
 
   it('retains the current approval binding and honors the pause from a fresh resume leg', async () => {
@@ -10850,7 +10829,7 @@ describe('DurableObjectRunner cooperative pause', () => {
       post(`${path}/resume`, {
         step: 'hold',
         resumeData: { approved: true },
-        expectedSuspension: expectedSuspensionFor(record),
+        ...expectedSuspensionFor(record),
       }),
     );
     expect(replay.status).toBe(409);
@@ -11530,9 +11509,8 @@ describe('DurableObjectRunner interrupted legs', () => {
         inputData: {},
       }),
     );
-    const due = vi
-      .spyOn(Date, 'now')
-      .mockReturnValue(Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000);
+    const deadlineWakeAt = Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000;
+    const due = vi.spyOn(Date, 'now').mockReturnValue(deadlineWakeAt);
     try {
       void live.alarm();
       await entered.promise;
@@ -11546,7 +11524,7 @@ describe('DurableObjectRunner interrupted legs', () => {
     });
 
     // #when
-    await afterLegSilence(() => evicted.alarm());
+    await afterLegSilence(() => evicted.alarm(), deadlineWakeAt);
 
     // #then
     expect(

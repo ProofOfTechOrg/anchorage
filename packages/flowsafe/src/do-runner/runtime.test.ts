@@ -7228,7 +7228,10 @@ describe('RunnerRuntime resumeCount projection (re-suspension)', () => {
     const reSuspended = await runtime.resume('resuspend', started.runId, {
       step: 'gate2x',
       resumeData: { go: true },
-      expectedSuspension: { suspendedAt: started.suspendedAt?.gate2x ?? -1 },
+      expectedSuspension: {
+        suspendedAt: started.suspendedAt?.gate2x ?? -1,
+        resumeCount: 0,
+      },
     });
     const finished = await runtime.resume('resuspend', started.runId, {
       step: 'gate2x',
@@ -7245,7 +7248,10 @@ describe('RunnerRuntime resumeCount projection (re-suspension)', () => {
   });
 
   it.each([
-    { label: 'a resume count of 0', value: { suspendedAt: 1, resumeCount: 0 } },
+    {
+      label: 'a negative resume count',
+      value: { suspendedAt: 1, resumeCount: -1 },
+    },
     { label: 'a value that is not an object', value: 'first' },
   ])('refuses a named suspension with $label as a malformed request', async ({
     value,
