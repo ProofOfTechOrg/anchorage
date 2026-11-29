@@ -529,7 +529,7 @@ Set reserved suspend payload keys in trusted workflow code. Spreading untrusted 
 
 ### Question suspensions
 
-Use `questionSuspendPayload()` from `@proofoftech/flowsafe/do-runner/constants` when a workflow step needs a typed answer. Pass a path-safe `questionId` of up to 128 characters and a Flowsafe [answer schema](approval-system.md#collect-answers-with-a-decision). Give each question step its own ID. Call `suspend(questionSuspendPayload({ questionId, schema }))` from trusted workflow code.
+Use `questionSuspendPayload()` from `@proofoftech/flowsafe/do-runner` when a workflow step needs a typed answer. Pass a path-safe `questionId` of up to 128 characters and a Flowsafe [answer schema](approval-system.md#collect-answers-with-a-decision). Give each question step its own ID. Call `suspend(questionSuspendPayload({ questionId, schema }))` from trusted workflow code.
 
 Configure `createFlowsafeWorker({ authorizeAnswer: (env) => (question, principal) => … })` to decide who can answer each question. The Worker checks run write access, the caller’s run role, and the workflow’s `allowedRoles` before invoking the policy. With no policy, it returns HTTP 403 with `ANSWER_AUTHORIZATION_UNCONFIGURED`. The question list and detail routes use run read access.
 
