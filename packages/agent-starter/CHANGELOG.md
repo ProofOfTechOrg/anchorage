@@ -1,5 +1,18 @@
 # anchorage-agent-starter
 
+## 0.0.37
+
+### Patch Changes
+
+- Updated dependencies [c22a7b3]
+- Updated dependencies [4b1d7d4]
+- Updated dependencies [363b3cf]
+- Updated dependencies [2f17cfc]
+- Updated dependencies [45d2186]
+- Updated dependencies [1af89a2]
+  - @proofoftech/breakwater@0.20.0
+  - @proofoftech/flowsafe@0.38.0
+
 ## 0.0.36
 
 ### Patch Changes
