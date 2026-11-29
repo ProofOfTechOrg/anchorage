@@ -26,7 +26,8 @@ export function encodeRunRequester({ id, kind }: RunRequester): string {
   // Headers require byte strings, so Unicode principal ids travel as JSON escapes.
   return JSON.stringify({ id, kind }).replace(
     /[^ -~]/g,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
 }
 

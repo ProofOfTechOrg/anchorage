@@ -585,7 +585,11 @@ describe('protected replay workflow transport', () => {
   it('replays the persisted run requester', async () => {
     const runRequester = { id: 'human-1', kind: 'human' };
     const result = { ...value, runRequester };
-    const { topology } = topologyFor({ kind: 'result', execution, value: result });
+    const { topology } = topologyFor({
+      kind: 'result',
+      execution,
+      value: result,
+    });
 
     await expect(
       topology.persistedStart('workflow-1', 'run-1'),
