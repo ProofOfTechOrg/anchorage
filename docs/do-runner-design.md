@@ -100,16 +100,16 @@ No JavaScript promise remains alive while a reviewer waits. The persisted suspen
 
 Terminate:
 
-1. The Worker checks run ownership and sends the trusted principal to the owner object.
-2. The object reads persisted lifecycle state and refuses a disputed settlement before it cancels active work.
-3. A live Mastra run receives cancellation only after the object persists a terminal intent.
-4. The runtime replaces Mastra's matching `canceled` precursor with `cancelled` and a `CANCELLED` envelope.
+1. The Worker applies the run ownership policy to committed and reserved owners, then sends the trusted principal to the owner object. Custom ownership stores can implement `reservedOwner` to support first-leg termination.
+2. The object checks lifecycle state and refuses cancellation during a disputed settlement.
+3. When a snapshot exists, the runtime persists a terminal intent before cancelling a live Mastra run. A cancellation received before the first snapshot is held in memory. A fenced start records that intent on the admitted row before entering and aborting the engine.
+4. The runtime replaces Mastra's `canceled` precursor with `cancelled` and a `CANCELLED` envelope. An authorized terminate retry can complete that transition from the stored `canceled` state without a stored intent.
 5. Cleanup abandons open approvals, settles an executing agent-schedule receipt as discarded, and releases run ownership.
 6. The runtime records cleanup completion after the preceding steps succeed.
 
 On `FencedWorkflowsStorageD1` storage the object writes the two records without overwriting a leg's progress. The intent of step 3 goes through the capability's `patchRunLifecycle`, which changes only the run's lifecycle and timestamp and lands only while the run's status and run lifecycle are exactly the ones the object read, the run is not settled and its lifecycle records no disputed economic operation. A leg's step progress therefore does not make it miss, and a leg in the object that writes at every step still takes the cancellation. When the patch does not land, the object tries `replaceSnapshot`, a compare-and-set against the exact run row it read, which also covers a snapshot that an earlier version stored and SQLite cannot parse as JSON. The terminal record of step 4 is written with `replaceSnapshot` the same way, and a run-deadline timeout from the maintenance sweep writes both records the same way. A write that misses makes the object read the run again and decide from that row, so a run that finished before the intent landed keeps its result and the request answers `409`. A run that finishes after the intent landed is recorded as cancelled, or as timed out on the deadline route, wherever its leg runs: a leg's write that does not carry the intent keeps it. A write the intent was not checked against removes it instead: one whose lifecycle records a disputed economic operation, after which a terminate answers `409` with `DISPUTED_SETTLEMENT` as it does when the dispute is stored first, and a run-deadline timeout either finds its check stale and returns the run's summary or, when the write restored the revision its check names, answers that same `409`, and one of the same revision that moved the deadline a run-deadline intent was recorded for, after which the sweep decides on the new deadline. The intent does not stop a leg on another instance, so such a run may have run every step, with its effects, the terminal record clears its `result`, and cleanup still settles an executing agent-schedule receipt as discarded. A leg run by an earlier flowsafe version, during a deploy or a rollback, still removes the intent, or leaves it beside a disputed economic operation or a moved deadline; at a lower revision than the stored lifecycle it drops its own resume's dispute and extended deadline, so the run can be recorded `cancelled` or `timed_out` with its `result` cleared and no dispute stored. A terminate or a run-deadline timeout run by an earlier version can still record its intent over a lifecycle it did not read. After repeated misses in a row, which over a snapshot SQLite can parse only a leg on another instance writing continuously causes, the request answers `503` because the run's row kept changing. The intent stays recorded: the leg keeps running, an approval resume of the run answers `409`, and a retry of the request completes the transition. Over a snapshot that an earlier version stored and SQLite cannot parse, the intent itself is written with `replaceSnapshot`, so a leg writing continuously, in the object or on another instance, makes every attempt miss: the request answers `503` with no intent recorded, the leg keeps running, and a retry lands once the leg stops writing. Storage whose capability has `replaceSnapshot` but not `patchRunLifecycle` writes the intent with `replaceSnapshot` as well, so a leg in the object that writes continuously can also keep it from landing: the request answers `503` and the leg keeps running. Storage without the capability writes both records unconditionally.
 
-A repeated request reads the terminal snapshot and returns the same summary. After ownership release, the public router delegates replay authorization to the owner object. The object accepts only a principal recorded by the original transition.
+A run that ends before cancellation applies keeps its result and the request returns `409` with `reason.code` set to `RUN_TERMINAL_CONFLICT`. After ownership release, the public router delegates replay authorization to the run object. A recorded replay principal receives the same terminal summary. A replay returns `404` immediately while the start leg is executing.
 
 Terminate is also the operator primitive for a run that no leg drives: it transitions a `running` run, reading the run's snapshot as step 2 describes.
 
@@ -177,6 +177,18 @@ Schedule pause and delete, objective clear, reads, termination, cancellation, an
 
 A refused request returns `503` with `reason.code: 'EXECUTION_FENCED'` and the current state. `proof-only` admits only proof-bound operations: webhook and poll ingress cannot identify the target run and remain blocked. The package enforces state names, compare-and-set (CAS), and proof-key requirements, while the host owns transition policy.
 
+#### Draining a 0.31.0 runner
+
+Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps` or `abandoned-start-reservations` categories.
+
+For a 0.31.0 inventory, import `classifyLegacyDrainRow` from `@proofoftech/flowsafe/host-kit/maintenance-capability`. In each sweep, collect the run IDs from the second element of the `key` in every page of `runs`. Include every deployment whose storage prefix shares the database. Pass `{ runIds, coversEveryPrefix: true }` as `liveRuns` only when that sweep covers them all. Pass the observed version, category, entry, and current time in milliseconds to the classifier. Keep every `blocking` row in the drain proof.
+
+The classifier can pass a pending or dispatched remote step, or a workflow step with a retained result, 15 minutes after its deadline if the run is absent from `liveRuns` and the detail shows no operation. It can also pass a `started` reservation 15 minutes after its last update if it has no run ID or its run is absent from that set. The reservation detail omits the start token and binding, so this is evidence of age and run liveness. Use the reservation verdict where starts use D1 and each prefix has a maintenance pass configured. Bound reservations outside D1 still require settlement by their owner.
+
+Classify both complete sweeps at least 60 seconds apart in `draining`, then classify the re-sweep in `migration-locked`. Stop executors that post remote-step results before taking the post-lock sweep. The 0.31.0 `recordResult` checks neither the deadline nor the fence, so a consumed permit can still produce a retained result after the lock.
+
+After promotion, run the replacement runner's reservation maintenance for each D1 prefix and enable its remote-step expiry duty for each journal. The expiry duty processes a bounded batch per pass. If you roll back, keep using the classifier with the 0.31.0 index. The v5 detail identifies `failed` steps settled as `deadline-expired` or `terminal-not-success` with no operation state, so they can pass even if 0.31.0 lists them as work. The v4 detail omits the outcome, and those rows block. Abandoned start reservations read as settled after rollback.
+
 ### Start a run idempotently
 
 An idempotent start stores a caller-supplied `idempotencyKey` before execution and binds it to one server-minted run ID. Callers never supply a run ID. `POST /runs` continues to return `400` when its body contains `runId`; the key is the request handle, not the run identity.
@@ -187,17 +199,22 @@ Retries use these outcomes:
 
 - A matching nonpending generation returns its observed result without executing again
 - A modern-unbound `reserved` row with no snapshot can claim the same reserved run ID after the owning liveness probe confirms it is not live
-- A live `reserved` or `started` row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
-- A non-live `started` row with no snapshot returns `IDEMPOTENT_START_UNRESOLVABLE`
-- A `terminal` row whose snapshot expired returns `IDEMPOTENT_START_ALREADY_SETTLED`
+- A live `reserved`, `started`, or abandoned row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
+- A non-live, unbound claim with no snapshot can reclaim its original run ID after five minutes or after maintenance abandons it
+- A non-live `started` row with no snapshot that cannot be reclaimed returns `IDEMPOTENT_START_UNRESOLVABLE`
+- A spent bound or legacy `terminal` row whose snapshot expired returns `IDEMPOTENT_START_ALREADY_SETTLED`
 
 Bound reservations compare namespace, workflow, run and execution token before classifying a snapshot as pending or a result. A replacement generation never supplies a replay or liveness answer for the original one. Valid pending snapshots are nonreplayable. Legacy nonterminal reservations remain unresolved; legacy terminal reservations stay spent. An unbound alias can bind a result observed in one authoritative read even if that snapshot disappears afterward; it returns that original value.
 
-`IDEMPOTENT_START_UNRESOLVABLE` is a point-in-time probe. A read can occur between the Worker-side claim and the run object learning that execution started, so re-probe before investigating or choosing a fresh key. For an agent start, [keep re-probing](durable-agents.md#use-the-lower-level-durable-wrapper) for at least seven minutes after its last activity. Flowsafe never starts another run automatically. A replayed suspended start returns the persisted `RunSummary` without the start response's `approval` and `approvals` fields; read `GET /runs/:workflowId/:runId` to reconcile approval state.
+`IDEMPOTENT_START_UNRESOLVABLE` is a point-in-time probe. A read can occur between the Worker-side claim and the run object learning that execution started, so re-probe before investigating or choosing a fresh key. For an agent start, [keep re-probing](durable-agents.md#use-the-lower-level-durable-wrapper) for at least seven minutes after its last activity. A replayed suspended start returns the persisted `RunSummary` without the start response's `approval` and `approvals` fields; read `GET /runs/:workflowId/:runId` to reconcile approval state.
 
 An agent stream can remain registered while Core finishes cleanup after a refused start. During that interval, retrying a released key returns pending without claiming it again. An unreadable liveness response returns `503` and leaves the reservation unchanged; it does not establish that the run is absent.
 
-The reservation remains valid for its retention horizon. Once the terminal reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
+Pass `{ signal }` as the sixth argument to `beginIdempotentStart` to cancel reservation admission. The workflow router uses the request signal, and trusted agent callers can pass `AgentThreadStartInput.signal`. When admission observes an abort, it releases any claim it acquired and returns `503` with `IDEMPOTENT_START_ABORTED`.
+
+An unbound reservation expires five minutes after its last update. Maintenance marks expired unbound reservations `terminal` in `open` and `draining`. The reservation reading exposes that shape as `abandoned`. A later claim must match the current reservation timestamp, so an expired caller cannot bind a claim that another caller reclaimed.
+
+The reservation remains valid for its retention horizon. Once a spent reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
 
 ## Durable state
 
@@ -343,6 +360,8 @@ After the private result operation retains verified bytes, call `POST /_flowsafe
 Ordinary `/resume` refuses the reserved envelope. A successful private resume returns `{kind:'applied', invocationId, summary}`. A later call returns `{kind:'already-applied', invocationId}` without executing again, including after terminal ownership cleanup when retained start authority still verifies. A present conflicting owner refuses the request.
 
 The resume lease permits one engine admission. If a process stops after admission without a matching persisted outcome witness, the invocation stays `resuming` and remains in drain inventory. Neither an expired lease, a fresh isolate nor an unchanged suspension authorizes replay. The private route returns an error for this unresolved state. General automatic Mastra continuation recovery is unsupported.
+
+After termination or timeout cleanup, including cleanup during recovery, the Durable Object calls the reader’s optional `settleClosedRunInvocations` hook. A hook failure leaves the run closed. The `remoteStepExpiry` duty can settle invocations without a result once their deadlines elapse. It can settle a retained workflow result as soon as the run is terminal or its snapshot is absent, preserving the result for audit.
 
 ### Snapshot provenance
 
@@ -556,7 +575,11 @@ An upgraded command compares state, epoch, and revision in one UPDATE. Its exact
 
 A valid conditional miss returns `409` with `reason.code: 'FENCE_CAS_CONFLICT'`, the full current reading, and `reason.conflict: 'expectation-mismatch'`. Legacy state-only requests remain compatible before activation, retain their state-only ABA limitation, and clear the last upgraded receipt. After activation they return `versioned-expectation-required`. An uncertain write returns `503` unless strict readback proves the exact last command; malformed state or an invalid write-result envelope always returns `EXECUTION_FENCE_UNREADABLE`.
 
-`GET /admin/inventory` returns an index or one keyset-paginated category selected with `?category&cursor&limit`. The work categories are `runs`, `approvals-waiting`, `schedule-deferred-dispatches`, `pending-notifications`, `background-tasks`, `resource-owners`, and `start-reservations`. The standing categories are `schedules` and `signal-subscriptions`; they are reported for reconciliation and never required to empty.
+`GET /admin/inventory` returns an index or one keyset-paginated category selected with `?category&cursor&limit`. The index identifies each category as `work`, `standing`, or `informational`. A drain requires work to finish. Standing configuration remains available for reconciliation, and informational records remain available for inspection.
+
+`expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open, unconsumed invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation with a consumed permit or a live run remains `remote-steps` work until settlement. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
+
+When expiry settles an invocation for a suspended workflow with no run deadline, the maintenance log records `remote-step-expired-run-suspended`. The workflow still appears under `runs`. Terminate it to clear that remaining work.
 
 `pending-notifications` lists every pending notification, due or not yet due, and reports the not-yet-due count as `notDue`. A notification scheduled for later keeps a drain unproven until it leaves the pending status (delivered or discarded) or is deleted; rescheduling alone does not clear it. A pending row carrying neither `deliverAt` nor `summaryAt` leaves through a direct write or deletion because no dispatch pass selects it and retention does not remove pending rows.
 
@@ -619,9 +642,10 @@ The runner preserves stable statuses and structured refusal reasons across Durab
 | `RunStateNotStorableError` | `422` | `RUN_STATE_NOT_STORABLE` | The run state SQLite cannot parse as JSON; it was not stored |
 | `RunStateUnreadableError` | `503` | `RUN_STATE_UNREADABLE` | An authoritative run-state read did not reach storage; retry |
 | `RunNotSuspendedError` | `409` | `RUN_NOT_SUSPENDED` | A resume found the run not suspended, for example ended |
+| `RunTerminalConflictError` | `409` | `RUN_TERMINAL_CONFLICT` | The run's lifecycle state conflicts with the requested operation |
 | `SuspensionChangedError` | `409` | `SUSPENSION_CHANGED` | A resume named a suspension its step has since left |
 
-`UnknownWorkflowError` and `UnknownRunError` (`404`), `RunAlreadyExistsError`, `RunTerminalConflictError` and `RunSettledConflictError` (`409`), and `InvalidRunRequestError` (`400`) carry no reason code. Each carries the status the run object answers it with as `status`, so code that reads `status` from one thrown in process, such as the approval service's `DecideResult.resume.error` report for a host wired with `resumeViaRuntime(runtime)`, reads the same status. Internal execution or storage failures carry neither and answer `500`.
+`UnknownWorkflowError` and `UnknownRunError` (`404`), `RunAlreadyExistsError` and `RunSettledConflictError` (`409`), and `InvalidRunRequestError` (`400`) carry no reason code. Each carries the status the run object answers it with as `status`, so code that reads `status` from one thrown in process, such as the approval service's `DecideResult.resume.error` report for a host wired with `resumeViaRuntime(runtime)`, reads the same status. Internal execution or storage failures carry neither and answer `500`.
 
 The Durable Object maps known errors to stable HTTP status codes through `doErrorResponse()`. Unknown failures return an internal error without copying arbitrary thrown data to an audit sink.
 

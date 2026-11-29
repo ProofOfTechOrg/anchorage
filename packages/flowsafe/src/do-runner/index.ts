@@ -35,6 +35,7 @@ export {
   createD1Storage,
   d1Changes,
   NOTIFICATION_TTL_PURGE_TABLES,
+  purgeAbandonedStartReservations,
   purgeExpiredBackgroundTasks,
   purgeExpiredNotifications,
   purgeExpiredScheduleTriggers,
@@ -219,14 +220,22 @@ export {
   InvalidInventoryRequestError,
   isInventoryCategory,
 } from './inventory.js';
+export {
+  classifyLegacyDrainRow,
+  LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS,
+  LEGACY_DRAIN_EXPIRY_MARGIN_MS,
+} from './legacy-drain-classifier.js';
 // Agent-memory id chokepoint: mint server-owned thread ids and validate trusted
 // host business keys used as resource ids (clients never supply either).
 export { mintThreadId, resourceIdFromKey } from './memory-id.js';
 export { isPathSafeId, PATH_SAFE_ID_PATTERN } from './path-safe-id.js';
 export type { HostPubSub } from './pubsub.js';
 export { createHostPubSub } from './pubsub.js';
+export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,
+  type RemoteStepExpirySettlement,
+  type RemoteStepExpirySweepResult,
   type RemoteStepInvocation,
   RemoteStepJournal,
   type RemoteStepNotificationOperation,
@@ -298,6 +307,7 @@ export { resolveScheduleStartOwner } from './schedule-source.js';
 // with them because — unlike the fence's — this table is created by the store
 // itself, so there is only ever one definition of it to import.
 export type {
+  BoundReservationSettlementCursor,
   IdempotentStartDecision,
   IdempotentStartSurface,
   PersistedStartResult,
@@ -316,11 +326,14 @@ export type {
   StartTargetKind,
 } from './start-idempotency.js';
 export {
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   beginIdempotentStart,
+  IdempotentStartAbortedError,
   IdempotentStartAlreadySettledError,
   IdempotentStartPendingError,
   IdempotentStartUnresolvableError,
   InvalidStartIdempotencyRequestError,
+  isAbandonedReservation,
   isStartReservationRefusal,
   requireStartIdempotency,
   START_IDEMPOTENCY_DDL,
@@ -338,6 +351,7 @@ export {
   // reasoning as executionFenceFor: two stores over two bindings are two tables
   // answering the same key.
   startIdempotencyFor,
+  UNBOUND_RESERVATION_EXPIRY_MS,
 } from './start-idempotency.js';
 export type {
   RejectedSuspensionDeadline,

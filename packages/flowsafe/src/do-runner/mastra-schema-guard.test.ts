@@ -534,7 +534,9 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     // #given — the other direction: a category nothing feeds is a promise the
     // index makes and no query keeps.
     const claimed = CENSUS.flatMap((entry) =>
-      'category' in entry.accounting ? [entry.accounting.category] : [],
+      'category' in entry.accounting
+        ? [entry.accounting.category, ...(entry.accounting.informational ?? [])]
+        : [],
     );
 
     // #then — a bijection between categories and the tables that claim them.
@@ -562,7 +564,15 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
         `${descriptor.category} declares table ${descriptor.table} but reads something else`,
       ).toBe(true);
       // #then — and the table it declares is one the census accounts for.
-      expect(CENSUS.map((entry) => entry.table)).toContain(descriptor.table);
+      const accounting = CENSUS.find(
+        (entry) => entry.table === descriptor.table,
+      )?.accounting;
+      expect(accounting).toBeDefined();
+      expect(descriptor.class === 'informational').toBe(
+        accounting !== undefined &&
+          'category' in accounting &&
+          accounting.informational?.includes(descriptor.category) === true,
+      );
     }
   });
 

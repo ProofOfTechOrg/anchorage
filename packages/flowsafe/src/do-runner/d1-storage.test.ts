@@ -36,6 +36,7 @@ import {
   createD1Storage,
   type PurgeExpiredRunsOptions,
   parseRunRetentionCursor,
+  purgeAbandonedStartReservations,
   purgeExpiredBackgroundTasks,
   purgeExpiredNotifications,
   purgeExpiredScheduleTriggers,
@@ -2603,6 +2604,53 @@ function reservationRows(
 }
 
 describe('purgeExpiredWorkflowRuns — start reservations', () => {
+  it('purges abandoned reservations after the cutoff without touching other rows', async () => {
+    const sqlite = openSqlite();
+    createSnapshotTable(sqlite);
+    createReservationTable(sqlite);
+    const terminalAt = NOW - DAY_MS;
+    for (const key of ['abandoned', 'started', 'legacy']) {
+      seedReservation(sqlite, {
+        key,
+        runId: key,
+        state: key === 'started' ? 'started' : 'terminal',
+        updatedAt: terminalAt,
+      });
+    }
+    sqlite.exec(
+      `UPDATE ${START_IDEMPOTENCY_TABLE} SET start_token = '' WHERE key <> 'legacy'`,
+    );
+    const db = retentionDb(sqlite);
+    const table = START_IDEMPOTENCY_TABLE;
+    await expect(
+      purgeAbandonedStartReservations(db, {
+        table,
+        keyCutoff: terminalAt,
+        limit: 1,
+      }),
+    ).resolves.toBe(0);
+    await expect(
+      purgeExpiredWorkflowRuns(db, {
+        advanceCursor: async () => {},
+        ttlMs: DAY_MS - 1,
+        startIdempotencyTable: table,
+        now: () => NOW,
+      }),
+    ).resolves.toBe(0);
+    expect(reservationRows(sqlite).map(({ key }) => key)).toEqual([
+      'abandoned',
+      'started',
+    ]);
+    await expect(
+      purgeAbandonedStartReservations(db, {
+        table,
+        keyCutoff: terminalAt + 1,
+        limit: 1,
+      }),
+    ).resolves.toBe(1);
+    expect(reservationRows(sqlite).map(({ key }) => key)).toEqual(['started']);
+  });
+
   it('removes an expired snapshot and legacy reservation', async () => {
     const sqlite = openSqlite();
     createSnapshotTable(sqlite);

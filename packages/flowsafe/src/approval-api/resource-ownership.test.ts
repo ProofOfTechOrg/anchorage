@@ -3,6 +3,10 @@ import { describe, expect, it } from 'vitest';
 
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
 import {
+  createPrincipalActorContext,
+  withRegisteredResourceOwner,
+} from './actor-context.js';
+import {
   canonicalResourceOwner,
   createResourceOwnershipSchema,
   D1ResourceOwnershipStore,
@@ -13,6 +17,8 @@ import {
   type ResourceOwnershipDatabase,
   requireCommonResourceOwner,
 } from './resource-ownership.js';
+import { ApprovalService } from './service.js';
+import { InMemoryApprovalStore } from './store.js';
 
 const OPAL = { kind: 'human', id: 'opal' } as const;
 const EVE = { kind: 'human', id: 'eve' } as const;
@@ -24,6 +30,37 @@ function stores(): Array<[string, RecoverableResourceOwnershipStore]> {
     ['d1', new D1ResourceOwnershipStore(db)],
   ];
 }
+
+it('authorizes reservations through a rebound context as the registered owner', async () => {
+  const resources = new InMemoryResourceOwnershipStore();
+  const store = new InMemoryApprovalStore();
+  const context = createPrincipalActorContext({
+    principal: { ...EVE, role: 'admin' },
+    storeFactory: { store: () => store, resources: () => resources },
+    buildService: () => new ApprovalService({ store, executionFence: 'none' }),
+  });
+  const claim = { kind: 'thread', resourceId: 'opal-thread' } as const;
+  await resources.claim(claim.kind, claim.resourceId, OPAL);
+  await resources.reserveAll(
+    [{ kind: 'run', resourceId: 'opal-run' }],
+    OPAL,
+    'opal-start',
+  );
+  await resources.reserveAll(
+    [{ kind: 'run', resourceId: 'eve-run' }],
+    EVE,
+    'eve-start',
+  );
+  const rebound = await withRegisteredResourceOwner(context, resources, [
+    claim,
+  ]);
+  await expect(
+    rebound.canAccessReservedResource?.('run', 'opal-run', 'write'),
+  ).resolves.toBe(true);
+  await expect(
+    rebound.canAccessReservedResource?.('run', 'eve-run', 'write'),
+  ).resolves.toBe(false);
+});
 
 describe('canonicalResourceOwner', () => {
   it.each([
@@ -129,6 +166,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
     expect(await store.reserveAll(claims, OPAL, 'token-commit')).toBe(true);
     for (const claim of claims) {
       expect(await store.owner(claim.kind, claim.resourceId)).toBeUndefined();
+      expect(await store.reservedOwner?.(claim.kind, claim.resourceId)).toEqual(
+        OPAL,
+      );
       expect(await store.claim(claim.kind, claim.resourceId, OPAL)).toBe(false);
       expect(await store.release(claim.kind, claim.resourceId, OPAL)).toBe(
         false,
@@ -139,6 +179,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
 
     for (const claim of claims) {
       expect(await store.owner(claim.kind, claim.resourceId)).toEqual(OPAL);
+      expect(
+        await store.reservedOwner?.(claim.kind, claim.resourceId),
+      ).toBeUndefined();
     }
   });
 
@@ -164,6 +207,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
 
     expect(await store.owner(existing.kind, existing.resourceId)).toEqual(OPAL);
     expect(await store.owner(created.kind, created.resourceId)).toBeUndefined();
+    expect(
+      await store.reservedOwner?.(created.kind, created.resourceId),
+    ).toBeUndefined();
   });
 
   it('inserts nothing when one claim belongs to another owner', async () => {

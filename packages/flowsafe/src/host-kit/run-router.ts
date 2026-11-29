@@ -26,6 +26,7 @@ import {
 import {
   beginIdempotentStart,
   type ExecutionFenceWiring,
+  isPathSafeId,
   type PersistedStartResult,
   type RunSummary,
   requireStartIdempotency,
@@ -323,6 +324,7 @@ async function startIdempotently(
   workflowId: string,
   body: StartBody,
   rawKey: unknown,
+  signal: AbortSignal,
 ): Promise<IdempotentStartResult> {
   const wiring = options.startIdempotency;
   if (wiring === 'none') throw new StartIdempotencyUnsupportedError();
@@ -351,6 +353,7 @@ async function startIdempotently(
     },
     wiring.executionFence,
     mutationEpoch,
+    { signal },
   );
   if (decision.kind === 'replay') {
     return { summary: decision.persisted, replayed: true };
@@ -540,6 +543,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 startTarget,
                 body,
                 body.idempotencyKey,
+                request.signal,
               );
         if (summary.status !== 'suspended') return json(summary);
         if (replayed) {
@@ -625,10 +629,16 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           ) {
             throw error;
           }
-          // Ownership is deliberately gone after terminal cleanup. Only the
-          // owner DO may authorize this replay against persisted exact
-          // principals; every other case remains the same opaque 404.
-          replayOnly = true;
+          // The start can commit its owner between the first read and the
+          // reserved-owner read.
+          replayOnly =
+            !isPathSafeId(runId) ||
+            (!(await context.canAccessReservedResource?.(
+              'run',
+              runId,
+              'write',
+            )) &&
+              !(await context.canAccessResource('run', runId, 'write')));
         }
       }
 

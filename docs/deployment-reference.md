@@ -155,6 +155,7 @@ The composed Worker mounts operational routes before tenant routers:
 GET  /admin/execution-fence
 POST /admin/execution-fence
 GET  /admin/inventory
+POST /admin/settle-unprogressable
 POST /admin/ensure-maintenance
 GET  /admin/maintenance-status
 ```
@@ -180,6 +181,14 @@ Additive proof-identity columns preserve an active fence's epoch, revision, rece
 Runtime, approval and signal proof gates compare the complete stored generation. The [identity-data helpers](do-runner-design.md#validate-execution-identity-data) validate representations without changing caller authority; an admin reading or validated identity alone cannot authorize execution or establish owning quiescence.
 
 `GET /admin/inventory` returns the category index. Add `?category=<category>&cursor=<cursor>&limit=<limit>` to page one category. Prove a drain only from `draining`: sweep every work category to empty twice, at least 60 seconds apart. A pending agent-inbox notification scheduled for later, or carrying no due timestamp, is work and keeps the proof open. Standing categories remain present by design, and persisted idle signals deliberately carry across the migration.
+
+`GET /admin/inventory?category=abandoned-start-reservations` lists expired and abandoned unbound reservations. Its class is `informational`, so those rows can remain during a drain proof. A bound reservation continues to count as work until it settles.
+
+Send `POST /admin/settle-unprogressable` with `MAINTENANCE_ADMIN_SECRET` as a bearer credential to run a settlement pass in `open` or `draining`. An optional JSON body accepts `{ olderThanMs?, key? }`. The age defaults to `300000` ms and must be a safe integer at least that large. The optional `key` scopes unbound abandonment. Bound settlement scans the deployment’s configured D1 namespace, and remote step expiry uses the configured tick’s scope.
+
+Bound settlement checks claims in pages after 15 minutes or the requested age, whichever is greater. It settles claims with a terminal snapshot and claims for fenced workflow runs with an absent snapshot. An absent agent snapshot leaves its bound claim in the drain inventory because the Worker cannot verify snapshot persistence for the thread runtime.
+
+The response contains `{ abandoned, settledBound, remoteSteps? }`. The counts report committed unbound abandonments and bound settlements. `remoteSteps` contains the configured `remoteStepExpiryTick` result when that step completes. A fence refusal returns `503` if no reservations changed. If any reservations changed before the refusal, the route returns `200` with the committed counts and the fence refusal in `error` and `reason`.
 
 ### Configure the trusted caller epoch
 
@@ -290,6 +299,8 @@ The fixed maintenance Durable Object schedules these independent duties:
 3. Retention purge
 4. Schedule fire tick, when enabled
 5. Notification dispatch, when enabled
+6. Remote-step notification recovery, when enabled
+7. Remote-step expiry, when enabled
 
 Each alarm persists its successor before running exactly one due duty. If several duties are due, the object schedules an immediate follow-up alarm. A termination during one duty cannot starve another duty or break the alarm chain.
 
@@ -303,6 +314,10 @@ Within the purge invocation, each domain is failure-isolated:
 - schedule trigger history;
 - terminal background tasks;
 - host-owned extra duties.
+
+If your host uses a remote-step journal, configure `remoteStepExpiryTick` to return `createRemoteStepExpirySweep({ journal })` from `@proofoftech/flowsafe/host-kit`. Set `maintenance.remoteStepExpiryIntervalMs` to a positive integer in milliseconds. Configure both settings to enable the duty. The duty runs while the execution fence is `open` or `draining`.
+
+Read `nextRemoteStepExpiryAt`, `lastRemoteStepExpiryAt`, `lastRemoteStepExpiryAttemptAt`, and `lastRemoteStepExpiryError` at `GET /admin/maintenance-status`. The `remote-step-expiry` log reports settlements, replays, skipped live runs, suspended runs, and refusals. The sweep’s `limit` defaults to 16 settlements and accepts integers from 1 to 100.
 
 Provisioning must authenticate `POST /admin/ensure-maintenance` after deployment. The drift watchdog reads `GET /admin/maintenance-status` and re-arms a missing or stale alarm. Provider polling and background recovery also use Durable Object alarms.
 
@@ -323,7 +338,7 @@ TTL retention, authorized domain deletion, and deployment decommissioning are se
 | Background tasks | Terminal-state TTL |
 | Provider subscriptions | No TTL; authorized deletion or deployment decommissioning |
 | `flowsafe_execution_fence` | Singleton deployment state, epoch, requirement, revision, and private last-command receipt; no TTL. Only legacy absence reads as optional `open` |
-| `flowsafe_start_idempotency` | Terminal reservations remain for at least the run-summary horizon, then purge with run retention |
+| `flowsafe_start_idempotency` | Terminal reservations, including abandoned ones, remain for at least the run-summary horizon, then purge with run retention |
 | `flowsafe_resource_owners` | Run retention and schedule deletion release their claims. Thread and resource claims require explicit host teardown or deployment decommissioning |
 | R2 artifacts | Delete with the owning snapshot purge and deployment decommissioning |
 

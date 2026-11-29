@@ -62,6 +62,13 @@ import {
   RUN_OWNER_LOOKUP_CHUNK,
 } from './inventory.js';
 import {
+  REMOTE_STEP_TABLE,
+  RemoteStepJournal,
+  WORKFLOW_REMOTE_STEP_MARKER,
+} from './remote-step-journal.js';
+import {
+  beginIdempotentStart,
+  START_IDEMPOTENCY_DDL,
   START_IDEMPOTENCY_TABLE,
   StartIdempotencyStore,
 } from './start-idempotency.js';
@@ -396,6 +403,99 @@ async function drain(
   throw new Error(`inventory paging did not terminate for ${category}`);
 }
 
+async function remoteStepInventoryFixture(snapshotTable = true) {
+  const sqlite = openSqlite();
+  const db = sqliteUnitDatabase(sqlite);
+  const tablePrefix = 'proof_';
+  if (snapshotTable) {
+    await createD1Storage({ binding: db as never, tablePrefix }).init();
+  }
+  const fence = new ExecutionFenceStore(db);
+  await fence.seed('open');
+  let now = NOW;
+  const journal = new RemoteStepJournal({
+    db,
+    fence,
+    runtime: {
+      authoritativeStatus: async () => {
+        throw new Error('expected a closed run');
+      },
+      authoritativeStartState: async () => {
+        throw new Error('expected fence-only admission');
+      },
+    },
+    deploymentId: 'inventory-fixture',
+    tablePrefix,
+    allowedToolIds: ['tool'],
+    verifyCompletion: async () => undefined,
+    now: () => now,
+  });
+  await journal.initialize();
+  const inventory = new DeploymentInventory(db, {
+    tablePrefix,
+    now: () => now,
+  });
+  const invocation = (
+    id: string,
+    {
+      runId = id,
+      prefix = tablePrefix,
+      status = 'pending',
+      outcome = null,
+      result = null,
+      consumedAt = null,
+    }: {
+      runId?: string;
+      prefix?: string;
+      status?: string;
+      outcome?: string | null;
+      result?: string | null;
+      consumedAt?: number | null;
+    } = {},
+  ) => {
+    sqlite
+      .prepare(`INSERT INTO ${REMOTE_STEP_TABLE} (
+        invocation_id, principal_json, start_token, deployment_id, table_prefix,
+        workflow_id, run_id, step_path, suspended_at, resume_count, request_json,
+        deadline_at, status, permit_consumed_at, result_json, settled_at, settlement_outcome,
+        target_kind, suspension_marker, request_digest, write_generation)
+      VALUES (?, ?, 'start-token', 'inventory-fixture', ?, 'gated', ?, '["gate"]', ?, -1, '{}',
+        ?, ?, ?, ?, ?, ?, 'workflow', ?, ?, 1)`)
+      .run(
+        id,
+        '{"kind":"human","id":"operator-1","role":"operator"}',
+        prefix,
+        runId,
+        NOW - 100,
+        NOW,
+        status,
+        consumedAt,
+        result,
+        outcome === null ? null : NOW,
+        outcome,
+        WORKFLOW_REMOTE_STEP_MARKER,
+        'a'.repeat(64),
+      );
+  };
+  const snapshot = (runId: string, status: string) => {
+    const iso = new Date(NOW).toISOString();
+    sqlite
+      .prepare(`INSERT INTO proof_mastra_workflow_snapshot
+      (workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt) VALUES ('gated', ?, NULL, ?, ?, ?)`)
+      .run(runId, JSON.stringify({ status }), iso, iso);
+  };
+  return {
+    fence,
+    inventory,
+    invocation,
+    journal,
+    snapshot,
+    setNow: (value: number) => {
+      now = value;
+    },
+  };
+}
+
 describe('deployment drain inventory', () => {
   it('reports the index as a contract: every category, its class, what it cannot see, and how to read empty', async () => {
     // #given — an inventory over any database (the index is a constant: what
@@ -405,11 +505,12 @@ describe('deployment drain inventory', () => {
     // #when
     const index = inventory.index();
 
-    // #then — work first, then standing, and each named exactly once.
     expect(index.categories.map((entry) => entry.category)).toEqual([
       ...WORK_CATEGORIES,
       'schedules',
       'signal-subscriptions',
+      'expired-remote-steps',
+      'abandoned-start-reservations',
     ]);
     // #then — the two states no query can see are DECLARED, not omitted.
     expect(index.unenumerable.map((entry) => entry.name)).toEqual([
@@ -425,6 +526,238 @@ describe('deployment drain inventory', () => {
     )} ms`;
     expect(INVENTORY_UNENUMERABLE[0]?.bound).toContain(recoveryCadence);
     expect(INVENTORY_DRAIN_PROOF.proof).toContain(recoveryCadence);
+  });
+
+  it('keeps only progressable or unresolved remote invocations in drain work', async () => {
+    const h = await remoteStepInventoryFixture();
+    h.snapshot('live-run', 'suspended');
+    h.snapshot('terminal-run', 'success');
+    h.invocation('live', { runId: 'live-run' });
+    h.invocation('other-prefix', { prefix: 'other_' });
+    h.invocation('retained', { status: 'result-retained', result: '{}' });
+    h.invocation('unproven', {
+      status: 'failed',
+      outcome: 'advanced-without-proof',
+      result: '{}',
+    });
+    h.invocation('settled-with-result', {
+      status: 'failed',
+      outcome: 'deadline-expired',
+      result: '{}',
+    });
+    h.invocation('settled-on-close', {
+      status: 'failed',
+      outcome: 'terminal-not-success',
+      consumedAt: NOW - 1,
+    });
+    h.invocation('terminal', { runId: 'terminal-run' });
+    h.invocation('orphan');
+
+    expect(await drain(h.inventory, 'remote-steps', 1)).toEqual([
+      '["live"]',
+      '["other-prefix"]',
+      '["retained"]',
+      '["unproven"]',
+    ]);
+    const informational = await h.inventory.read('expired-remote-steps');
+    expect(informational.class).toBe('informational');
+    expect(informational.count).toBe(4);
+    expect(informational.entries.map(({ key }) => key[0])).toEqual([
+      'orphan',
+      'settled-on-close',
+      'settled-with-result',
+      'terminal',
+    ]);
+    expect(
+      informational.entries.find(({ key }) => key[0] === 'settled-with-result')
+        ?.detail,
+    ).toMatchObject({
+      settlement_outcome: 'deadline-expired',
+      settled_at: NOW,
+    });
+  });
+
+  it('reports expired invocations when the prefixed snapshot table is absent', async () => {
+    const h = await remoteStepInventoryFixture(false);
+    h.invocation('orphan');
+    expect(await h.inventory.read('remote-steps')).toMatchObject({
+      count: 0,
+      entries: [],
+    });
+    expect(await h.inventory.read('expired-remote-steps')).toMatchObject({
+      count: 1,
+      entries: [{ key: ['orphan'] }],
+    });
+  });
+
+  it('can prove a drain and lock the fence with settled remote invocations still present', async () => {
+    const h = await remoteStepInventoryFixture();
+    h.snapshot('terminal-run', 'success');
+    h.invocation('expired', {
+      runId: 'terminal-run',
+      status: 'dispatched',
+      consumedAt: NOW - 1,
+    });
+    await h.fence.transition({ expected: 'open', next: 'draining' });
+    expect(await h.inventory.read('remote-steps')).toMatchObject({
+      entries: [{ key: ['expired'] }],
+    });
+    expect(await h.journal.settleExpiredInvocation('expired')).toMatchObject({
+      kind: 'settled',
+    });
+
+    for (const now of [NOW, NOW + 60_000]) {
+      h.setNow(now);
+      expect(
+        (await h.inventory.sweep()).filter(
+          ({ class: kind, entries }) => kind === 'work' && entries.length > 0,
+        ),
+      ).toEqual([]);
+    }
+    const draining = await h.fence.read();
+    await expect(
+      h.fence.transition({
+        expected: 'draining',
+        next: 'migration-locked',
+        expectedMutationEpoch: draining.mutationEpoch,
+        expectedRevision: draining.transitionRevision,
+      }),
+    ).resolves.toMatchObject({ state: 'migration-locked' });
+    expect(await h.inventory.read('expired-remote-steps')).toMatchObject({
+      class: 'informational',
+      entries: [
+        {
+          key: ['expired'],
+          detail: {
+            status: 'failed',
+            settlement_outcome: 'deadline-expired',
+            settled_at: NOW,
+          },
+        },
+      ],
+    });
+  });
+
+  it('excludes expired unbound claims from a drain while keeping bound starts as work', async () => {
+    let now = NOW;
+    const sqlite = openSqlite();
+    const db = sqliteUnitDatabase(sqlite);
+    const inventory = new DeploymentInventory(db, { now: () => now });
+    const store = new StartIdempotencyStore(db, { now: () => now });
+    const fence = new ExecutionFenceStore(db);
+    await fence.seed('open');
+    const request = {
+      key: 'unbound',
+      owner: { kind: 'human', id: 'operator' },
+      targetKind: 'workflow',
+      targetId: 'workflow',
+      mintRunId: () => 'unbound-run',
+    } as const;
+    const surface = {
+      persisted: async () => undefined,
+      live: async () => false,
+    };
+    const unbound = await beginIdempotentStart(store, request, surface);
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      class: 'work',
+      entries: [{ key: ['unbound'] }],
+    });
+
+    now = unbound.reservation.updatedAt + 300_000;
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      entries: [],
+    });
+    await expect(
+      inventory.read('abandoned-start-reservations'),
+    ).resolves.toMatchObject({
+      class: 'informational',
+      entries: [
+        { key: ['unbound'], detail: { state: 'started', created_at: NOW } },
+      ],
+    });
+    await expect(
+      store.abandonUnboundReservations({ olderThanMs: 300_000, fence }),
+    ).resolves.toBe(1);
+    await expect(
+      inventory.read('abandoned-start-reservations'),
+    ).resolves.toMatchObject({
+      entries: [
+        { key: ['unbound'], detail: { state: 'terminal', created_at: NOW } },
+      ],
+    });
+
+    const reserved = await store.reserve({
+      ...request,
+      key: 'bound',
+      mintRunId: () => 'bound-run',
+    });
+    const claim = await store.claimReservation(reserved.reservation);
+    if (!claim) throw new Error('missing fixture claim');
+    const execution = {
+      tablePrefix: '',
+      workflowId: 'workflow',
+      runId: 'bound-run',
+      startToken: 'generation',
+      owner: claim.owner,
+      target: { kind: 'workflow', id: 'workflow' },
+    } as const;
+    await store.bindPreparedStart(claim, execution);
+    now = claim.updatedAt + 300_000;
+    await expect(inventory.read('start-reservations')).resolves.toMatchObject({
+      entries: [{ key: ['bound'] }],
+    });
+    await store.settleExecution(execution);
+    expect(
+      (await inventory.sweep()).filter(
+        (page) => page.class === 'work' && page.entries.length > 0,
+      ),
+    ).toEqual([]);
+    await fence.transition({ expected: 'draining', next: 'open' });
+    await expect(
+      beginIdempotentStart(
+        store,
+        { ...request, key: 'new', mintRunId: () => 'new-run' },
+        surface,
+        fence,
+      ),
+    ).resolves.toMatchObject({
+      kind: 'start',
+      reservation: { runId: 'new-run' },
+    });
+  });
+
+  it('keeps legacy and pre-stage-three reservations as drain work', async () => {
+    const sqlite = openSqlite();
+    sqlite.exec(START_IDEMPOTENCY_DDL);
+    sqlite.exec(
+      `ALTER TABLE ${START_IDEMPOTENCY_TABLE} DROP COLUMN start_workflow_id`,
+    );
+    sqlite.exec(`INSERT INTO ${START_IDEMPOTENCY_TABLE}
+      (key, owner_kind, owner_id, target_kind, target_id, run_id, state, created_at, updated_at)
+      VALUES ('legacy', 'human', 'operator', 'workflow', 'workflow', 'run', 'started', 1, 2)`);
+    const inventory = new DeploymentInventory(sqliteUnitDatabase(sqlite), {
+      now: () => NOW,
+    });
+    const expectLegacyWork = async () => {
+      await expect(inventory.read('start-reservations')).resolves.toMatchObject(
+        {
+          entries: [{ key: ['legacy'] }],
+        },
+      );
+      await expect(
+        inventory.read('abandoned-start-reservations'),
+      ).resolves.toMatchObject({
+        class: 'informational',
+        entries: [],
+      });
+    };
+    await expectLegacyWork();
+
+    sqlite.exec(
+      `ALTER TABLE ${START_IDEMPOTENCY_TABLE} ADD COLUMN start_workflow_id TEXT`,
+    );
+    await expectLegacyWork();
   });
 
   it('reads outstanding work including pending notifications due or not yet due', async () => {

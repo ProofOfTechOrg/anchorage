@@ -1602,7 +1602,69 @@ describe('createRunRouter — POST terminate', () => {
     await expect(response?.json()).resolves.toEqual({
       error:
         "run 'acme_r1' of workflow 'open-flow' is already terminal with status 'success'",
+      reason: {
+        code: 'RUN_TERMINAL_CONFLICT',
+        conflict: 'terminal',
+        runStatus: 'success',
+      },
     });
+  });
+
+  it('dispatches live terminate for the reserved owner', async () => {
+    const runId = 'reserved-run';
+    const terminate = vi.fn(async () => ({
+      runId,
+      status: 'cancelled' as const,
+    }));
+    const { handle, resources } = makeHarness({ terminate });
+    await resources.reserveAll(
+      [{ kind: 'run', resourceId: runId }],
+      { kind: 'human', id: OPERATOR.id },
+      'start-token',
+    );
+
+    const response = await handle(
+      req(`/runs/open-flow/${runId}/terminate`, { method: 'POST' }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(terminate).toHaveBeenCalledWith(
+      'open-flow',
+      runId,
+      expect.objectContaining({ kind: 'human', id: OPERATOR.id }),
+      false,
+    );
+    expect((await handle(req(`/runs/open-flow/${runId}`)))?.status).toBe(404);
+  });
+
+  it('dispatches live terminate when the owner commits between ownership reads', async () => {
+    const runId = 'committing-run';
+    const terminate = vi.fn(async () => ({
+      runId,
+      status: 'cancelled' as const,
+    }));
+    const { handle, resources } = makeHarness({ terminate });
+    await resources.reserveAll(
+      [{ kind: 'run', resourceId: runId }],
+      { kind: 'human', id: OPERATOR.id },
+      'start-token',
+    );
+    resources.reservedOwner = async () => {
+      await resources.settleReservation('start-token', []);
+      return undefined;
+    };
+
+    const response = await handle(
+      req(`/runs/open-flow/${runId}/terminate`, { method: 'POST' }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(terminate).toHaveBeenCalledWith(
+      'open-flow',
+      runId,
+      expect.objectContaining({ kind: 'human', id: OPERATOR.id }),
+      false,
+    );
   });
 
   it('uses owner-DO replay authorization only after ownership is gone and keeps unrelated callers opaque', async () => {
@@ -1613,7 +1675,7 @@ describe('createRunRouter — POST terminate', () => {
         principal: { id: string },
         _replayOnly: boolean,
       ): Promise<RunSummary> => {
-        if (principal.id !== OPERATOR.id) {
+        if (principal.id !== OPERATOR.id || runId !== 'acme_r1') {
           throw new UnknownRunError('open-flow', runId);
         }
         return {
@@ -1668,6 +1730,23 @@ describe('createRunRouter — POST terminate', () => {
     expect(await unrelated?.json()).toEqual({
       error: "no run 'acme_r1' found for workflow 'open-flow'",
     });
+    expect(terminate).toHaveBeenLastCalledWith(
+      'open-flow',
+      'acme_r1',
+      expect.objectContaining({ kind: 'human', id: 'eve' }),
+      true,
+    );
+
+    const missing = await handle(
+      req('/runs/open-flow/missing-run/terminate', { method: 'POST' }),
+    );
+    expect(missing?.status).toBe(404);
+    expect(terminate).toHaveBeenLastCalledWith(
+      'open-flow',
+      'missing-run',
+      expect.objectContaining({ kind: 'human', id: OPERATOR.id }),
+      true,
+    );
   });
 });
 
@@ -2007,7 +2086,14 @@ describe('createRunRouter — error mapping', () => {
         'a terminal conflict',
         () => doErrorResponse(conflict),
         409,
-        { error: conflict.message },
+        {
+          error: conflict.message,
+          reason: {
+            code: 'RUN_TERMINAL_CONFLICT',
+            conflict: 'terminal',
+            runStatus: 'success',
+          },
+        },
       ],
     ])('answers %s read through a run object stub with its status and no fault detail', async (_label, answer, status, body) => {
       // #given
@@ -2268,6 +2354,26 @@ describe('createRunRouter — idempotent start', () => {
       'app.attribution': 'winner',
     });
     expect(persisted).toEqual(winningBody);
+  });
+
+  it('refuses an aborted keyed request before reserving or starting its run', async () => {
+    const { handle, store, executions } = keyedHarness();
+    const controller = new AbortController();
+    const request = new Request(
+      req('/runs', {
+        body: { workflowId: 'open-flow', idempotencyKey: 'key-1' },
+      }),
+      { signal: controller.signal },
+    );
+    controller.abort();
+
+    const response = await handle(request);
+    expect(response?.status).toBe(503);
+    expect(await response?.json()).toMatchObject({
+      reason: { code: 'IDEMPOTENT_START_ABORTED' },
+    });
+    expect(await store.read('key-1')).toBeUndefined();
+    expect(executions).toEqual([]);
   });
 
   it('refuses a key on a host that wired no reservation store', async () => {

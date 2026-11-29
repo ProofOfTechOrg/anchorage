@@ -5,6 +5,38 @@ import { ExecutionFenceUnreadableError } from './execution-admission.js';
 import { isPathSafeId } from './path-safe-id.js';
 import { validateTablePrefix } from './table-prefix.js';
 
+export const RUN_TERMINAL_STATUSES = [
+  'success',
+  'failed',
+  'tripwire',
+  'canceled',
+  'bailed',
+  'skipped',
+  'cancelled',
+  'timed_out',
+] as const;
+
+/** Duplicate keys can disagree between SQLite and JSON.parse on terminal eligibility. */
+export const RUN_TERMINAL_SNAPSHOT_SQL = `json_type(snapshot, '$') = 'object'
+             AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'status') = 1
+             AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'requestContext') <= 1
+             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext') WHERE key COLLATE BINARY = 'flowsafe.runLifecycle') <= 1
+             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext."flowsafe.runLifecycle"') WHERE key COLLATE BINARY = 'terminal') <= 1
+             AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal') WHERE key COLLATE BINARY = 'cleanupCompletedAt') <= 1
+             AND json_extract(snapshot, '$.status') IN (${RUN_TERMINAL_STATUSES.map(
+               () => '?',
+             ).join(', ')})
+             AND (
+               json_extract(snapshot, '$.status') NOT IN ('cancelled', 'timed_out')
+               OR (
+                 json_type(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') IN ('integer', 'real')
+                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') BETWEEN 0 AND 9007199254740991
+                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') = CAST(
+                   json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') AS INTEGER
+                 )
+               )
+             )`;
+
 /** Structural D1 surface; a transactional batch is required for admission. */
 export interface SnapshotDatabase {
   prepare(query: string): SnapshotStatement;

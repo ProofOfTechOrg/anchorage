@@ -30,6 +30,7 @@ import { ExecutionFenceStore } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
 import { DeploymentInventory } from './inventory.js';
+import { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 import {
   REMOTE_STEP_MARKER,
   REMOTE_STEP_NOTIFICATION_CURSOR_TABLE,
@@ -38,6 +39,10 @@ import {
   WORKFLOW_REMOTE_STEP_MARKER,
 } from './remote-step-journal.js';
 import type { RunnerRuntime, RunSummary } from './runtime.js';
+import {
+  START_IDEMPOTENCY_TABLE,
+  StartIdempotencyStore,
+} from './start-idempotency.js';
 
 const ADDRESS = {
   deploymentId: 'tenant-1',
@@ -95,19 +100,21 @@ describe('remote step journal dispatch admission', () => {
     };
     const runtime = {
       authoritativeStatus: async () => summary,
-      authoritativeStartState: async () => ({
+      authoritativeStartState: async (workflowId: string, runId: string) => ({
         storage: 'd1',
         snapshot: JSON.parse(
           (
             sqlite
-              .prepare('SELECT snapshot FROM mastra_workflow_snapshot')
-              .get() as { snapshot: string }
+              .prepare(
+                'SELECT snapshot FROM mastra_workflow_snapshot WHERE workflow_name = ? AND run_id = ?',
+              )
+              .get(workflowId, runId) as { snapshot: string }
           ).snapshot,
         ),
         execution: {
           tablePrefix: '',
-          workflowId: ADDRESS.workflowId,
-          runId: ADDRESS.runId,
+          workflowId,
+          runId,
           startToken: 'start-token',
         },
         provenance: {
@@ -315,11 +322,11 @@ describe('remote step journal dispatch admission', () => {
       setWorkflowNow: (value: number) => {
         now = value;
       },
-      retainWorkflowResult: async () => {
+      retainWorkflowResult: async (deadlineAt = 10_000) => {
         const writer = journal();
         const invocation = await writer.registerWorkflow(
           address,
-          10_000,
+          deadlineAt,
           PRINCIPAL,
         );
         const permit = await writer.issuePermit(invocation.invocationId, 1_000);
@@ -335,6 +342,534 @@ describe('remote step journal dispatch admission', () => {
       },
     };
   }
+
+  it('settles pending, dispatched, and result-retained invocations of a closed workflow', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { workflowId, runId } = h.address;
+    const retained = await h.retainWorkflowResult(1_500);
+    h.setSummary({
+      ...h.summary({ query: 'pending' }),
+      suspendedAt: { execute: 600 },
+    });
+    const pending = await journal.registerWorkflow(h.address, 3_000, PRINCIPAL);
+    h.setSummary({
+      ...h.summary({ query: 'dispatched' }),
+      suspendedAt: { execute: 700 },
+    });
+    const dispatched = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const permit = await journal.issuePermit(dispatched.invocationId, 500);
+    await journal.consumePermit(permit);
+    const other = { ...h.address, runId: 'other-run' };
+    h.sqlite
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(other.workflowId, other.runId, '{"status":"suspended"}');
+    h.setSummary({ ...h.summary({ query: 'other' }), runId: other.runId });
+    const otherInvocation = await journal.registerWorkflow(
+      other,
+      3_000,
+      PRINCIPAL,
+    );
+    h.sqlite
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE run_id = ?',
+      )
+      .run('{"status":"success"}', runId);
+    await h.fence.transition({ expected: 'open', next: 'draining' });
+    h.setWorkflowNow(2_000);
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 3 },
+    );
+    expect(await journal.getWorkflow(pending.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(await journal.getWorkflow(dispatched.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'deadline-expired',
+      permitGeneration: 1,
+      permitConsumedAt: 1_000,
+    });
+    expect(await journal.getWorkflow(retained.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(await journal.getWorkflow(otherInvocation.invocationId)).toEqual(
+      otherInvocation,
+    );
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 0 },
+    );
+  });
+
+  it.each([
+    'terminal',
+    'absent',
+    'live',
+  ] as const)('sweeps a retained workflow result according to its %s run snapshot', async (snapshot) => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { invocationId } = await h.retainWorkflowResult(2_000);
+    const retained = await journal.readRetainedResult(invocationId);
+    if (snapshot === 'live') {
+      h.setWorkflowNow(2_000);
+    } else {
+      h.sqlite.exec(
+        snapshot === 'terminal'
+          ? `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`
+          : 'DELETE FROM mastra_workflow_snapshot',
+      );
+    }
+
+    const sweep = createRemoteStepExpirySweep({ journal, limit: 1 });
+    const result = await sweep();
+    if (snapshot === 'live') {
+      expect(result.settled).toBe(0);
+      expect(await journal.getWorkflow(invocationId)).toMatchObject({
+        status: 'result-retained',
+      });
+      expect(await journal.readRetainedResult(invocationId)).toEqual(retained);
+    } else {
+      expect(result.settled).toBe(1);
+      expect(await journal.getWorkflow(invocationId)).toMatchObject({
+        status: 'failed',
+        settlementOutcome: 'terminal-not-success',
+      });
+      expect(
+        h.sqlite
+          .prepare(
+            `SELECT result_json, result_digest FROM ${REMOTE_STEP_TABLE} WHERE invocation_id = ?`,
+          )
+          .get(invocationId),
+      ).toMatchObject({
+        result_json: '{"answer":42}',
+        result_digest: retained?.resultDigest,
+      });
+    }
+  });
+
+  it.each([
+    'pending',
+    'unconsumed',
+    'consumed',
+  ] as const)('settles an expired %s invocation and preserves its permit audit on replay', async (dispatch) => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    const id = invocation.invocationId;
+    const permit =
+      dispatch === 'pending' ? undefined : await h.journal.issuePermit(id, 500);
+    if (dispatch === 'consumed' && permit)
+      await h.journal.consumePermit(permit);
+    const permitAudit = () =>
+      h.sqlite
+        .prepare(
+          `SELECT permit_generation, permit_epoch, permit_digest, permit_consumed_at FROM ${REMOTE_STEP_TABLE}`,
+        )
+        .get();
+    const before = permitAudit();
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setNow(2_000);
+
+    const settled = await h.journal.settleExpiredInvocation(id);
+    expect(settled).toMatchObject({
+      kind: 'settled',
+      invocation: { status: 'failed', settlementOutcome: 'deadline-expired' },
+    });
+    expect(await h.reopen().get(id)).toEqual(settled.invocation);
+    expect(permitAudit()).toEqual(before);
+    const settlement = () =>
+      h.sqlite
+        .prepare(`SELECT settled_at, write_revision FROM ${REMOTE_STEP_TABLE}`)
+        .get();
+    const after = settlement();
+    expect(after).toMatchObject({ settled_at: 2_000 });
+    expect(await h.reopen().settleExpiredInvocation(id)).toEqual({
+      kind: 'replay',
+      invocation: settled.invocation,
+    });
+    expect(settlement()).toEqual(after);
+    await expect(h.journal.issuePermit(id, 500)).rejects.toMatchObject({
+      status: 409,
+    });
+    if (permit) {
+      await expect(h.journal.consumePermit(permit)).rejects.toMatchObject({
+        status: 409,
+        message: 'remote step invocation is settled',
+      });
+    }
+  });
+
+  it('refuses settlement before the invocation deadline', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setNow(1_999);
+    await expect(
+      h.journal.settleExpiredInvocation(invocation.invocationId),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step deadline has not elapsed',
+    });
+    expect(await h.journal.get(invocation.invocationId)).toMatchObject({
+      status: 'pending',
+    });
+  });
+
+  it('refuses settlement after a result is retained, claimed, and applied', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    const id = invocation.invocationId;
+    const permit = await h.journal.issuePermit(id, 500);
+    const consumed = await h.journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    await h.journal.recordResult(
+      id,
+      consumed.rawPermit,
+      '{"value":"done"}',
+      '{"receipt":"verified"}',
+    );
+    h.setNow(2_000);
+    const expectRetainedRefusal = () =>
+      expect(h.journal.settleExpiredInvocation(id)).rejects.toMatchObject({
+        status: 409,
+        message: 'remote step result is retained',
+      });
+    await expectRetainedRefusal();
+    expect(await h.journal.consumePermit(permit)).toEqual({
+      kind: 'already-consumed',
+    });
+    const owner = await h.journal.claimResume(id, 100);
+    await expectRetainedRefusal();
+    const witnessed: RunSummary = { runId: ADDRESS.runId, status: 'success' };
+    h.setSummary(witnessed);
+    expect(await h.journal.settleAfterResume(id, owner, witnessed)).toBe(
+      'applied',
+    );
+    await expectRetainedRefusal();
+  });
+
+  it('refuses a late result after settlement without invoking the completion verifier', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    const permit = await h.journal.issuePermit(invocation.invocationId, 500);
+    const consumed = await h.journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setNow(2_000);
+    await h.journal.settleExpiredInvocation(invocation.invocationId);
+    await expect(
+      h.journal.recordResult(
+        invocation.invocationId,
+        consumed.rawPermit,
+        '{"value":"done"}',
+        '{"receipt":"verified"}',
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step invocation is settled',
+    });
+    expect(h.verifyCompletion).not.toHaveBeenCalled();
+  });
+
+  it('reports settlement when it wins while result verification is in progress', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    const id = invocation.invocationId;
+    const permit = await h.journal.issuePermit(id, 500);
+    const consumed = await h.journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    let markVerifying!: () => void;
+    let finishVerification!: () => void;
+    const verifying = new Promise<void>((resolve) => {
+      markVerifying = resolve;
+    });
+    const verification = new Promise<void>((resolve) => {
+      finishVerification = resolve;
+    });
+    h.verifyCompletion.mockImplementationOnce(() => {
+      markVerifying();
+      return verification.then(() => undefined);
+    });
+    const result = h.journal.recordResult(id, consumed.rawPermit, '{}', '{}');
+    const refused = expect(result).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step invocation is settled',
+    });
+    try {
+      await Promise.race([verifying, result]);
+      h.sqlite.exec(
+        `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+      );
+      h.setNow(2_000);
+      expect(await h.journal.settleExpiredInvocation(id)).toMatchObject({
+        kind: 'settled',
+      });
+    } finally {
+      finishVerification();
+      await refused;
+    }
+    expect(await h.journal.readRetainedResult(id)).toBeUndefined();
+  });
+
+  it('refuses expiry writes with a migration lock or a proof-only fence', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setNow(2_000);
+    await h.fence.transition({ expected: 'open', next: 'migration-locked' });
+    const expectFenced = async () => {
+      await expect(
+        h.journal.settleExpiredInvocation(invocation.invocationId),
+      ).rejects.toMatchObject({
+        status: 503,
+        message: 'remote step execution is fenced',
+      });
+      expect(await h.journal.get(invocation.invocationId)).toEqual(invocation);
+    };
+    await expectFenced();
+    await h.fence.transition({
+      expected: 'migration-locked',
+      next: 'proof-only',
+      proofKey: 'proof-1',
+    });
+    await expectFenced();
+  });
+
+  it('settles an expired invocation after retention removes its run', async () => {
+    const h = await fixture();
+    await new StartIdempotencyStore(h.db, { now: () => 1_000 }).reserve({
+      key: 'remote-start',
+      owner: { kind: PRINCIPAL.kind, id: PRINCIPAL.id },
+      targetKind: 'agent',
+      targetId: ADDRESS.agentId,
+      threadId: ADDRESS.threadId,
+      mintRunId: () => ADDRESS.runId,
+    });
+    const invocation = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
+    h.sqlite.exec('DELETE FROM mastra_workflow_snapshot');
+    h.sqlite
+      .prepare(`DELETE FROM ${START_IDEMPOTENCY_TABLE} WHERE run_id = ?`)
+      .run(ADDRESS.runId);
+    const readStart = vi.spyOn(h.runtime, 'authoritativeStartState');
+    h.setNow(2_000);
+    expect(
+      await h.journal.settleExpiredInvocation(invocation.invocationId),
+    ).toMatchObject({ kind: 'settled' });
+    expect(readStart).not.toHaveBeenCalled();
+  });
+
+  it('refuses to claim a retained workflow result at the invocation deadline', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    h.setSummary({ ...h.summary({ query: 'first' }), deadlineAt: 3_000 });
+    const invocation = await h.retainWorkflowResult(2_000);
+    h.setWorkflowNow(2_000);
+    await expect(
+      journal.claimWorkflowResume(invocation.invocationId, 100),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await journal.getWorkflow(invocation.invocationId)).toMatchObject({
+      status: 'result-retained',
+    });
+  });
+
+  it.each([
+    'before verification',
+    'during verification',
+  ] as const)('refuses a new workflow result when its invocation expires %s and settles the row', async (expiry) => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    h.setSummary({ ...h.summary({ query: 'first' }), deadlineAt: 3_000 });
+    const invocation = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const permit = await journal.issuePermit(invocation.invocationId, 500);
+    const consumed = await journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    if (expiry === 'before verification') {
+      h.setWorkflowNow(2_000);
+    } else {
+      h.verifyWorkflowCompletion.mockImplementationOnce(async () => {
+        h.setWorkflowNow(2_000);
+      });
+    }
+    await expect(
+      journal.recordResult(
+        invocation.invocationId,
+        consumed.rawPermit,
+        '{"answer":42}',
+        '{"receipt":"verified"}',
+      ),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(h.verifyWorkflowCompletion).toHaveBeenCalledTimes(
+      expiry === 'before verification' ? 0 : 1,
+    );
+    expect(await journal.settleExpiredInvocations({ limit: 1 })).toMatchObject({
+      settled: 1,
+      skippedLiveRun: 0,
+      suspendedRuns: 0,
+    });
+    expect(await journal.getWorkflow(invocation.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'deadline-expired',
+    });
+  });
+
+  it.each([
+    undefined,
+    3_000,
+  ])('settles an expired invocation behind eleven live agent rows with run deadline %s', async (deadlineAt) => {
+    const h = await fixture();
+    const summary = await h.runtime.authoritativeStatus(
+      ADDRESS.workflowId,
+      ADDRESS.runId,
+    );
+    if (!summary) throw new Error('expected a suspended run');
+    if (deadlineAt !== undefined) {
+      h.sqlite.prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?').run(
+        JSON.stringify({
+          status: 'suspended',
+          requestContext: {
+            'flowsafe.runLifecycle': { version: 1, revision: 1, deadlineAt },
+          },
+        }),
+      );
+    }
+    const live = [];
+    for (let index = 0; index < 11; index += 1) {
+      h.setSummary({
+        ...summary,
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
+        suspendedAt: { 'durable-agentic-execution': 500 + index },
+      });
+      live.push(await h.journal.register(ADDRESS, 2_000, PRINCIPAL));
+    }
+    const address = { ...ADDRESS, runId: 'due-run' };
+    const dueSummary = { ...summary, runId: address.runId, deadlineAt: 2_200 };
+    h.sqlite
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(
+        address.workflowId,
+        address.runId,
+        JSON.stringify({
+          status: 'suspended',
+          requestContext: {
+            'flowsafe.runLifecycle': {
+              version: 1,
+              revision: 1,
+              deadlineAt: 2_200,
+            },
+          },
+        }),
+      );
+    h.setSummary(dueSummary);
+    const due = await h.journal.register(address, 2_100, PRINCIPAL);
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockImplementation(
+      async (_workflowId, runId) =>
+        runId === address.runId
+          ? dueSummary
+          : { ...summary, ...(deadlineAt === undefined ? {} : { deadlineAt }) },
+    );
+    h.setNow(2_200);
+    expect(
+      await h.journal.settleExpiredInvocations({ limit: 1 }),
+    ).toMatchObject({ settled: 1, skippedLiveRun: 0 });
+    expect(
+      await Promise.all(
+        live.map(({ invocationId }) => h.journal.get(invocationId)),
+      ),
+    ).toEqual(live);
+    expect(await h.journal.get(due.invocationId)).toMatchObject({
+      status: 'failed',
+    });
+  });
+
+  it('fails the sweep when an expired invocation has unreadable run status', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockResolvedValue(null);
+    h.setWorkflowNow(2_000);
+    await expect(
+      journal.settleExpiredInvocations({ limit: 1 }),
+    ).rejects.toMatchObject({
+      status: 503,
+    });
+  });
+
+  it('refuses to settle against a snapshot whose run deadline changes during the check', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const expired = { ...h.summary({ query: 'first' }), deadlineAt: 2_500 };
+    h.setSummary(expired);
+    const invocation = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    h.setWorkflowNow(2_500);
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockImplementationOnce(
+      async () => {
+        h.sqlite.exec(
+          `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"suspended","requestContext":{"flowsafe.runLifecycle":{"version":1,"revision":2,"deadlineAt":4000}}}'`,
+        );
+        h.setSummary({ ...expired, deadlineAt: 4_000 });
+        return expired;
+      },
+    );
+    await expect(
+      journal.settleExpiredInvocation(invocation.invocationId),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step settlement changed',
+    });
+    expect(await journal.getWorkflow(invocation.invocationId)).toEqual(
+      invocation,
+    );
+  });
+
+  it('reports a still-suspended workflow whose only deadline has elapsed', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const invocation = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      h.setWorkflowNow(2_000);
+      const sweep = createRemoteStepExpirySweep({ journal, limit: 1 });
+      expect(await sweep()).toEqual({
+        settled: 1,
+        replayed: 0,
+        skippedLiveRun: 0,
+        suspendedRuns: 1,
+        refused: 0,
+      });
+      expect(log.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual({
+        type: 'remote-step-expired-run-suspended',
+        workflowId: h.address.workflowId,
+        runId: h.address.runId,
+        invocationId: invocation.invocationId,
+      });
+    } finally {
+      log.mockRestore();
+    }
+  });
 
   it('admits a workflow continuation once and settles only its witnessed result', async () => {
     const h = await workflowFixture();

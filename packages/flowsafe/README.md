@@ -194,6 +194,12 @@ A timeout records its intent as a terminate does, so the `cancelled` caveat in t
 
 Monitor `nextDeadlineAt`, `lastDeadlineAt`, `lastDeadlineAttemptAt`, and `lastDeadlineError` on the maintenance health projection. The sweep is bounded by `maintenance.deadlineLimit`, which defaults to 100.
 
+### Settle expired remote steps
+
+Use `RemoteStepJournal.settleExpiredInvocation(invocationId)` for one invocation or `settleExpiredInvocations({ limit })` for a batch. Settlement records `failed` with `settlementOutcome: 'deadline-expired'` and preserves the permit audit. An open workflow invocation without a retained result becomes eligible for settlement at its own deadline. At that deadline, the journal refuses new workflow results and resume claims. A live agent run may still use a late result while its run deadline is in the future or unset.
+
+Configure the `remoteStepExpiry` maintenance duty to sweep the journal. See the [maintenance configuration](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/deployment-reference.md#alarm-driven-maintenance) and [drain inventory](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#http-surface-inside-the-object).
+
 ### Time out one suspension
 
 A suspended step can carry its own deadline. It arms one by adding the reserved `SUSPENSION_DEADLINE_PAYLOAD_KEY` to the payload it passes to Mastra's `suspend()`. When the deadline elapses before the awaited signal arrives, the run's own Durable Object resumes that step with a payload the step can tell apart from a real signal. `createStep` below is the import-swapped factory `init()` returns:
