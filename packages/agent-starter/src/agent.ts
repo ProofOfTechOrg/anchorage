@@ -25,9 +25,8 @@ export const STARTER_AGENT_META = {
   // resuming is implied by the kind that started the run, so an automated run
   // that suspends for approval is not stranded once a human approves it.
   //
-  // worker.ts wires all three: scheduleTick.startAgent (system/schedule.fire),
-  // createNotificationDispatchTick (system/notification.dispatch), and the
-  // signal-provider host whose deliveries arrive as a service principal.
+  // See maintenance.ts for the schedule and notification ticks and worker.ts
+  // for the signal-provider host.
   allowedAutomation: [
     {
       kind: 'system',
