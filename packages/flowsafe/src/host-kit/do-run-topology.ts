@@ -27,7 +27,10 @@ import {
   stampMutationEpoch,
 } from '../do-runner/index.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
-import type { QuestionRecord } from '../do-runner/questions.js';
+import type {
+  EarlyQuestionAnswer,
+  QuestionRecord,
+} from '../do-runner/questions.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import {
   encodeRunRequester,
@@ -157,7 +160,7 @@ export function createDoRunTopology<Id>(
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology &
   Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
-    questions: NonNullable<RunRouterOptions['questions']>;
+    questions: Required<NonNullable<RunRouterOptions['questions']>>;
     authoritativeStatus(
       workflowId: string,
       runId: string,
@@ -267,6 +270,26 @@ export function createDoRunTopology<Id>(
         if (!response.ok)
           throw await objectAnswerError('runs', response, 'run object');
         return (await response.json()) as QuestionRecord;
+      },
+      answerEarly: async (
+        { workflowId, runId, questionId },
+        principal,
+        body,
+      ) => {
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}/answer`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+              'content-type': 'application/json',
+              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+            }),
+            body: JSON.stringify({ ...body, early: true }),
+          },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as EarlyQuestionAnswer | QuestionRecord;
       },
     },
     resumeWorkflowRemoteStep: async (

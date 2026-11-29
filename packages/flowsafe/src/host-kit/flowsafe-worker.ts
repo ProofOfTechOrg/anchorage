@@ -115,6 +115,7 @@ import {
 import {
   approvalStoreFactoryFor,
   buildHostApprovalService,
+  hostAuditSink,
   hostErrorText,
   type MaintenanceOutcome,
   maintenancePrincipal,
@@ -744,6 +745,12 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
   });
   return {
     humanNotifications: config.humanNotifications !== undefined,
+    authorizeAnswer: config.authorizeAnswer?.(env),
+    audit: hostAuditSink({
+      deploymentTag: env.DEPLOYMENT_TENANT,
+      queue: auditQueueFor(env),
+      keepAlive: options.waitUntil,
+    }),
     abandonApprovals: (workflowId, runId, status) =>
       abandonApprovalsForRun(
         service,

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { validateAnswerSchema, validateAnswers } from '../answer-schema.js';
 import {
+  AnswersInvalidError,
+  validateAnswerSchema,
+  validateAnswers,
+} from '../answer-schema.js';
+import {
+  decodeExecutionPrincipal,
   type ExecutionPrincipal,
   type ExecutionPrincipalKind,
   isExecutionPrincipalId,
@@ -23,7 +28,10 @@ import { missingTableReadsEmpty } from './cause-chain.js';
 import { DoStatusError } from './do-status-error.js';
 import { QUESTION_ANSWER_RESUME_KEY } from './execution-context.js';
 import { isPathSafeId } from './path-safe-id.js';
-import { QUESTIONS_TABLE } from './run-storage-tables.js';
+import {
+  QUESTION_EARLY_ANSWERS_TABLE,
+  QUESTIONS_TABLE,
+} from './run-storage-tables.js';
 import type { RunSummary } from './runtime.js';
 import {
   isArmableSuspensionDeadlineMs,
@@ -35,24 +43,19 @@ export type { QuestionRecord };
 export { QUESTION_ANSWER_RESUME_KEY };
 
 export type AuthorizeAnswer = (
-  question:
-    | QuestionRecord
-    | {
-        workflowId: string;
-        runId: string;
-        questionId: string;
-        state: 'not-open';
-      },
+  question: QuestionRecord | EarlyQuestionAnswer,
   principal: ExecutionPrincipal,
 ) => boolean | Promise<boolean>;
 
 export interface QuestionAnswerResumeData {
-  [QUESTION_ANSWER_RESUME_KEY]: {
-    questionId: string;
-    answered: true;
-    answers: AnswerValues;
-    answeredBy: NonNullable<QuestionRecord['answeredBy']>;
-  };
+  [QUESTION_ANSWER_RESUME_KEY]:
+    | {
+        questionId: string;
+        answered: true;
+        answers: AnswerValues;
+        answeredBy: NonNullable<QuestionRecord['answeredBy']>;
+      }
+    | { questionId: string; answered: false; reason: 'expired' };
 }
 
 export class QuestionNotOpenError extends DoStatusError {
@@ -69,10 +72,12 @@ export type QuestionFingerprint = Pick<
   QuestionRecord,
   'stepKey' | 'suspendedAt' | 'resumeCount'
 >;
-type QuestionAddress = Pick<
+/** Address of a retained answer before it binds to a question suspension. */
+export type EarlyQuestionAnswer = Pick<
   QuestionRecord,
   'workflowId' | 'runId' | 'questionId'
->;
+> & { state: 'not-open' };
+type QuestionAddress = Omit<EarlyQuestionAnswer, 'state'>;
 type NewQuestion = QuestionAddress &
   QuestionFingerprint &
   Pick<QuestionRecord, 'schema'>;
@@ -134,11 +139,12 @@ export function isQuestionAnswerResumeData(
   value: unknown,
 ): value is QuestionAnswerResumeData {
   const answer = record(record(value)?.[QUESTION_ANSWER_RESUME_KEY]);
+  if (!isQuestionId(answer?.questionId)) return false;
+  if (answer?.answered === false) return answer.reason === 'expired';
   const answeredBy = record(answer?.answeredBy);
   const answers = record(answer?.answers);
   return (
     answer?.answered === true &&
-    isQuestionId(answer.questionId) &&
     isExecutionPrincipalKind(answeredBy?.kind) &&
     isExecutionPrincipalId(answeredBy?.id) &&
     answers !== undefined &&
@@ -251,6 +257,23 @@ export function ensureQuestionSchema(db: ApprovalDatabase): Promise<void> {
         PRIMARY KEY (workflow_id, run_id, question_id, suspended_at, resume_count)
       )`)
           .run();
+        await db
+          .prepare(`CREATE TABLE IF NOT EXISTS ${QUESTION_EARLY_ANSWERS_TABLE} (
+        workflow_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        question_id TEXT NOT NULL,
+        answers TEXT NOT NULL,
+        answered_by_kind TEXT NOT NULL,
+        answered_by_id TEXT NOT NULL,
+        answered_by_context TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        step_key TEXT,
+        suspended_at INTEGER,
+        resume_count INTEGER,
+        PRIMARY KEY (workflow_id, run_id, question_id)
+      )`)
+          .run();
       })
       .catch((error: unknown) => {
         schemaReady.delete(db);
@@ -263,6 +286,10 @@ export function ensureQuestionSchema(db: ApprovalDatabase): Promise<void> {
 
 const MATCH_SUSPENSION =
   'q.workflow_id = ? AND q.run_id = ? AND q.question_id = ? AND q.suspended_at = ? AND q.resume_count = ?';
+const MATCH_ADDRESS = 'workflow_id = ? AND run_id = ? AND question_id = ?';
+const MAX_EARLY_ANSWERS_PER_RUN = 32;
+const MAX_EARLY_ANSWER_BYTES = 16_384;
+const utf8 = new TextEncoder();
 const RECORD_ID_SQL =
   'json_array(q.workflow_id, q.run_id, q.question_id, q.suspended_at, q.resume_count)';
 const SELECT_QUESTION = `SELECT q.*, n.state AS delivery_state FROM ${QUESTIONS_TABLE} AS q
@@ -401,12 +428,186 @@ export async function openQuestion(
       ? [prepareQuestionNotification(db, JSON.stringify(key), at)]
       : []),
     db
+      .prepare(`UPDATE ${QUESTION_EARLY_ANSWERS_TABLE}
+      SET suspended_at = ?, resume_count = ?, step_key = ?
+      WHERE ${MATCH_ADDRESS} AND step_key IS NULL
+      AND EXISTS (SELECT 1 FROM ${QUESTIONS_TABLE} AS q WHERE ${MATCH_SUSPENSION} AND q.step_key = ?)`)
+      .bind(
+        question.suspendedAt,
+        question.resumeCount,
+        question.stepKey,
+        question.workflowId,
+        question.runId,
+        question.questionId,
+        ...key,
+        question.stepKey,
+      ),
+    db
       .prepare(`UPDATE ${QUESTIONS_TABLE} AS old SET state = 'superseded', updated_at = ?
       WHERE old.workflow_id = ? AND old.run_id = ? AND old.question_id = ?
       AND old.state = 'open' AND (old.suspended_at <> ? OR old.resume_count <> ?)
       AND EXISTS (SELECT 1 FROM ${QUESTIONS_TABLE} AS q WHERE ${MATCH_SUSPENSION} AND q.step_key = ?)`)
       .bind(at, ...key, ...key, question.stepKey),
   ]);
+}
+
+interface EarlyAnswerRow {
+  answers: string;
+  answered_by_kind: ExecutionPrincipalKind;
+  answered_by_id: string;
+  answered_by_context: string;
+  idempotency_key: string;
+}
+
+class EarlyAnswerLimitError extends DoStatusError {
+  readonly status = 409;
+  readonly reason = { code: 'EARLY_ANSWER_LIMIT' };
+}
+
+export async function retainEarlyAnswer(
+  db: ApprovalDatabase,
+  address: QuestionAddress,
+  principal: ExecutionPrincipal,
+  answers: unknown,
+  idempotencyKey: string,
+): Promise<EarlyQuestionAnswer> {
+  const values = record(answers);
+  if (!values) throw new AnswersInvalidError([]);
+  const encoded = JSON.stringify(values);
+  if (
+    encoded.length > MAX_EARLY_ANSWER_BYTES ||
+    utf8.encode(encoded).length > MAX_EARLY_ANSWER_BYTES
+  )
+    throw new AnswersInvalidError([]);
+  await ensureQuestionSchema(db);
+  const { workflowId, runId, questionId } = address;
+  const key = [workflowId, runId, questionId] as const;
+  const { kind, id, ...context } = principal;
+  const actorContext = JSON.stringify(context);
+  const saved = await db
+    .prepare(`INSERT OR IGNORE INTO ${QUESTION_EARLY_ANSWERS_TABLE}
+      (workflow_id, run_id, question_id, answers, answered_by_kind, answered_by_id,
+        answered_by_context, idempotency_key, received_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM ${QUESTIONS_TABLE} WHERE ${MATCH_ADDRESS})
+      AND (SELECT COUNT(*) FROM ${QUESTION_EARLY_ANSWERS_TABLE} WHERE workflow_id = ? AND run_id = ?) < ${MAX_EARLY_ANSWERS_PER_RUN}
+      RETURNING idempotency_key`)
+    .bind(
+      ...key,
+      encoded,
+      kind,
+      id,
+      actorContext,
+      idempotencyKey,
+      new Date().toISOString(),
+      ...key,
+      workflowId,
+      runId,
+    )
+    .first<{ idempotency_key: string }>();
+  if (!saved) {
+    if (await getQuestion(db, workflowId, runId, questionId))
+      throw new QuestionNotOpenError(
+        'question requires a suspension fingerprint',
+      );
+    const previous = await db
+      .prepare(`SELECT * FROM ${QUESTION_EARLY_ANSWERS_TABLE}
+        WHERE ${MATCH_ADDRESS}`)
+      .bind(...key)
+      .first<EarlyAnswerRow>();
+    if (!previous)
+      throw new EarlyAnswerLimitError('too many early answers for this run');
+    if (
+      previous.idempotency_key !== idempotencyKey ||
+      previous.answered_by_kind !== kind ||
+      previous.answered_by_id !== id ||
+      previous.answered_by_context !== actorContext ||
+      previous.answers !== encoded
+    )
+      throw new QuestionAlreadyAnsweredError(
+        'an early answer is already retained',
+      );
+  }
+  return { workflowId, runId, questionId, state: 'not-open' };
+}
+
+export async function readEarlyAnswer(
+  db: ApprovalDatabase,
+  question: QuestionAddress & QuestionFingerprint,
+): Promise<{
+  answers: unknown;
+  principal: ExecutionPrincipal;
+  idempotencyKey: string;
+} | null> {
+  let row: EarlyAnswerRow | null;
+  try {
+    row = await db
+      .prepare(`SELECT * FROM ${QUESTION_EARLY_ANSWERS_TABLE} AS q
+      WHERE ${MATCH_SUSPENSION} AND step_key = ?`)
+      .bind(...questionKey(question), question.stepKey)
+      .first<EarlyAnswerRow>();
+  } catch (error) {
+    if (missingTableReadsEmpty(error, QUESTION_EARLY_ANSWERS_TABLE))
+      return null;
+    throw error;
+  }
+  if (!row) return null;
+  const principal = decodeExecutionPrincipal(
+    JSON.stringify({
+      ...record(JSON.parse(row.answered_by_context)),
+      kind: row.answered_by_kind,
+      id: row.answered_by_id,
+    }),
+  );
+  if (!principal)
+    throw new Error('retained question answer has an invalid principal');
+  return {
+    answers: JSON.parse(row.answers) as unknown,
+    principal,
+    idempotencyKey: row.idempotency_key,
+  };
+}
+
+export async function deleteEarlyAnswer(
+  db: ApprovalDatabase,
+  question: QuestionAddress & QuestionFingerprint,
+): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM ${QUESTION_EARLY_ANSWERS_TABLE} AS q WHERE ${MATCH_SUSPENSION} AND step_key = ?`,
+    )
+    .bind(...questionKey(question), question.stepKey)
+    .run();
+}
+
+export async function expireQuestion(
+  db: ApprovalDatabase,
+  question: QuestionAddress & QuestionFingerprint,
+): Promise<QuestionRecord | null> {
+  const key = questionKey(question);
+  await db
+    .prepare(`UPDATE ${QUESTIONS_TABLE} AS q SET state = 'expired', updated_at = ?
+    WHERE ${MATCH_SUSPENSION} AND step_key = ? AND state = 'open'`)
+    .bind(new Date().toISOString(), ...key, question.stepKey)
+    .run();
+  return getQuestion(
+    db,
+    question.workflowId,
+    question.runId,
+    question.questionId,
+    question,
+  );
+}
+
+export async function supersedeQuestion(
+  db: ApprovalDatabase,
+  question: QuestionRecord,
+): Promise<void> {
+  await db
+    .prepare(`UPDATE ${QUESTIONS_TABLE} AS q SET state = 'superseded', updated_at = ?
+    WHERE ${MATCH_SUSPENSION} AND step_key = ? AND state = 'answered'`)
+    .bind(new Date().toISOString(), ...questionKey(question), question.stepKey)
+    .run();
 }
 
 export async function supersedeOpenQuestions(

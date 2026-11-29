@@ -66,10 +66,13 @@ import {
 import { normalizeStartExecutionIdentity } from './execution-admission.js';
 import { FENCED_WORKFLOW_STORAGE } from './fenced-workflow-capability.js';
 import { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
-import { openQuestion } from './questions.js';
+import { openQuestion, retainEarlyAnswer } from './questions.js';
 import { parseRunLifecycle } from './run-lifecycle.js';
 import { decodeRunStartIdentity } from './run-provenance.js';
-import { QUESTIONS_TABLE } from './run-storage-tables.js';
+import {
+  QUESTION_EARLY_ANSWERS_TABLE,
+  QUESTIONS_TABLE,
+} from './run-storage-tables.js';
 import {
   START_IDEMPOTENCY_DDL,
   START_IDEMPOTENCY_TABLE,
@@ -3258,13 +3261,20 @@ function retentionCycle(options: Partial<PurgeExpiredRunsOptions> = {}) {
   };
 }
 
-it('purges the questions and notification intents of a retained run only when the run is deleted', async () => {
+it('purges questions, early answers and notification intents with the run', async () => {
   const sqlite = openSqlite();
   const db = sqliteUnitDatabase(sqlite);
   createSnapshotTable(sqlite);
   retentionSnapshot(sqlite, 'finished');
   retentionSnapshot(sqlite, 'in-progress', { status: 'suspended' });
   for (const runId of ['finished', 'in-progress']) {
+    await retainEarlyAnswer(
+      db,
+      { workflowId: 'wf', runId, questionId: 'future-question' },
+      { kind: 'human', id: 'operator', role: 'operator' },
+      {},
+      'answer-1',
+    );
     await openQuestion(
       db,
       {
@@ -3285,6 +3295,9 @@ it('purges the questions and notification intents of a retained run only when th
   expect(sqlite.prepare(`SELECT run_id FROM ${QUESTIONS_TABLE}`).all()).toEqual(
     [{ run_id: 'in-progress' }],
   );
+  expect(
+    sqlite.prepare(`SELECT run_id FROM ${QUESTION_EARLY_ANSWERS_TABLE}`).all(),
+  ).toEqual([{ run_id: 'in-progress' }]);
   expect(
     sqlite
       .prepare(`SELECT json_extract(record_id, '$[1]') AS run_id

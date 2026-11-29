@@ -240,6 +240,7 @@ export type { HostPubSub } from './pubsub.js';
 export { createHostPubSub } from './pubsub.js';
 export {
   type AuthorizeAnswer,
+  type EarlyQuestionAnswer,
   isQuestionAnswerResumeData,
   QUESTION_ANSWER_RESUME_KEY,
   type QuestionAnswerResumeData,

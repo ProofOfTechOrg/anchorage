@@ -14,7 +14,10 @@ import {
 } from '../approval-api/resource-ownership.js';
 import type { AnswerSchema } from '../approval-api/types.js';
 import { createDoRunTopology } from '../host-kit/do-run-topology.js';
-import { DurableObjectRunner } from './durable-object.js';
+import {
+  type DurableObjectRunLifecycleHooks,
+  DurableObjectRunner,
+} from './durable-object.js';
 import { init } from './init.js';
 import { DeploymentInventory } from './inventory.js';
 import {
@@ -22,6 +25,7 @@ import {
   QUESTION_ANSWER_RESUME_KEY,
   questionSuspendPayload,
 } from './questions.js';
+import { MIN_SUSPENSION_DEADLINE_MS } from './suspension-deadline.js';
 
 const schema: AnswerSchema = {
   version: 1,
@@ -48,7 +52,19 @@ const principal = {
 } satisfies ExecutionPrincipal;
 const validAnswers = { priority: 'normal' };
 
-async function fixture({ reask = false } = {}) {
+async function questionHarness({
+  reask = false,
+  deadlineMs,
+  beforeAsk,
+  authorizeAnswer = () => true,
+  audit,
+}: {
+  reask?: boolean;
+  deadlineMs?: number;
+  beforeAsk?: () => Promise<void>;
+  authorizeAnswer?: DurableObjectRunLifecycleHooks['authorizeAnswer'];
+  audit?: DurableObjectRunLifecycleHooks['audit'];
+} = {}) {
   const deployment = 'test-deployment';
   const db = deploymentIdentityDatabase(deployment);
   const { createStep, createWorkflow, runtime } = init({ DB: db });
@@ -58,20 +74,35 @@ async function fixture({ reask = false } = {}) {
   createWorkflow({ id: 'workflow', inputSchema, outputSchema })
     .then(
       createStep({
+        id: 'prepare',
+        inputSchema,
+        outputSchema: inputSchema,
+        execute: async () => ({}),
+      }),
+    )
+    .then(
+      createStep({
         id: 'review.priority',
         inputSchema,
         outputSchema,
         suspendSchema: z.record(z.string(), z.unknown()),
         resumeSchema: z.record(z.string(), z.unknown()),
         execute: async ({ resumeData, suspend, requestContext }) => {
-          if (!resumeData)
+          if (!resumeData) {
+            await beforeAsk?.();
             return suspend(
-              questionSuspendPayload({ questionId: 'priority', schema }),
+              questionSuspendPayload({
+                questionId: 'priority',
+                schema,
+                deadlineMs,
+              }),
             );
+          }
           if (!isQuestionAnswerResumeData(resumeData))
             throw new Error('missing question answer');
           const envelope = resumeData[QUESTION_ANSWER_RESUME_KEY];
           resumed(envelope, requestContext.get(QUESTION_ANSWER_RESUME_KEY));
+          if (!envelope.answered) return { priority: envelope.reason };
           if (reask && envelope.answers.priority === 'normal')
             return suspend(
               questionSuspendPayload({ questionId: 'priority', schema }),
@@ -82,6 +113,7 @@ async function fixture({ reask = false } = {}) {
     )
     .commit();
 
+  const journal = durableKeyValueStorageFixture();
   const runner = new (class extends DurableObjectRunner<{
     DB: typeof db;
     DEPLOYMENT_TENANT: string;
@@ -93,7 +125,14 @@ async function fixture({ reask = false } = {}) {
     protected runOwnership() {
       return new D1ResourceOwnershipStore(db as ResourceOwnershipDatabase);
     }
-  })(durableKeyValueStorageFixture().state, {
+    protected runLifecycle(): DurableObjectRunLifecycleHooks {
+      return {
+        authorizeAnswer,
+        audit,
+        abandonApprovals: async () => undefined,
+      };
+    }
+  })(journal.state, {
     DB: db,
     DEPLOYMENT_TENANT: deployment,
     DEPLOYMENT_IDENTITY_SECRET: TEST_DEPLOYMENT_IDENTITY_SECRET,
@@ -108,19 +147,41 @@ async function fixture({ reask = false } = {}) {
     },
     TEST_DEPLOYMENT_IDENTITY_SECRET,
   );
-  const start = await topology.start({
-    workflowId: 'workflow',
-    runId: 'run',
-    inputData: {},
-    principal,
-  });
-  expect(start.status).toBe('suspended');
+  const start = () =>
+    topology.start({
+      workflowId: 'workflow',
+      runId: 'run',
+      inputData: {},
+      principal,
+    });
+  const earlyAnswer = (answers: unknown, questionId = 'priority') =>
+    topology.questions.answerEarly(
+      { workflowId: 'workflow', runId: 'run', questionId, state: 'not-open' },
+      principal,
+      { answers, idempotencyKey: 'early-1' },
+    );
+  return {
+    db,
+    earlyAnswer,
+    journal,
+    resumed,
+    runtime,
+    runner,
+    start,
+    topology,
+  };
+}
+
+async function fixture(options?: Parameters<typeof questionHarness>[0]) {
+  const harness = await questionHarness(options);
+  const { topology } = harness;
+  expect((await harness.start()).status).toBe('suspended');
   const question = await topology.questions.get('workflow', 'run', 'priority');
   if (!question) throw new Error('question record is missing');
   const answer = (answers: unknown, idempotencyKey = 'submit-1') =>
     topology.questions.answer(question, principal, { answers, idempotencyKey });
 
-  return { answer, db, resumed, runtime, topology };
+  return { ...harness, answer };
 }
 
 it('resumes the question with validated answers in resume data', async () => {
@@ -231,7 +292,7 @@ it('replays and conflicts on the answered suspension after the question is re-as
   });
 });
 
-it('resumes an answered suspension when the same submission is retried after a resume failure', async () => {
+it('resumes an answered suspension on a status read after a resume failure', async () => {
   const { answer, resumed, runtime, topology } = await fixture();
   vi.spyOn(runtime, 'resume').mockRejectedValueOnce(new Error('resume failed'));
 
@@ -240,7 +301,8 @@ it('resumes an answered suspension when the same submission is retried after a r
     topology.questions.get('workflow', 'run', 'priority'),
   ).resolves.toMatchObject({ state: 'answered', answers: validAnswers });
   await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
-    status: 'suspended',
+    status: 'success',
+    result: { priority: 'normal' },
   });
 
   await expect(answer(validAnswers)).resolves.toMatchObject({
@@ -262,4 +324,217 @@ it('leaves human notification inventory empty when a question opens without a dr
   await expect(
     new DeploymentInventory(db).read('pending-human-notifications'),
   ).resolves.toMatchObject({ entries: [] });
+});
+
+async function beforeQuestion(options?: Parameters<typeof questionHarness>[0]) {
+  let entered = () => {};
+  let release = () => {};
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const proceed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await questionHarness({
+    ...options,
+    beforeAsk: () => {
+      entered();
+      return proceed;
+    },
+  });
+  const started = harness.start();
+  await Promise.race([
+    ready,
+    started.then(() => {
+      throw new Error('workflow finished before the question step');
+    }),
+  ]);
+  return { ...harness, release, started };
+}
+
+it('retains an early answer and authorizes it against the first suspension before resuming', async () => {
+  const authorizeAnswer = vi.fn(() => true);
+  const { earlyAnswer, release, resumed, started, topology } =
+    await beforeQuestion({ authorizeAnswer, reask: true });
+  try {
+    await expect(earlyAnswer(validAnswers)).resolves.toEqual({
+      workflowId: 'workflow',
+      runId: 'run',
+      questionId: 'priority',
+      state: 'not-open',
+    });
+    expect(authorizeAnswer).not.toHaveBeenCalled();
+  } finally {
+    release();
+  }
+  await started;
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'suspended',
+    resumeCount: { 'review.priority': 1 },
+  });
+  expect(authorizeAnswer).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      questionId: 'priority',
+      stepKey: 'review.priority',
+      resumeCount: 0,
+    }),
+    principal,
+  );
+  expect(resumed).toHaveBeenCalledOnce();
+  await expect(earlyAnswer(validAnswers)).rejects.toMatchObject({
+    status: 409,
+    reason: { code: 'QUESTION_NOT_OPEN' },
+  });
+});
+
+it.each([
+  { allowed: true, answers: { priority: 'unknown' }, fieldIds: ['priority'] },
+  { allowed: false, answers: validAnswers, fieldIds: [] },
+])('discards an invalid or unauthorized early answer ($allowed)', async ({
+  allowed,
+  answers,
+  fieldIds,
+}) => {
+  const audit = vi.fn();
+  const { earlyAnswer, release, resumed, started, topology } =
+    await beforeQuestion({ authorizeAnswer: () => allowed, audit });
+  try {
+    await expect(earlyAnswer(answers)).resolves.toMatchObject({
+      state: 'not-open',
+    });
+  } finally {
+    release();
+  }
+  await started;
+  const question = await topology.questions.get('workflow', 'run', 'priority');
+  expect(question).toMatchObject({ state: 'open' });
+  expect(audit).toHaveBeenCalledExactlyOnceWith({
+    action: 'question.early-answer',
+    actor: { id: 'operator', role: 'operator' },
+    resource: 'question:workflow:run:priority',
+    decision: 'denied',
+    reason: allowed ? 'invalid answers' : 'forbidden',
+    detail: { fieldIds },
+  });
+  expect(resumed).not.toHaveBeenCalled();
+});
+
+it('caps pending early answers at 32 per run', async () => {
+  const { earlyAnswer, release, started } = await beforeQuestion();
+  try {
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 33 }, (_, index) =>
+        earlyAnswer(validAnswers, `question-${index}`),
+      ),
+    );
+    expect(
+      outcomes.filter(({ status }) => status === 'fulfilled'),
+    ).toHaveLength(32);
+    expect(outcomes.filter(({ status }) => status === 'rejected')).toEqual([
+      expect.objectContaining({
+        reason: expect.objectContaining({
+          status: 409,
+          reason: { code: 'EARLY_ANSWER_LIMIT' },
+        }),
+      }),
+    ]);
+  } finally {
+    release();
+    await started;
+  }
+});
+
+it.each([
+  'not%2Fpath-safe',
+  'a'.repeat(129),
+])('rejects an early answer for an unsupported question ID %s', async (questionId) => {
+  const { earlyAnswer } = await questionHarness();
+  await expect(earlyAnswer(validAnswers, questionId)).rejects.toMatchObject({
+    status: 404,
+  });
+});
+
+it('delivers the stored answer when it wins before a due deadline can resume', async () => {
+  const { answer, journal, resumed, runner, runtime, topology } = await fixture(
+    { deadlineMs: MIN_SUSPENSION_DEADLINE_MS },
+  );
+  const dueAt = await journal.storage.getAlarm?.();
+  if (dueAt == null) throw new Error('question deadline was not armed');
+  const now = vi.spyOn(Date, 'now').mockReturnValue(dueAt);
+  try {
+    vi.spyOn(runtime, 'resume').mockRejectedValueOnce(
+      new Error('resume interrupted'),
+    );
+    const submission = answer(validAnswers);
+    await expect(submission).rejects.toMatchObject({ status: 500 });
+    await runner.alarm();
+    await expect(
+      topology.questions.get('workflow', 'run', 'priority'),
+    ).resolves.toMatchObject({
+      state: 'answered',
+      answers: validAnswers,
+    });
+    expect(resumed).toHaveBeenCalledExactlyOnceWith(
+      {
+        questionId: 'priority',
+        answered: true,
+        answers: validAnswers,
+        answeredBy: { id: 'operator', kind: 'human' },
+      },
+      undefined,
+    );
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it('rejects an answer submitted while the expiry resume is in flight', async () => {
+  const { answer, journal, resumed, runner, runtime, topology } = await fixture(
+    { deadlineMs: MIN_SUSPENSION_DEADLINE_MS },
+  );
+  const dueAt = await journal.storage.getAlarm?.();
+  if (dueAt == null) throw new Error('question deadline was not armed');
+  const now = vi.spyOn(Date, 'now').mockReturnValue(dueAt);
+  const resume = runtime.resume.bind(runtime);
+  let entered = () => {};
+  let release = () => {};
+  const enteredResume = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const releaseResume = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(runtime, 'resume').mockImplementationOnce(async (...args) => {
+    entered();
+    await releaseResume;
+    return resume(...args);
+  });
+  const alarm = runner.alarm();
+  try {
+    await Promise.race([
+      enteredResume,
+      alarm.then(() => {
+        throw new Error('deadline wake finished before attempting the resume');
+      }),
+    ]);
+    await expect(
+      topology.questions.get('workflow', 'run', 'priority'),
+    ).resolves.toMatchObject({
+      state: 'expired',
+    });
+    const submitted = answer(validAnswers);
+    release();
+    await expect(submitted).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'QUESTION_NOT_OPEN' },
+    });
+    expect(resumed).toHaveBeenCalledExactlyOnceWith(
+      { questionId: 'priority', answered: false, reason: 'expired' },
+      undefined,
+    );
+  } finally {
+    release();
+    await alarm;
+    now.mockRestore();
+  }
 });

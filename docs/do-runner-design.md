@@ -487,11 +487,17 @@ Configure `createFlowsafeWorker({ authorizeAnswer: (env) => (question, principal
 
 List records at `GET /runs/:workflowId/:runId/questions` or fetch one at `GET /runs/:workflowId/:runId/questions/:questionId`. Submit `{ answers, idempotencyKey, suspension: { stepKey, suspendedAt, resumeCount } }` to `POST /runs/:workflowId/:runId/questions/:questionId/answer`. Copy the suspension fields from the record you intend to answer. Use a path-safe idempotency key and reuse the same body when retrying a submission.
 
-The answer route returns HTTP 400 for a missing or malformed suspension fingerprint. Invalid answers return `ANSWERS_INVALID` with the offending field IDs. A competing valid submission for an answered record returns HTTP 409 with `already_answered`. A missing, expired, or superseded record returns HTTP 409 with `QUESTION_NOT_OPEN`.
+For a submission naming a suspension, invalid answers return `ANSWERS_INVALID` with the offending field IDs. A competing valid submission for an answered record returns HTTP 409 with `already_answered`. A missing, expired, or superseded record returns HTTP 409 with `QUESTION_NOT_OPEN`.
 
-If the run is still at the answered suspension after a resume failure, retrying the same submission retries the resume. When the workflow asks the same question again, fetch the new record before submitting an answer for it.
+To submit before a run opens its first record for a question ID, send `{ answers, idempotencyKey, early: true }` to the same route and omit `suspension`. HTTP 202 with `state: 'not-open'` confirms that Flowsafe retained the submission. A run can retain up to 32 early answers of up to 16 KiB each. A submission beyond the count limit returns HTTP 409 with `EARLY_ANSWER_LIMIT`.
 
-In the step, use `isQuestionAnswerResumeData(resumeData)` to read `resumeData[QUESTION_ANSWER_RESUME_KEY]`. If the step declares a `resumeSchema`, let that schema accept the answer envelope. The envelope includes the question ID, validated answers, and the answering principal’s kind and ID. Public raw resume rejects the reserved answer key.
+The Worker checks `authorizeAnswer` with the question address and `state: 'not-open'`. Flowsafe binds the retained answer to the first suspension recorded for that ID, then checks the policy in the runner with the full record. Pass the policy to `createFlowsafeRunnerLifecycle` as well as `createFlowsafeWorker`. If the policy denies the answer or the workflow’s schema rejects it, Flowsafe discards it and audits the denial with field IDs and no answer values.
+
+If the step already suspended and the first record is missing, the runner opens the record and returns it with HTTP 200 after accepting the answer. When a record already exists, fetch it and submit its suspension fingerprint.
+
+Pass `deadlineMs` to `questionSuspendPayload` to arm a deadline from the suspension time. The runner resumes with whichever outcome it stored first, even if the answer and the deadline arrive together. A recovery wake or status read resumes a question whose answer was stored before the runner restarted.
+
+In the step, use `isQuestionAnswerResumeData(resumeData)` to read `resumeData[QUESTION_ANSWER_RESUME_KEY]`, then branch on `answered`. The `true` branch includes validated `answers` and `answeredBy`. The `false` branch gives `reason: 'expired'`. Both branches include `questionId`. If the step declares a `resumeSchema`, make it accept both branches. Public raw resume rejects the reserved answer key.
 
 ### Approvals the run object files
 

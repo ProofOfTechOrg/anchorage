@@ -79,7 +79,7 @@ import {
   type InventoryTableAccounting,
 } from './inventory.js';
 import { mintThreadId, resourceIdFromKey } from './memory-id.js';
-import { ensureQuestionSchema } from './questions.js';
+import { retainEarlyAnswer } from './questions.js';
 import { RemoteStepJournal } from './remote-step-journal.js';
 import type { RunnerRuntime } from './runtime.js';
 import {
@@ -475,7 +475,13 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
         createdAt: new Date(0).toISOString(),
         updatedAt: new Date(0).toISOString(),
       });
-    await ensureQuestionSchema(binding);
+    await retainEarlyAnswer(
+      binding,
+      { workflowId: 'gated', runId: 'abc_r1', questionId: 'future-question' },
+      { kind: 'human', id: 'ada', role: 'operator' },
+      {},
+      'answer-1',
+    );
     await new StartIdempotencyStore(binding as never).reserve({
       key: 'census-key',
       owner: { kind: 'human', id: 'ada' },

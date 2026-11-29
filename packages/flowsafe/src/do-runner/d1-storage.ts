@@ -29,7 +29,11 @@ import {
   decodeRunStartIdentity,
   runExecutionIdentityFor,
 } from './run-provenance.js';
-import { QUESTIONS_TABLE, RESOURCE_OWNER_TABLE } from './run-storage-tables.js';
+import {
+  QUESTION_EARLY_ANSWERS_TABLE,
+  QUESTIONS_TABLE,
+  RESOURCE_OWNER_TABLE,
+} from './run-storage-tables.js';
 import {
   admissionReservationFromRow,
   reservationFromRow,
@@ -648,6 +652,7 @@ interface RetentionSchema {
   owner?: string;
   questions: boolean;
   questionNotifications: boolean;
+  earlyAnswers: boolean;
   bindings: [string, string | null, string | null];
 }
 interface RetentionStatement {
@@ -850,9 +855,13 @@ async function observeRunRetentionSchema(
   const relatedTables = snapshotResultRows(
     await db
       .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?)",
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?, ?)",
       )
-      .bind(QUESTIONS_TABLE, HUMAN_NOTIFICATION_INTENTS_TABLE)
+      .bind(
+        QUESTIONS_TABLE,
+        HUMAN_NOTIFICATION_INTENTS_TABLE,
+        QUESTION_EARLY_ANSWERS_TABLE,
+      )
       .all(),
   );
   return {
@@ -863,6 +872,9 @@ async function observeRunRetentionSchema(
     questions: relatedTables.some((row) => row.name === QUESTIONS_TABLE),
     questionNotifications: relatedTables.some(
       (row) => row.name === HUMAN_NOTIFICATION_INTENTS_TABLE,
+    ),
+    earlyAnswers: relatedTables.some(
+      (row) => row.name === QUESTION_EARLY_ANSWERS_TABLE,
     ),
     bindings: [
       JSON.stringify(canonical),
@@ -1203,14 +1215,14 @@ function retentionSnapshotGroup(
       ),
     );
   }
-  if (schema.questions) {
+  if (schema.questions || schema.earlyAnswers) {
     const candidates = "SELECT json_extract(value,'$[1]') FROM json_each(?4)";
     const prefix = `${RETENTION_SCHEMA_SQL}, present(run_id) AS (${retentionMembership(schema.names, candidates)}),
       purged(workflow_id, run_id) AS (
         SELECT json_extract(c.value,'$[0]'), json_extract(c.value,'$[1]') FROM json_each(?4) AS c
         WHERE NOT EXISTS (SELECT 1 FROM present WHERE run_id COLLATE BINARY=json_extract(c.value,'$[1]'))
       )`;
-    if (schema.questionNotifications) {
+    if (schema.questions && schema.questionNotifications) {
       result.push(
         retentionStatement(
           `${prefix} DELETE FROM ${HUMAN_NOTIFICATION_INTENTS_TABLE}
@@ -1223,13 +1235,19 @@ function retentionSnapshotGroup(
         ),
       );
     }
-    result.push(
-      retentionStatement(
-        `${prefix} DELETE FROM ${QUESTIONS_TABLE} AS q WHERE (SELECT ok FROM schema_ok)=1
-      AND (q.workflow_id, q.run_id) IN (SELECT workflow_id, run_id FROM purged)`,
-        [...schema.bindings, json],
-      ),
-    );
+    const tables = [
+      ...(schema.questions ? [QUESTIONS_TABLE] : []),
+      ...(schema.earlyAnswers ? [QUESTION_EARLY_ANSWERS_TABLE] : []),
+    ];
+    for (const tableName of tables) {
+      result.push(
+        retentionStatement(
+          `${prefix} DELETE FROM ${tableName} AS q WHERE (SELECT ok FROM schema_ok)=1
+        AND (q.workflow_id, q.run_id) IN (SELECT workflow_id, run_id FROM purged)`,
+          [...schema.bindings, json],
+        ),
+      );
+    }
   }
   if (!raw && schema.stage === 3 && schema.table !== undefined) {
     const absence = schema.names.includes(table)

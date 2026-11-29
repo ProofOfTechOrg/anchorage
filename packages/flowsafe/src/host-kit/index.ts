@@ -63,6 +63,7 @@ export {
 export { isDefinitiveInitialAdmissionRefusal } from '../do-runner/initial-admission-refusal.js';
 export {
   type AuthorizeAnswer,
+  type EarlyQuestionAnswer,
   isQuestionAnswerResumeData,
   QUESTION_ANSWER_RESUME_KEY,
   type QuestionAnswerResumeData,

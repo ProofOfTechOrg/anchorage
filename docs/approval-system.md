@@ -206,7 +206,7 @@ Configure `humanNotifications.deliver` and `maintenance.humanNotificationInterva
 
 Flowsafe re-reads the approval before delivery. Creation intents apply while the approval is open. Escalation intents apply while its status is `escalated`. Flowsafe retires obsolete intents without calling the delivery function.
 
-Your delivery function receives the intent, a record, and an `AbortSignal`. For approvals, the record contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. A question creation intent delivers an open `QuestionRecord`. Check for `questionId` on the record to distinguish the two shapes. Project or redact workflow-provided fields before sending them to a lower-trust channel.
+Your delivery function receives the intent, a record, and an `AbortSignal`. For approvals, the record contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. A question creation intent delivers a `QuestionRecord`, which may already be answered or expired by delivery time. Check for `questionId` on the record to distinguish the two shapes. Project or redact workflow-provided fields before sending them to a lower-trust channel.
 
 To enqueue question notifications, pass the same `humanNotifications` configuration to `createFlowsafeRunnerLifecycle()`. If you supply your own lifecycle hooks, set their `humanNotifications` flag when the deployment runs a human notification drain.
 

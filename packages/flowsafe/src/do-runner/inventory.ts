@@ -72,7 +72,10 @@ import {
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
 } from './remote-step-journal.js';
-import { QUESTIONS_TABLE } from './run-storage-tables.js';
+import {
+  QUESTION_EARLY_ANSWERS_TABLE,
+  QUESTIONS_TABLE,
+} from './run-storage-tables.js';
 import {
   ABANDONABLE_RESERVATION_SQL,
   START_IDEMPOTENCY_TABLE,
@@ -337,6 +340,11 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     table: QUESTIONS_TABLE,
     purpose: 'typed questions bound to workflow suspensions',
     accounting: { category: 'open-questions' },
+  },
+  {
+    table: QUESTION_EARLY_ANSWERS_TABLE,
+    purpose: 'answers received before their questions open',
+    accounting: { excluded: 'retained inputs for a workflow run' },
   },
   {
     table: DEPLOYMENT_SENTINEL_TABLE,

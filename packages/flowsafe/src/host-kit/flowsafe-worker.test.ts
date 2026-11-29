@@ -1834,6 +1834,40 @@ describe('createFlowsafeWorker question routes', () => {
     expect(transport).not.toHaveBeenCalled();
   });
 
+  it('authorizes an early submission against its question address and returns 202', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const pending = {
+      workflowId: 'wf',
+      runId: 'question-run',
+      questionId: 'confirm',
+      state: 'not-open',
+    };
+    transport.mockResolvedValueOnce(Response.json(pending, { status: 202 }));
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const body = {
+      answers: { confirm: true },
+      idempotencyKey: 'answer-1',
+      early: true,
+    };
+    const response = await worker.fetch(
+      answerRequest('tok-ada', body),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toEqual(pending);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(pending, {
+      kind: 'human',
+      id: 'ada',
+      role: 'admin',
+    });
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'http://do/runs/wf/question-run/questions/confirm/answer',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(body) }),
+    );
+  });
+
   it('authorizes the named suspension when the same question has been re-asked', async () => {
     const { env, ctx, transport } = await questionEnv();
     const answered: QuestionRecord = { ...question, state: 'answered' };

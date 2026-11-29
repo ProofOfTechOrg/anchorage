@@ -13,6 +13,11 @@
 // per-suspension deadlines of this run (suspension-deadline.ts); the duties
 // share one wake, armed at the earliest due time.
 
+import { AnswersInvalidError } from '../answer-schema.js';
+import type {
+  ApprovalAuditEvent,
+  ApprovalAuditSink,
+} from '../approval-api/contract.js';
 import {
   decodeExecutionPrincipal,
   type ExecutionPrincipal,
@@ -58,8 +63,11 @@ import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal
 import { ownDataCopy } from './own-data-copy.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
+  type AuthorizeAnswer,
   answerQuestion,
   currentQuestions,
+  deleteEarlyAnswer,
+  expireQuestion,
   getQuestion,
   isQuestionFingerprint,
   isQuestionId,
@@ -67,9 +75,14 @@ import {
   openQuestion,
   QUESTION_ANSWER_RESUME_KEY,
   type QuestionAnswerResumeData,
+  type QuestionFingerprint,
   QuestionNotOpenError,
+  type QuestionRecord,
+  readEarlyAnswer,
+  retainEarlyAnswer,
   sameQuestionSuspension,
   supersedeOpenQuestions,
+  supersedeQuestion,
 } from './questions.js';
 import {
   RemoteStepSettlementFencedError,
@@ -98,6 +111,7 @@ import {
   RunAlreadyExistsError,
   type RunLifecycleCas,
   type RunLifecycleTransitionResult,
+  RunNotSuspendedError,
   RunnerRuntime,
   RunStateUnreadableError,
   type RunSummary,
@@ -166,6 +180,10 @@ export interface DurableObjectRunOwnershipStore {
 export interface DurableObjectRunLifecycleHooks {
   /** Write question notification intents when the host has a human notification drain. */
   humanNotifications?: boolean;
+  /** Recheck an early answer against its recorded question before applying it. */
+  authorizeAnswer?: AuthorizeAnswer;
+  /** Receive denied early-answer events. */
+  audit?: ApprovalAuditSink;
   abandonApprovals(
     workflowId: string,
     runId: string,
@@ -250,6 +268,7 @@ const SUSPENSION_DEADLINE_ARM_FLOOR_MS = 1_000;
 // isolate that dies mid-step, which is how the next wake learns that a run
 // left `running` has nothing driving it.
 const RUN_LEG_KEY = 'flowsafe:run-leg:v1';
+const QUESTION_RECOVERY_KEY = 'flowsafe:question-recovery:v1';
 // Far past the 15 minutes a pending operation keeps a Durable Object running
 // without a connected client. A leg frame this old belongs to an invocation
 // that ended without settling the leg's promise — which still holds this
@@ -262,6 +281,10 @@ const RUN_LEG_MAX_AGE_MS = 7_200_000;
 const RUN_LEG_UNSETTLED_LIMIT_MS = SUSPENSION_DEADLINE_UNREADABLE_LIMIT_MS;
 
 type RunLegTrigger = 'start' | 'resume' | 'deadline';
+
+class QuestionResumeUnresolvedError extends DoStatusError {
+  readonly status = 503;
+}
 
 interface RunLegMarker {
   version: 1;
@@ -658,60 +681,276 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (isTerminalRunStatus(summary.status)) {
       await supersedeOpenQuestions(db, workflowId, summary.runId);
     }
-    let checkedFence = false;
     for (const question of questions) {
-      const existing = await getQuestion(
+      let existing = await getQuestion(
         db,
         workflowId,
         summary.runId,
         question.questionId,
+        question,
       );
-      if (existing && sameQuestionSuspension(existing, question)) continue;
-      if (!checkedFence) {
+      if (!existing) {
         await this.#ensureRuntime().assertExistingRunAllowed(
           workflowId,
           summary.runId,
         );
-        checkedFence = true;
+        await openQuestion(
+          db,
+          question,
+          this.runLifecycle(this.env)?.humanNotifications,
+        );
+        existing = await getQuestion(
+          db,
+          workflowId,
+          summary.runId,
+          question.questionId,
+          question,
+        );
       }
-      await openQuestion(
-        db,
-        question,
-        this.runLifecycle(this.env)?.humanNotifications,
-      );
+      if (existing) await this.#applyEarlyAnswer(db, existing);
+    }
+  }
+
+  async #armQuestionRecovery(workflowId: string, runId: string): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage) return;
+    await this.#armNextAlarm(Date.now() + RUN_OWNER_RECOVERY_DELAY_MS);
+    await storage.put(QUESTION_RECOVERY_KEY, { workflowId, runId });
+  }
+
+  async #applyEarlyAnswer(
+    db: ApprovalDatabase,
+    question: QuestionRecord,
+  ): Promise<void> {
+    const early = await readEarlyAnswer(db, question);
+    if (!early) return;
+    if (question.state !== 'open') {
+      await deleteEarlyAnswer(db, question);
+      return;
+    }
+    const { workflowId, runId, questionId } = question;
+    await this.#ensureRuntime().assertExistingRunAllowed(workflowId, runId);
+    await this.#armQuestionRecovery(workflowId, runId);
+    const hooks = this.runLifecycle(this.env);
+    const allowed = await hooks?.authorizeAnswer?.(question, early.principal);
+    let fieldIds: string[] = [];
+    if (allowed === true) {
+      try {
+        await answerQuestion(
+          db,
+          question,
+          early.principal,
+          early.answers,
+          early.idempotencyKey,
+        );
+        await deleteEarlyAnswer(db, question);
+        return;
+      } catch (error) {
+        if (!(error instanceof AnswersInvalidError)) throw error;
+        fieldIds = error.fieldIds;
+      }
+    }
+    await deleteEarlyAnswer(db, question);
+    const event: ApprovalAuditEvent = {
+      action: 'question.early-answer',
+      actor:
+        early.principal.kind === 'human'
+          ? { id: early.principal.id, role: early.principal.role }
+          : null,
+      resource: `question:${workflowId}:${runId}:${questionId}`,
+      decision: 'denied',
+      reason: allowed === true ? 'invalid answers' : 'forbidden',
+      detail: { fieldIds },
+    };
+    try {
+      if (hooks?.audit) {
+        Promise.resolve(hooks.audit(event)).catch((error: unknown) => {
+          console.error('early question answer audit failed', error);
+        });
+      } else {
+        console.log(JSON.stringify({ type: 'audit', ...event }));
+      }
+    } catch (error) {
+      console.error('early question answer audit failed', error);
     }
   }
 
   async #reconcileQuestionsOnRead(
     workflowId: string,
     summary: RunSummary,
-  ): Promise<void> {
+  ): Promise<RunSummary> {
     const questions = currentQuestions(workflowId, summary);
-    if (questions.length === 0) return;
+    if (questions.length === 0) return summary;
     const db = this.#questionDatabase();
     if (db) {
-      const present = await Promise.all(
+      const settled = await Promise.all(
         questions.map(async (question) => {
           const existing = await getQuestion(
             db,
             workflowId,
             summary.runId,
             question.questionId,
+            question,
           );
           return (
-            existing !== null && sameQuestionSuspension(existing, question)
+            existing !== null &&
+            existing.state !== 'answered' &&
+            (existing.state !== 'open' ||
+              !(await readEarlyAnswer(db, question)))
           );
         }),
       );
-      if (present.every(Boolean)) return;
+      if (settled.every(Boolean)) return summary;
     }
-    await this.#withOperationLock(async () => {
-      const current = await this.#ensureRuntime().authoritativeStatus(
+    return this.#withOperationLock(async () => {
+      const runtime = this.#ensureRuntime();
+      const current = await runtime.authoritativeStatus(
         workflowId,
         summary.runId,
       );
-      if (current) await this.#reconcileQuestions(workflowId, current);
+      if (!current) return summary;
+      try {
+        return await this.#recoverQuestionAnswers(
+          runtime,
+          workflowId,
+          current,
+          false,
+        );
+      } catch (error) {
+        console.error('question status reconciliation failed', error);
+        return current;
+      }
     });
+  }
+
+  async #recoverQuestionAnswers(
+    runtime: RunnerRuntime,
+    workflowId: string,
+    summary: RunSummary,
+    armed: boolean,
+  ): Promise<RunSummary> {
+    await this.#reconcileQuestions(workflowId, summary);
+    const db = this.#questionDatabase();
+    if (db) {
+      for (const question of currentQuestions(workflowId, summary)) {
+        const stored = await getQuestion(
+          db,
+          workflowId,
+          summary.runId,
+          question.questionId,
+          question,
+        );
+        if (stored?.state !== 'answered') continue;
+        await this.#armQuestionRecovery(workflowId, summary.runId);
+        const resumed = await this.#resumeQuestion(
+          runtime,
+          db,
+          stored,
+          summary,
+          armed,
+        );
+        return (
+          resumed ??
+          (await runtime.authoritativeStatus(workflowId, summary.runId)) ??
+          summary
+        );
+      }
+    }
+    await this.#clearQuestionRecovery();
+    return summary;
+  }
+
+  async #clearQuestionRecovery(): Promise<void> {
+    const storage = this.state?.storage;
+    if (storage && (await storage.get(QUESTION_RECOVERY_KEY)) !== undefined)
+      await storage.delete(QUESTION_RECOVERY_KEY);
+  }
+
+  async #resumeQuestion(
+    runtime: RunnerRuntime,
+    db: ApprovalDatabase,
+    question: QuestionRecord,
+    summary: RunSummary,
+    armed: boolean,
+  ): Promise<RunSummary | undefined> {
+    const { workflowId, runId, questionId, stepKey, suspendedAt, resumeCount } =
+      question;
+    const expired = question.state === 'expired';
+    let answer: QuestionAnswerResumeData[typeof QUESTION_ANSWER_RESUME_KEY];
+    let requestedBy: string;
+    let requestedByKind: ExecutionPrincipalKind;
+    if (expired) {
+      answer = { questionId, answered: false, reason: 'expired' };
+      requestedBy = summary.requestedBy ?? SUSPENSION_DEADLINE_PRINCIPAL_ID;
+      requestedByKind =
+        summary.requestedByKind ??
+        (summary.requestedBy === undefined ? 'system' : 'human');
+    } else {
+      const { answers, answeredBy } = question;
+      if (!answers || !answeredBy)
+        throw new Error('stored question answer has no answers');
+      answer = { questionId, answered: true, answers, answeredBy };
+      requestedBy = answeredBy.id;
+      requestedByKind = answeredBy.kind;
+    }
+    let resumed: RunSummary;
+    try {
+      resumed = await this.#withLeg(
+        workflowId,
+        runId,
+        expired ? 'deadline' : 'resume',
+        () =>
+          runtime.resume(workflowId, runId, {
+            // The storage key is the complete step id, which can contain dots.
+            step: [stepKey],
+            expectedSuspension: {
+              suspendedAt,
+              ...(resumeCount === 0 ? {} : { resumeCount }),
+            },
+            requestedBy,
+            requestedByKind,
+            resumeData: {
+              [QUESTION_ANSWER_RESUME_KEY]: answer,
+            } satisfies QuestionAnswerResumeData,
+          }),
+        armed,
+      );
+    } catch (error) {
+      if (error instanceof SuspensionChangedError) {
+        await supersedeQuestion(db, question);
+        return undefined;
+      }
+      if (error instanceof RunNotSuspendedError) return undefined;
+      throw error;
+    }
+    const remaining = currentQuestions(workflowId, resumed);
+    if (
+      remaining.some(
+        (entry) =>
+          entry.questionId === questionId &&
+          sameQuestionSuspension(entry, question),
+      )
+    ) {
+      throw new QuestionResumeUnresolvedError(
+        'question resume outcome is unresolved',
+      );
+    }
+    try {
+      if (remaining.length === 0) await this.#clearQuestionRecovery();
+      if (
+        await this.#reconcileSuspensionDeadlinesBestEffort(
+          workflowId,
+          runId,
+          resumed,
+        )
+      )
+        await this.#armNextAlarm();
+      this.#broadcastRunSummary(resumed);
+    } catch (error) {
+      console.error('question resume finalization failed', error);
+    }
+    await this.#reconcileApprovalsBestEffort(workflowId, runId, resumed);
+    return resumed;
   }
 
   async #answerQuestion(
@@ -727,16 +966,61 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       answers?: unknown;
       idempotencyKey?: unknown;
       expected?: unknown;
+      early?: unknown;
     }>(request);
     const idempotencyKey = body?.idempotencyKey;
-    const expected = body?.expected;
-    if (!isPathSafeId(idempotencyKey) || !isQuestionFingerprint(expected)) {
+    if (!isPathSafeId(idempotencyKey))
       throw new InvalidRunRequestError(
-        'question answer requires an idempotency key and suspension fingerprint',
+        'question answer requires an idempotency key',
       );
+    let expected: QuestionFingerprint;
+    const runtime = this.#ensureRuntime();
+    const early = body?.early === true;
+    if (early) {
+      if (body?.expected !== undefined)
+        throw new InvalidRunRequestError(
+          'early answers cannot name a suspension',
+        );
+      if (!this.runLifecycle(this.env)?.authorizeAnswer)
+        return json(
+          {
+            error: 'question answer authorization is not configured',
+            reason: { code: 'ANSWER_AUTHORIZATION_UNCONFIGURED' },
+          },
+          403,
+        );
+      // A running leg holds the operation lock until it suspends.
+      const summary = await runtime.authoritativeStatus(workflowId, runId);
+      if (!summary) throw new UnknownRunError(workflowId, runId);
+      if (isTerminalRunStatus(summary.status))
+        throw new QuestionNotOpenError('question is not open');
+      await runtime.assertExistingRunAllowed(workflowId, runId);
+      const current = currentQuestions(workflowId, summary).find(
+        (entry) => entry.questionId === questionId,
+      );
+      if (!current) {
+        const retained = await retainEarlyAnswer(
+          db,
+          { workflowId, runId, questionId },
+          principal,
+          body?.answers,
+          idempotencyKey,
+        );
+        return json(retained, 202);
+      }
+      if (await getQuestion(db, workflowId, runId, questionId))
+        throw new QuestionNotOpenError(
+          'question requires a suspension fingerprint',
+        );
+      expected = current;
+    } else {
+      if (!isQuestionFingerprint(body?.expected))
+        throw new InvalidRunRequestError(
+          'question answer requires a suspension fingerprint',
+        );
+      expected = body.expected;
     }
     return this.#withOperationLock(async () => {
-      const runtime = this.#ensureRuntime();
       const summary = await runtime.authoritativeStatus(workflowId, runId);
       if (!summary) throw new UnknownRunError(workflowId, runId);
       const isCurrent = currentQuestions(workflowId, summary).some(
@@ -744,31 +1028,32 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           entry.questionId === questionId &&
           sameQuestionSuspension(entry, expected),
       );
-      let question = await getQuestion(
+      if (isCurrent) {
+        await runtime.assertExistingRunAllowed(workflowId, runId);
+        await this.#reconcileQuestions(workflowId, summary);
+      }
+      const question = await getQuestion(
         db,
         workflowId,
         runId,
         questionId,
         expected,
       );
-      if (!question && isCurrent) {
-        await this.#reconcileQuestions(workflowId, summary);
-        question = await getQuestion(
-          db,
-          workflowId,
-          runId,
-          questionId,
-          expected,
-        );
-      }
       if (
         !question ||
         (question.state !== 'answered' &&
           (question.state !== 'open' || !isCurrent))
-      ) {
+      )
         throw new QuestionNotOpenError('question is not open');
-      }
-      if (isCurrent) await runtime.assertExistingRunAllowed(workflowId, runId);
+      if (
+        early &&
+        (await this.runLifecycle(this.env)?.authorizeAnswer?.(
+          question,
+          principal,
+        )) !== true
+      )
+        return json({ error: 'forbidden' }, 403);
+      if (isCurrent) await this.#armQuestionRecovery(workflowId, runId);
       const stored = await answerQuestion(
         db,
         question,
@@ -776,60 +1061,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         body?.answers,
         idempotencyKey,
       );
-      if (!isCurrent) return json(stored);
-      const { answers: accepted } = stored;
-      if (!accepted) throw new Error('stored question answer has no answers');
-      const resumed = await this.#withLeg(
-        workflowId,
-        runId,
-        'resume',
-        () =>
-          runtime.resume(workflowId, runId, {
-            // The snapshot indexes the step attempt by its complete id, which can contain dots.
-            step: [question.stepKey],
-            expectedSuspension: {
-              suspendedAt: question.suspendedAt,
-              ...(question.resumeCount === 0
-                ? {}
-                : { resumeCount: question.resumeCount }),
-            },
-            requestedBy: principal.id,
-            requestedByKind: principal.kind,
-            resumeData: {
-              [QUESTION_ANSWER_RESUME_KEY]: {
-                questionId,
-                answered: true,
-                answers: accepted,
-                answeredBy: { kind: principal.kind, id: principal.id },
-              },
-            } satisfies QuestionAnswerResumeData,
-          }),
-        false,
-      );
       if (
-        currentQuestions(workflowId, resumed).some(
-          (entry) =>
-            entry.questionId === questionId &&
-            sameQuestionSuspension(entry, expected),
-        )
-      ) {
-        return json({ error: 'question resume outcome is unresolved' }, 503);
-      }
-      if (
-        await this.#reconcileSuspensionDeadlinesBestEffort(
-          workflowId,
-          runId,
-          resumed,
-        )
-      ) {
-        try {
-          await this.#armNextAlarm();
-        } catch (error) {
-          console.error('question resume boundary re-arm failed', error);
-        }
-      }
-      await this.#reconcileApprovalsBestEffort(workflowId, runId, resumed);
-      this.#broadcastRunSummary(resumed);
+        isCurrent &&
+        !(await this.#resumeQuestion(runtime, db, stored, summary, false))
+      )
+        throw new SuspensionChangedError(workflowId, runId, question.stepKey);
       return json(stored);
     });
   }
@@ -1137,7 +1373,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const recoveryDue =
       recoveryDueAt ??
       ((await storage.get<unknown>(RUN_OWNER_RECOVERY_KEY)) !== undefined ||
-      (await storage.get<unknown>(RUN_LEG_KEY)) !== undefined
+      (await storage.get<unknown>(RUN_LEG_KEY)) !== undefined ||
+      (await storage.get<unknown>(QUESTION_RECOVERY_KEY)) !== undefined
         ? Date.now() + RUN_OWNER_RECOVERY_DELAY_MS
         : undefined);
     // `now` is sampled AFTER the awaited recovery-key read above. Hoisting it
@@ -1972,7 +2209,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     // the caller can then keep the watchdog instead of spending an abandonment
     // budget on an incident, and nothing AFTER this fence can masquerade as
     // one.
-    const summary = await this.#authoritativeStatusOrUnreadable(
+    let summary = await this.#authoritativeStatusOrUnreadable(
       runtime,
       workflowId,
       runId,
@@ -1992,8 +2229,52 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         `run '${runId}' of workflow '${workflowId}' read back absent or self-inconsistent`,
       );
     }
-    await this.#reconcileQuestions(workflowId, summary);
-    if (!this.#suspensionFenceMatches(summary, entry)) {
+    let matches = this.#suspensionFenceMatches(summary, entry);
+    if (
+      matches &&
+      suspensionKindsOf(summary, [])?.[entry.step] === 'question'
+    ) {
+      await this.#reconcileQuestions(workflowId, summary);
+      const question = currentQuestions(workflowId, summary).find(
+        (candidate) => candidate.stepKey === entry.step,
+      );
+      const db = this.#questionDatabase();
+      if (!question || !db)
+        throw new Error('deadline has no valid question record');
+      await runtime.assertExistingRunAllowed(workflowId, runId);
+      const settled = await expireQuestion(db, question);
+      if (settled?.state !== 'expired' && settled?.state !== 'answered')
+        throw new QuestionNotOpenError('question is not open');
+      if (!(await this.#resumeQuestion(runtime, db, settled, summary, true))) {
+        await this.#reconcileFromAuthoritativeStatus(stored);
+      }
+      return;
+    }
+    try {
+      const recovered = await this.#recoverQuestionAnswers(
+        runtime,
+        workflowId,
+        summary,
+        true,
+      );
+      if (recovered !== summary) return;
+    } catch (error) {
+      // A question recovery failure does not spend another step's deadline budget.
+      console.error(
+        'question recovery before suspension deadline failed',
+        error,
+      );
+      const current = await this.#authoritativeStatusOrUnreadable(
+        runtime,
+        workflowId,
+        runId,
+      );
+      if (!current || !isReadableRunSummary(current))
+        throw new RunStateUnreadableError(workflowId, runId);
+      summary = current;
+      matches = this.#suspensionFenceMatches(summary, entry);
+    }
+    if (!matches) {
       // A discarded deadline must be visible: this is the branch a real signal
       // reaches, and also the one a projection disagreement would reach.
       console.error(
@@ -2094,13 +2375,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
    * idFromName(`${workflowId}:${runId}`), PATH_SAFE_ID_PATTERN excludes ':'
    * from both ids, and stored ids are never asserted against it (a foreign
    * record's entries are simply dropped by the merge). A name that is present
-   * but does not split into two path-safe ids skips the step entirely — a
-   * record written from an unvalidated name would discard itself on read-back,
-   * and a foreign record must not steer a status read either. Without a name
-   * (Node stubs) the stored record supplies the ids; without either, the wake
-   * converges to no alarm and a deadline whose record was never written is
-   * lost. Production is safe from that last case because the exported topology
-   * (host-kit/do-run-topology.ts) always addresses this object by idFromName.
+   * but does not split into two path-safe ids skips the step entirely. In
+   * Node stubs without a name, the deadline record or question recovery
+   * marker supplies the IDs.
    */
   async #reconcileFromAuthoritativeStatus(
     stored?: SuspensionDeadlineRecord | null,
@@ -2121,7 +2398,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       workflowId = stored.workflowId;
       runId = stored.runId;
     } else {
-      return;
+      const pending = await this.state?.storage?.get<{
+        workflowId: string;
+        runId: string;
+      }>(QUESTION_RECOVERY_KEY);
+      if (!isPathSafeId(pending?.workflowId) || !isPathSafeId(pending?.runId))
+        return;
+      ({ workflowId, runId } = pending);
     }
     // Built outside the wrap below on purpose: a runtime that cannot be BUILT
     // is a binding fault, not an unreadable run, and its throw belongs to the
@@ -2152,11 +2435,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       return;
     }
-    await this.#reconcileQuestions(workflowId, summary);
+    const recovered = await this.#recoverQuestionAnswers(
+      runtime,
+      workflowId,
+      summary,
+      true,
+    );
     await this.#reconcileSuspensionDeadlines(
       workflowId,
       runId,
-      summary,
+      recovered,
       stored,
     );
   }
@@ -2534,7 +2822,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             currentQuestions(workflowId, summary).length > 0
               ? await runtime.authoritativeStatus(workflowId, runId)
               : summary;
-          if (current) await this.#reconcileQuestions(workflowId, current);
+          if (!current) return;
+          await this.#reconcileQuestions(workflowId, current);
           await this.#clearLegMarker(frame.token);
         }
       } catch (error) {
@@ -3104,8 +3393,6 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           ...state.execution,
           ...identity,
         });
-        if (state.kind !== 'initial')
-          await this.#reconcileQuestionsOnRead(workflowId, state.summary);
         return json(
           state.kind === 'initial'
             ? { kind: 'initial', execution }
@@ -3114,15 +3401,18 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                 execution,
                 value: await this.#withSuspensionTimers(
                   workflowId,
-                  state.summary,
+                  await this.#reconcileQuestionsOnRead(
+                    workflowId,
+                    state.summary,
+                  ),
                 ),
               },
         );
       }
       const summary = await runtime.status(workflowId, runId);
       if (!summary) return json({ error: 'run not found' }, 404);
-      await this.#reconcileQuestionsOnRead(workflowId, summary);
-      return json(await this.#withSuspensionTimers(workflowId, summary));
+      const current = await this.#reconcileQuestionsOnRead(workflowId, summary);
+      return json(await this.#withSuspensionTimers(workflowId, current));
     }
     if (
       request.method === 'GET' &&
@@ -3137,10 +3427,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         workflowId,
         runId,
       );
-      if (summary) await this.#reconcileQuestionsOnRead(workflowId, summary);
       return summary === null
         ? new Response(null, { status: 204 })
-        : json(summary);
+        : json(await this.#reconcileQuestionsOnRead(workflowId, summary));
     }
     if (
       request.method === 'GET' &&
@@ -3153,11 +3442,17 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       return this.#withOperationLock(async () => {
         const runtime = this.#ensureRuntime();
         await this.#recoverPendingRunOwner();
-        const summary = await runtime.status(workflowId, runId);
+        let summary = await runtime.status(workflowId, runId);
         if (!summary) return json({ error: 'run not found' }, 404);
         if (currentQuestions(workflowId, summary).length > 0) {
           const current = await runtime.authoritativeStatus(workflowId, runId);
-          if (current) await this.#reconcileQuestions(workflowId, current);
+          if (current)
+            summary = await this.#recoverQuestionAnswers(
+              runtime,
+              workflowId,
+              current,
+              false,
+            );
         }
         return json(await this.#withSuspensionTimers(workflowId, summary));
       });

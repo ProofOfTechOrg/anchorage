@@ -40,6 +40,7 @@ import {
 } from '../do-runner/index.js';
 import {
   type AuthorizeAnswer,
+  type EarlyQuestionAnswer,
   isQuestionFingerprint,
   isQuestionId,
   QUESTION_ANSWER_RESUME_KEY,
@@ -130,8 +131,8 @@ export interface RunRouterOptions {
   /**
    * Question records and the trusted run operation that applies an answer.
    * POST .../questions/:questionId/answer accepts `{ answers, idempotencyKey,
-   * suspension: { stepKey, suspendedAt, resumeCount } }`. Copy the suspension
-   * fields from the question record and reuse them when retrying the submission.
+   * suspension: { stepKey, suspendedAt, resumeCount } }` or `{ answers,
+   * idempotencyKey, early: true }` before the question opens.
    */
   questions?: {
     list(workflowId: string, runId: string): Promise<QuestionRecord[]>;
@@ -150,6 +151,12 @@ export interface RunRouterOptions {
       principal: ExecutionPrincipal,
       body: { answers: unknown; idempotencyKey: string },
     ): Promise<QuestionRecord>;
+    /** Retain an answer for a question that has yet to open. */
+    answerEarly?(
+      question: EarlyQuestionAnswer,
+      principal: ExecutionPrincipal,
+      body: { answers: unknown; idempotencyKey: string },
+    ): Promise<EarlyQuestionAnswer | QuestionRecord>;
   };
   authorizeAnswer?: AuthorizeAnswer;
   /** Optional for compatibility; when supplied, mounts POST .../terminate. */
@@ -858,7 +865,43 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
             typeof body !== 'object' ||
             !('answers' in body) ||
             !('idempotencyKey' in body) ||
-            !isPathSafeId(body.idempotencyKey) ||
+            !isPathSafeId(body.idempotencyKey)
+          ) {
+            throw new RunRouteError(
+              400,
+              'question answer requires answers and a path-safe idempotency key',
+            );
+          }
+          assertRunInputDepth('answers', body.answers);
+          if ('early' in body && body.early === true) {
+            if ('suspension' in body)
+              throw new RunRouteError(
+                400,
+                'early answers cannot name a suspension',
+              );
+            const address: EarlyQuestionAnswer = {
+              workflowId,
+              runId,
+              questionId,
+              state: 'not-open',
+            };
+            if (
+              (await options.authorizeAnswer(address, context.principal)) !==
+              true
+            )
+              throw new RunRouteError(403, 'forbidden');
+            if (!options.questions.answerEarly)
+              throw new RunRouteError(409, 'early answers are unavailable', {
+                code: 'QUESTION_NOT_OPEN',
+              });
+            const result = await options.questions.answerEarly(
+              address,
+              context.principal,
+              { answers: body.answers, idempotencyKey: body.idempotencyKey },
+            );
+            return json(result, result.state === 'not-open' ? 202 : 200);
+          }
+          if (
             !('suspension' in body) ||
             !isQuestionFingerprint(body.suspension)
           ) {
@@ -867,7 +910,6 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
               'question answer requires answers, a path-safe idempotency key, and a suspension fingerprint',
             );
           }
-          assertRunInputDepth('answers', body.answers);
           const question = await options.questions.get(
             workflowId,
             runId,

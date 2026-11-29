@@ -11655,7 +11655,7 @@ describe('DurableObjectRunner cooperative pause', () => {
 });
 
 describe('DurableObjectRunner interrupted legs', () => {
-  async function questionWriteInterrupted() {
+  async function questionWriteInterrupted({ reask = false } = {}) {
     const storage = testStorage();
     const journal = durableKeyValueStorageFixture();
     const env = {
@@ -11666,6 +11666,7 @@ describe('DurableObjectRunner interrupted legs', () => {
       },
     };
     const db = testDatabase(storage) as unknown as ApprovalDatabase;
+    const resumed = vi.fn();
     const makeRuntime = () => {
       const app = init(
         { storage },
@@ -11686,8 +11687,8 @@ describe('DurableObjectRunner interrupted legs', () => {
             suspendSchema: z.record(z.string(), z.unknown()),
             resumeSchema: z.record(z.string(), z.unknown()),
             execute: async ({ resumeData, suspend }) => {
-              if (!resumeData)
-                return suspend(
+              const ask = () =>
+                suspend(
                   questionSuspendPayload({
                     questionId: 'confirm',
                     schema: {
@@ -11703,12 +11704,15 @@ describe('DurableObjectRunner interrupted legs', () => {
                     },
                   }),
                 );
+              if (!resumeData) return ask();
               if (!isQuestionAnswerResumeData(resumeData))
                 throw new Error('missing answer');
+              const answer = resumeData[QUESTION_ANSWER_RESUME_KEY];
+              if (!answer.answered) return { confirmed: false };
+              resumed(answer.answers);
+              if (reask && answer.answers.confirm === false) return ask();
               return {
-                confirmed:
-                  resumeData[QUESTION_ANSWER_RESUME_KEY].answers.confirm ===
-                  true,
+                confirmed: answer.answers.confirm === true,
               };
             },
           }),
@@ -11742,7 +11746,9 @@ describe('DurableObjectRunner interrupted legs', () => {
     expect(journal.values.has('flowsafe:run-leg:v1')).toBe(true);
     await db.prepare('DROP TRIGGER interrupt_question_write').run();
     const runtime = makeRuntime();
-    const evicted = new TestRunner(journal.state, { ...env, runtime });
+    const freshRunner = (freshRuntime: RunnerRuntime) =>
+      new TestRunner(journal.state, { ...env, runtime: freshRuntime });
+    const evicted = freshRunner(runtime);
     const topology = createDoRunTopology(
       {
         idFromName: (name) => name,
@@ -11753,7 +11759,16 @@ describe('DurableObjectRunner interrupted legs', () => {
       },
       TEST_DEPLOYMENT_IDENTITY_SECRET,
     );
-    return { db, evicted, journal, runtime, topology };
+    return {
+      db,
+      evicted,
+      freshRunner,
+      journal,
+      makeRuntime,
+      resumed,
+      runtime,
+      topology,
+    };
   }
 
   it('opens a missing question and its notification on the wake before clearing the stranded leg', async () => {
@@ -11812,6 +11827,101 @@ describe('DurableObjectRunner interrupted legs', () => {
       status: 'success',
       result: { confirmed: true },
     });
+  });
+
+  it('resumes a persisted answer once when a fresh run object wakes', async () => {
+    const {
+      evicted,
+      freshRunner,
+      journal,
+      makeRuntime,
+      resumed,
+      runtime,
+      topology,
+    } = await questionWriteInterrupted();
+    await evicted.alarm();
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+    );
+    if (!question) throw new Error('question was not opened');
+    vi.spyOn(runtime, 'resume').mockRejectedValueOnce(
+      new Error('resume interrupted'),
+    );
+    await expect(
+      topology.questions.answer(question, OWNER_PRINCIPAL, {
+        answers: { confirm: true },
+        idempotencyKey: 'confirm-1',
+      }),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(await journal.storage.getAlarm?.()).not.toBeNull();
+
+    const fresh = makeRuntime();
+    const recovered = freshRunner(fresh);
+    await recovered.alarm();
+    await recovered.alarm();
+    expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: true });
+    await expect(
+      fresh.status('question-workflow', 'run-question'),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { confirmed: true },
+    });
+  });
+
+  it('supersedes a stored answer when the resume fence finds a newer question suspension', async () => {
+    const { evicted, resumed, runtime, topology } =
+      await questionWriteInterrupted({ reask: true });
+    await evicted.alarm();
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+    );
+    if (!question) throw new Error('question was not opened');
+    const resume = runtime.resume.bind(runtime);
+    vi.spyOn(runtime, 'resume').mockImplementationOnce(
+      async (workflowId, runId, options) => {
+        await resume(workflowId, runId, {
+          ...options,
+          resumeData: {
+            [QUESTION_ANSWER_RESUME_KEY]: {
+              questionId: 'confirm',
+              answered: true,
+              answers: { confirm: false },
+              answeredBy: {
+                id: OWNER_PRINCIPAL.id,
+                kind: OWNER_PRINCIPAL.kind,
+              },
+            },
+          },
+        });
+        return resume(workflowId, runId, options);
+      },
+    );
+    await expect(
+      topology.questions.answer(question, OWNER_PRINCIPAL, {
+        answers: { confirm: true },
+        idempotencyKey: 'confirm-1',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'SUSPENSION_CHANGED' },
+    });
+    await evicted.alarm();
+    expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: false });
+    await expect(
+      topology.questions.get(
+        'question-workflow',
+        'run-question',
+        'confirm',
+        question,
+      ),
+    ).resolves.toMatchObject({ state: 'superseded', resumeCount: 0 });
+    await expect(
+      topology.questions.get('question-workflow', 'run-question', 'confirm'),
+    ).resolves.toMatchObject({ state: 'open', resumeCount: 1 });
   });
 
   it('settles a start whose leg died mid-step as failed INTERRUPTED on the next wake', async () => {
