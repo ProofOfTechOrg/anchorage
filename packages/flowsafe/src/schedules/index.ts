@@ -17,6 +17,19 @@ export {
   type ScheduleRouterOptions,
 } from './router.js';
 export {
+  type FlowsafeSchedule,
+  type FlowsafeScheduleUpdate,
+  SCHEDULE_ADMISSION_MAX_RETRIES,
+  SCHEDULE_AT_MAX_HORIZON_MS,
+  SCHEDULE_CATCH_UP_MAX_MISSED,
+  SCHEDULE_CATCH_UP_MAX_WINDOW_MS,
+  SCHEDULE_JITTER_MAX_MS,
+  type ScheduleCatchUp,
+  type ScheduleExtensions,
+  type ScheduleOrigin,
+  type ScheduleOverlapPolicy,
+} from './schedule-extensions.js';
+export {
   D1SchedulesStorage,
   parseScheduleAgentDispatchReceipt,
   type Schedule,
@@ -25,6 +38,8 @@ export {
   type ScheduleAgentDispatchState,
   type ScheduleDatabase,
   type ScheduleFireClaim,
+  type ScheduleFireHold,
+  type ScheduleFireSkip,
   type ScheduleStatement,
   type ScheduleTrigger,
 } from './schedules-d1.js';
