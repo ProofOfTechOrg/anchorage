@@ -241,6 +241,13 @@ export class ChildRunLedger {
     ]);
   }
 
+  listStarting(parent: ChildRunParentAddress): Promise<ChildRunLedgerEntry[]> {
+    return this.#select(`${PARENT_MATCH} AND state = 'starting'`, [
+      parent.parentWorkflowId,
+      parent.parentRunId,
+    ]);
+  }
+
   async countAccepted(parent: ChildRunParentAddress): Promise<number> {
     await this.initialize();
     const { results } = await this.#db
@@ -250,7 +257,7 @@ export class ChildRunLedger {
       )
       .bind(parent.parentWorkflowId, parent.parentRunId)
       .all<{ count: number }>();
-    return results[0].count;
+    return results[0]?.count ?? 0;
   }
 
   async #select(
@@ -276,6 +283,16 @@ export class ChildRunLedger {
       [now],
       "state = 'starting'",
     );
+  }
+
+  resolveStarting(
+    childRunId: string,
+    state: 'admitted' | 'absent',
+    now = Date.now(),
+  ): Promise<boolean> {
+    return state === 'admitted'
+      ? this.markStarted(childRunId, now)
+      : this.markRefused(childRunId, now, 'HOST_REFUSED');
   }
 
   markRefused(

@@ -1134,6 +1134,8 @@ export type StartRunOptions = {
   readonly onPreparedStartIdentity?: (
     execution: RunExecutionIdentity,
   ) => void | Promise<void>;
+  /** @internal Runs after durable admission, before entering the engine. */
+  readonly onAdmittedStartIdentity?: StartRunOptions['onPreparedStartIdentity'];
   /** @internal Terminal request received before the runtime registered the leg. */
   readonly pendingTerminal?: () => PendingStartTerminal | undefined;
   /** @internal Captured infrastructure authority; never request-context data. */
@@ -1330,6 +1332,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     child: rawChild,
     agentStart: rawAgentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard: rawGuard,
     startReservation: rawReservation,
@@ -1410,6 +1413,11 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   ) {
     throw new InvalidRunRequestError('onPreparedStartIdentity is malformed');
   }
+  if (
+    onAdmittedStartIdentity !== undefined &&
+    typeof onAdmittedStartIdentity !== 'function'
+  )
+    throw new InvalidRunRequestError('onAdmittedStartIdentity is malformed');
   if (pendingTerminal !== undefined && typeof pendingTerminal !== 'function')
     throw new InvalidRunRequestError('pendingTerminal is malformed');
   let runOwnerGuard: StartRunOptions['runOwnerGuard'];
@@ -1499,6 +1507,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     child,
     agentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard,
     startReservation,
@@ -2261,6 +2270,12 @@ export class RunnerRuntime {
                   active.lifecycle = intent;
                   requestContext.set(RUN_LIFECYCLE_CONTEXT_KEY, intent);
                 }
+                if (initial && options.onAdmittedStartIdentity)
+                  await Reflect.apply(
+                    options.onAdmittedStartIdentity,
+                    undefined,
+                    [capturedExecution],
+                  );
                 active.run = run;
                 engineEntered = true;
                 // Mastra's WorkflowResult omits the engine's 'canceled' status.
@@ -4663,7 +4678,27 @@ export class RunnerRuntime {
       resumeCounts: [...nextCounts],
     };
     const storedLifecycle = lifecycleFromRequestContext(state.requestContext);
-    const replacementDeadline = relativeDeadline(deadlineMs);
+    const lineage = parseRunLineage(
+      state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY],
+    );
+    let replacementDeadline = relativeDeadline(deadlineMs);
+    if (replacementDeadline !== undefined && lineage) {
+      const parent = await this.authoritativeStartState(
+        lineage.parentWorkflowId,
+        lineage.parentRunId,
+        { includeLegacy: true },
+      );
+      if (!parent)
+        throw new UnknownRunError(
+          lineage.parentWorkflowId,
+          lineage.parentRunId,
+        );
+      const parentDeadline = lifecycleFromRequestContext(
+        parent.snapshot.requestContext,
+      )?.deadlineAt;
+      if (parentDeadline !== undefined)
+        replacementDeadline = Math.min(replacementDeadline, parentDeadline);
+    }
     const replacementOperations =
       canonicalEconomicOperations(economicOperations);
     const lifecycle: RunLifecycleState | undefined =
@@ -4684,7 +4719,7 @@ export class RunnerRuntime {
       provenance,
       undefined,
       lifecycle,
-      parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
+      lineage,
     );
     return {
       nextCounts,

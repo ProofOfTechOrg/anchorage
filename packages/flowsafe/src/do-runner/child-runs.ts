@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { ExecutionPrincipal } from '../approval-api/principal.js';
+import { DURABLE_AGENTIC_LOOP_WORKFLOW_ID } from '../durable-agent-workflow-id.js';
 import { DoStatusError } from './do-status-error.js';
+import { RunStartPendingError } from './execution-admission.js';
 import { assertNoReservedExecutionContext } from './execution-context.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
@@ -35,8 +38,35 @@ export interface ChildRunStartDispatch {
 }
 
 export interface ChildRunTopology {
-  startChild(input: ChildRunStartDispatch): Promise<RunSummary>;
+  startChild(input: ChildRunStartDispatch): Promise<void>;
+  startPrincipal(
+    workflowId: string,
+    runId: string,
+  ): Promise<{ readonly principal: ExecutionPrincipal } | undefined>;
+  /** Resolve the shared ledger reservation on the object that admits the child. */
+  resolveChildStart(workflowId: string, runId: string): Promise<void>;
   status(workflowId: string, runId: string): Promise<RunSummary | undefined>;
+}
+
+/** @internal */
+export const CHILD_RUN_CALL_TIMEOUT_MS = 25_000;
+
+/** @internal The call may still complete on the receiving object. */
+export async function withinChildRunCall<T>(call: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new RunStartPendingError()),
+          CHILD_RUN_CALL_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface ChildRuns {
@@ -120,6 +150,8 @@ export function childRuns(): ChildRuns {
 export function assertChildRunKey(key: unknown): asserts key is string {
   if (typeof key !== 'string' || key.length === 0)
     throw new InvalidRunRequestError('child run key must be a nonempty string');
+  if (key.length > 128 || encoder.encode(key).length > 128)
+    throw new ChildRunRefusedError('HOST_REFUSED');
 }
 
 function jsonCopy(value: unknown): unknown {
@@ -148,6 +180,8 @@ export function captureChildRunStart(
     request;
   if (!isPathSafeId(workflowId))
     throw new InvalidRunRequestError('child workflowId must be URL-path-safe');
+  if (workflowId === DURABLE_AGENTIC_LOOP_WORKFLOW_ID)
+    throw new ChildRunRefusedError('HOST_REFUSED');
   assertChildRunKey(key);
   if (version !== undefined && typeof version !== 'string')
     throw new InvalidRunRequestError('child workflow version must be a string');
@@ -232,11 +266,11 @@ export async function deriveChildRunId(
     'SHA-256',
     encoder.encode(JSON.stringify([parentWorkflowId, parentRunId, key])),
   );
-  const bytes = new Uint8Array(digest);
+  const bytes = new DataView(digest);
   let id = 'c';
   for (let bit = 0; bit < 26 * 5; bit += 5) {
     const offset = Math.floor(bit / 8);
-    const pair = (bytes[offset] << 8) | bytes[offset + 1];
+    const pair = bytes.getUint16(offset);
     id += BASE32[(pair >> (11 - (bit % 8))) & 31];
   }
   return id;

@@ -21,9 +21,11 @@ import {
 import { STARTER_AGENT_META } from './agent.js';
 import { SYSTEM_PRINCIPAL_ID } from './config.js';
 import { executionFence, startIdempotency } from './storage.js';
+import { WORKFLOWS } from './workflows.js';
 
 export const starterRunnerLifecycleConfig = {
   systemPrincipalId: SYSTEM_PRINCIPAL_ID,
+  workflows: WORKFLOWS,
   buildResumeRun: (fallback, env) =>
     createAgentApprovalResumer({
       fallback,

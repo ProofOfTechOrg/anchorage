@@ -238,7 +238,7 @@ The reservation remains valid for its retention horizon. Once a spent reservatio
 
 ### Child runs
 
-A workflow step can use `childRuns().start()` from `@proofoftech/flowsafe/do-runner` to start another workflow in the same deployment. Use a stable key within the parent run. A retry with the same key and input returns the original child, including when Mastra runs the step again after a resume. Changing the input, workflow, or version for that key returns `CHILD_KEY_CONFLICT`. Include the iteration identifier in the key when a loop or `foreach` needs a separate child for each iteration.
+A workflow step can use `childRuns().start()` from `@proofoftech/flowsafe/do-runner` to start another workflow in the same deployment. Use a stable key of up to 128 UTF-8 bytes within the parent run. A retry with the same key and input returns the original child, including when Mastra runs the step again after a resume. Changing the input, workflow, or version for that key returns `CHILD_KEY_CONFLICT`. Include the iteration identifier in the key when a loop or `foreach` needs a separate child for each iteration.
 
 ```typescript
 const children = childRuns();
@@ -251,13 +251,13 @@ const { runId } = await children.start({
 const { status, result } = await children.result(`verify-${orderId}`);
 ```
 
-`start()` returns the child run ID and whether the key already had a reservation. The default topology waits for the child's first execution leg to finish or suspend. `result(key)` reads the child's current run summary and can retrieve its full persisted result.
+`start()` returns the child run ID and whether the key already had a reservation. The child runs its first leg on its own object after acknowledging admission. If the acknowledgement takes more than 25 seconds, the parent receives a start-pending error and keeps the reservation for resolution. `result(key)` reads the child's current run summary, including its full persisted result when available.
 
-Hosts using `createFlowsafeRunnerLifecycle()` get the Durable Object topology for the configured runner namespace. A custom runner can override `childRunTopology(env)`. Set `beforeStartChild` to return `false` for child starts the host disallows. The receiving object checks any supplied version pin against `workflowVersion` and refuses the start if the version is unavailable. Omitting the pin uses the registered workflow.
+Pass your Worker’s workflow catalog and `beforeStart` policy to `createFlowsafeRunnerLifecycle()`. It applies the public start gates to the parent's registered owner using the role in its verified start receipt. A parent without a matching receipt cannot start children. You can narrow access through `beforeStartChild`, which receives the parent run identity and owner principal. A custom runner can supply its own `childRunTopology(env)` and child start authorization. The receiving object checks any supplied version pin against `workflowVersion` and refuses an unavailable version. Omitting the pin uses the registered workflow.
 
 Configure the default limits of four levels below the root and sixteen children per parent through `init()`'s `childRuns` option. If you supply a custom ownership store, implement `reservedOwner` so a parent can start children while its first leg still holds an ownership reservation.
 
-The child inherits the parent's registered owner and the root's stored `runRequester`, if present. The host's `requestContextForRun` builds the child context for its own run ID and receives the parent in the start leg's `parent` field. You can pass application values in `requestContext`. Flowsafe refuses reserved keys and keeps the parent's context out of the child. When the parent has a deadline, the child uses the earlier of that deadline and its requested deadline. If you omit the child's deadline, it inherits the parent's.
+The child inherits the parent's registered owner and the root's stored `runRequester`, if present. The host's `requestContextForRun` builds the child context for its own run ID and receives the parent in the start leg's `parent` field. You can pass application values in `requestContext`. Flowsafe refuses reserved keys and keeps the parent's context out of the child. A child inherits the parent's deadline at start unless it requests a shorter one. When a child resume supplies `deadlineMs`, Flowsafe caps the replacement at the parent's current deadline. A resume that omits `deadlineMs` keeps the child's stored deadline.
 
 ## Durable state
 
