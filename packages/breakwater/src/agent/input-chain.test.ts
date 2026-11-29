@@ -2497,7 +2497,7 @@ describe('durable memory preparation', () => {
         requestContext: actorContext('viewer'),
         memory: THREAD,
       }),
-    ).toMatch(/role 'viewer'/);
+    ).toMatch(/^RBAC_ROLE_DENIED: /);
     expect(prompts).toEqual([]);
     expect(doEmbed.mock.calls.flatMap(([args]) => args.values)).not.toContain(
       deniedText,
