@@ -2484,7 +2484,7 @@ describe('createScheduleTick', () => {
     // #when the tick runs
     try {
       const result = await createScheduleTick({
-        store: forwardingStore(store, overrides(store)),
+        store: forwardingStore(store, overrides()),
         start: vi.fn(),
         ...(capped ? { runCap: () => false } : {}),
         ...(auditFails
