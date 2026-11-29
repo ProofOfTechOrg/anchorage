@@ -263,6 +263,7 @@ export const CONNECTOR_POLICIES_KEYS = {
   evaluators: true,
   idempotencyStore: true,
   rateLimitStore: true,
+  rateLimitStoreFailure: true,
   audit: true,
   fetch: true,
   credentialHeaders: true,

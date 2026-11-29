@@ -116,7 +116,7 @@ const result = await agent.generate('Summarize the account.', {
 });
 ```
 
-The handle exposes only unstructured `generate()` and `stream()`. Each call requires `requestContext` and may accept only `runId`, `memory`, and `abortSignal`. The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor, model, and structured-output overrides. It also rejects a configuration field that is neither one of its own options nor a Mastra `AgentConfig` field it keeps, so a misspelled option cannot reach Mastra unread.
+The handle exposes `generate()` and `stream()`. Each call requires `requestContext` and accepts optional `runId`, `memory`, and `abortSignal`. Opted-in agents also accept a schema on [structured calls](#structured-output). The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor and model overrides. It rejects unknown construction fields so misspelled options cannot reach Mastra unread.
 
 `allowedRoles` is an exact allowlist with no role hierarchy.
 
@@ -142,6 +142,18 @@ The input policies read the text Mastra renders into the model prompt from the c
 
 The `memory` call option takes only `thread`, a non-empty id or an object whose only field is that id, and `resource`, a non-empty string, and Mastra receives a frozen copy of them; set memory configuration and thread metadata on the agent's `Memory`.
 
+### Model providers and endpoint hosts
+
+Set `allowedProviders: ['openai']` to restrict provider IDs. Set `allowedModelHosts: ['api.openai.com']` to restrict endpoint hostnames. Set both to require both matches. An empty list refuses every model.
+
+Host entries are case-insensitive. Use a bare hostname to allow any port, or include a port such as `models.example:8443` to require it. Endpoint URLs require HTTPS, and WebSocket URLs require WSS.
+
+Breakwater checks configured model slots at construction and rechecks them with the currently registered gateways when a guarded call starts or prepares a durable run. A disallowed, dynamic, or unreadable slot raises a `TypeError` that names the slot. Breakwater inspects Mastra agents stored in application processor fields and refuses raw agents whose nested configuration it cannot inspect. It also refuses workflow steps that hide the processor.
+
+For host validation, use a routed model ID or a router config with a URL. Breakwater refuses SDK model objects when `allowedModelHosts` is set because their endpoint cannot be verified. With `allowedProviders` alone, the SDK model's provider ID is self-declared by its factory.
+
+Omit both lists to keep Mastra’s existing model resolution behavior. Processor code that makes its own network calls without a Mastra model is outside the allowlist checks. Keep network egress controls in place for redirects and requests that host code makes directly.
+
 ### Input asset origins
 
 `allowedInputAssetOrigins` lists the `http(s)` origins user file and image parts may name as network URLs, whoever fetches them. The input asset check runs after application input processors and before the policy engine on `generate()`, `stream()`, and the durable loop; it checks the call's input, memory-loaded thread history, and processor additions. It runs again before each model step on the message list as it stands, so signals Mastra drains into a running loop are checked before Mastra downloads their assets. On the durable loop, signals drained before the first model step join the prompt after that step's check and bypass it.
@@ -158,7 +170,26 @@ A resumed durable leg runs the check before each step, so a thread whose history
 
 ### Structured output
 
-Under the pinned Mastra version, parsed structured output bypasses the output-processor chain and reaches messages, persistence, and observability hooks before a wrapper could inspect it. Both guarded methods therefore reject `structuredOutput` before model execution. The factory also rejects object-only policies because no supported guarded invocation can expose their required channel. Structured-output support requires a future pre-persistence gate, not a post-generation wrapper.
+Set `structuredOutput: {}` when you construct a guarded agent, then pass `structuredOutput: { schema }` to `generate()` or `stream()`. Use a Zod 4 schema defined in trusted host code. Breakwater sends schema text directly to the provider without evaluating it against input policies. `generate()` returns the validated `object`, SHA-256 digests of the schema and object, and the number of repairs.
+
+Breakwater authorizes the call and evaluates the input before calling the model directly. Validation failures can trigger repairs. Each repair adds a message with issue paths and codes, then passes through the input policies. Breakwater evaluates the validated value on the `object` and `answer` channels before returning it or saving the exchange to an explicitly named memory thread. A refusal throws `GuardedStructuredOutputRefusedError`. Exhausted repairs throw `GuardedStructuredOutputInvalidError` with issue paths.
+
+When the provider reports token counts, `generate()` results and execution errors from either method include `usage` summed across attempts. The structured audit event records the schema digest and any reported token counts. It includes the object digest after policy approval.
+
+On `stream()`, await `object` for the approved value or read `fullStream` for one `object-result` event followed by `finish`. Both wait for any requested memory save. Once you have the stream, an execution failure rejects `object` and emits one coded `error` event on `fullStream`. Await `usage` for token counts summed across attempts, or read them from the `finish` or `error` event when available.
+
+Use `abortSignal` to cancel the call. Cancelling `fullStream` stops event delivery while the model call continues and an approved result still triggers any requested memory save and the `allowed` audit event.
+
+| Construction option | Default | Ceiling |
+| --- | ---: | ---: |
+| `maxSchemaBytes` | 16,384 | 65,536 |
+| `maxSchemaDepth` | 8 | 16 |
+| `maxObjectBytes` | 65,536 | 1,048,576 |
+| `maxRepairs` | 1 | 3 |
+
+The limits count UTF-8 bytes and levels of the generated JSON Schema. The structured path accepts text-only messages and makes one model call per attempt. It runs without tools, memory recall, or a Mastra trace span. Use an AI SDK v5 or later model with native JSON response format support. A provider that ignores the response format may exhaust the repair budget.
+
+Opted-in agents publish host protocol version 2 and refuse application input or output processors at construction. Object-only policies require a structured call.
 
 ### Durable host input checks
 

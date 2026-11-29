@@ -21,6 +21,8 @@ export interface ConnectorInventoryRow {
   readonly declaresApproval: boolean;
   /** Whether execution uses an idempotency store. */
   readonly hasIdempotencyStore: boolean;
+  /** Present for an active D1-backed idempotency store. */
+  readonly knownDurableIdempotency?: true;
   readonly dryRun: boolean;
   readonly rateLimit: string | undefined;
   /** Whether the connector's audit logger has a configured external sink. */
@@ -45,6 +47,7 @@ export function registerConnectorInventory(
     | 'egressEnforcement'
     | 'requiresApproval'
     | 'hasIdempotencyStore'
+    | 'knownDurableIdempotency'
     | 'hasExternalAuditSink'
     | 'requiresIsolationScope'
   >,

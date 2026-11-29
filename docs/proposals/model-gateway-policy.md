@@ -1,22 +1,22 @@
 # Proposal: model gateway policy
 
-> Status: partially implemented. `createGuardedAgent()` ships the non-overridable guarded-agent boundary and `PolicyEngine` ships content inspection. Guarded structured output, provider allowlisting, D1 spend budgets, model-endpoint egress policy, schema-shape validation, and an Anchorage scoring gate remain design only. Supported behavior is documented in [Breakwater architecture](../breakwater-architecture.md) and [Policy engine](../policy-engine-design.md).
+> Status: partially implemented. `createGuardedAgent()` supports [construction-time provider and endpoint host allowlists](../../packages/breakwater/README.md#model-providers-and-endpoint-hosts). `PolicyEngine` ships content inspection. See [Breakwater architecture](../breakwater-architecture.md) and [Policy engine](../policy-engine-design.md).
 
 Mastra's `Agent` class handles model routing, provider normalization, and tool calling natively. This document covers the policy layer Anchorage adds on top of `Agent.generate()`.
 
-## Planned pre-gate policies
+## Model routing and planned budget checks
 
-| Policy | Description |
-|---|---|
-| Provider allowlist | Restrict which providers workflows can use |
-| Budget check | Per-workflow or per-team spend limits in D1 (extends Mastra's `CostGuardProcessor`, which caps cost per run/resource/thread) |
-| Network egress check | Verify target model endpoint is in allowlist |
+| Policy | Status | Description |
+|---|---|---|
+| Provider allowlist | Shipped | Restrict provider IDs in guarded-agent model configuration |
+| Endpoint host allowlist | Shipped | Restrict endpoint hostnames in guarded-agent model configuration |
+| Budget check | Planned | Per-workflow or per-team spend limits in D1 (extends Mastra's `CostGuardProcessor`, which caps cost per run/resource/thread) |
 
 ## Planned and partial post-gate policies
 
 | Policy | Status | Description |
 |---|---|---|
-| Output schema validation | Planned | Guarded `generate()` and `stream()` reject structured output because Mastra exposes parsed values before a wrapper gate can contain them; support requires a verified pre-persistence seam |
+| Output schema validation | Shipped | Guarded agents built with `structuredOutput` validate results against the supplied schema and evaluate them before saving or releasing them through `generate()` or `stream()` |
 | Content moderation | Partial | `PolicyEngine`, `piiSecrets()`, and `classifierPolicy()` ship; default prompt-injection and toxicity policies do not |
 | Quality scoring | Planned | Mastra construction-time scorers can pass through, but Anchorage adds no scoring policy or post-gate contract |
 
@@ -24,7 +24,7 @@ Mastra's `Agent` class handles model routing, provider normalization, and tool c
 
 The shipped guarded path uses Breakwater's `RBACMiddleware` and `PolicyEngine` as mandatory Mastra processors. `createGuardedAgent()` fixes the model, processors, execution limits, and tool choice at construction, then rejects per-call overrides that could remove those controls.
 
-No separate model-gateway export exists. The guarded handle does not implement the planned structured-output gate, provider allowlist, budget lookup, model-endpoint check, or scoring gate.
+For [guarded structured calls](../../packages/breakwater/README.md#structured-output), Breakwater calls the provider directly and runs its policies before releasing the validated value.
 
 ## Planned budget enforcement
 

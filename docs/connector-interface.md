@@ -316,6 +316,7 @@ Import `CONNECTOR_DECISIONS`, `isConnectorDecisionCode`, `connectorDecisionRetry
 | `PERMISSION_MISSING` | valid projection lacks one or more required identifiers | false |
 | `APPROVAL_GRANT_MISSING` | no valid matching structured approval grant, including stale/wrong/malformed grants | false |
 | `RATE_LIMIT_EXCEEDED` | increment succeeded and exhausted configured budget | true |
+| `RATE_LIMIT_STORE_BYPASSED` | allowed audit event when `'allow'` admits a call after a rate-limit increment throws or returns an invalid count | false |
 | `IDEMPOTENCY_KEY_MISSING` | manifest requires a nonempty key | false |
 | `IDEMPOTENCY_CONFLICT` | legacy or current atomic pending execution owns the same key | true |
 | `IDEMPOTENCY_LEGACY_AMBIGUOUS` | ambiguous legacy tuple needs external association | false |
@@ -331,7 +332,7 @@ Import `CONNECTOR_DECISIONS`, `isConnectorDecisionCode`, `connectorDecisionRetry
 | `BACKGROUND_EXECUTION_DENIED` | backgroundExecution evaluator rejects a write-class call whose arguments carry `_background`, whatever its value, and a call whose `sideEffect` is not a side-effect member; a call Mastra runs as a background task carries no `_background`, and the SDK refuses it with `BACKGROUND_TASK_DENIED` on a connector without the opt-in | false |
 | `EVALUATOR_DENIED` | custom/legacy evaluator denial without more specific metadata | false |
 | `EVALUATOR_FAILED` | tool evaluator throws or returns invalid new decision metadata | false |
-| `STORE_UNAVAILABLE` | pre-execution increment/get/inspect/reserve exception | true |
+| `STORE_UNAVAILABLE` | pre-execution idempotency `get`, `inspect`, or `reserve` exception, or rate-limit increment that throws or returns an invalid count under `'deny'` | true |
 | `STORE_COMMIT_FAILED` | post-success put failed; audit only, successful result still delivered | false |
 | `STORE_RELEASE_FAILED` | best-effort release failed; audit only, original failure remains primary | false |
 | `CONNECTOR_EXECUTION_FAILED` | existing generic execute-failure audit; arbitrary application exception still propagates unchanged | false |

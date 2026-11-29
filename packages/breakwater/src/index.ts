@@ -13,13 +13,16 @@
 // These are Mastra Processor implementations plus tool/workflow wrappers, not a custom runtime.
 
 export type {
+  BundledGuardedAgentConfig,
   GuardedAgentCallOptions,
   GuardedAgentConfig,
   GuardedAgentHandle,
   GuardedAgentHostProtocol,
+  GuardedAgentPolicyOptions,
   GuardedInputProcessor,
   GuardedOutputProcessor,
   GuardedToolChoice,
+  PolicyBundleActorResolver,
 } from './agent/index.js';
 export {
   assertAcceptedCallProviderOptions,
@@ -29,6 +32,17 @@ export {
   isGuardedAgentHandle,
   providerOptionsCarryContent,
 } from './agent/index.js';
+export type {
+  GuardedObjectOutput,
+  GuardedObjectStream,
+  GuardedObjectStreamPart,
+  GuardedObjectUsage,
+  GuardedStructuredOutputOptions,
+} from './agent/structured-output.js';
+export {
+  GuardedStructuredOutputInvalidError,
+  GuardedStructuredOutputRefusedError,
+} from './agent/structured-output.js';
 export type {
   AgentCliConnectorOptions,
   AgentCliDefinition,
@@ -72,6 +86,7 @@ export {
 } from './audit/index.js';
 export type {
   AtomicIdempotencyStore,
+  BundledConnectorConfig,
   Connector,
   ConnectorApprovalGrant,
   ConnectorApprovalGrantBase,
@@ -171,6 +186,24 @@ export {
   singleTenantConnectorPolicies,
   validateConnectorPosture,
 } from './connector-sdk/index.js';
+export type {
+  PolicyBundleAgentInput,
+  PolicyBundleConnectorInput,
+  PolicyBundleContentPolicy,
+  PolicyBundleImplementation,
+  PolicyBundleInput,
+  PolicyCoverageAgent,
+  PolicyCoverageAgentRow,
+  PolicyCoverageConnector,
+  PolicyCoverageConnectorRow,
+  PolicyCoverageOptions,
+  PolicyCoverageReport,
+} from './policy-bundle.js';
+export { compilePolicyBundle, policyCoverage } from './policy-bundle.js';
+export type {
+  PolicyBundle,
+  PolicyBundleMetadata,
+} from './policy-bundle-binding.js';
 export type {
   BackgroundExecutionOptions,
   ClassifierPolicyOptions,
