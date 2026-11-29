@@ -183,7 +183,7 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
 
     const start = async (runId: string, lifecycle?: RunLifecycleState) => {
       const run = await workflow.createRun({ runId });
-      const requestContext = new RequestContext(
+      const requestContext = new RequestContext<unknown>(
         lifecycle ? [[RUN_LIFECYCLE_CONTEXT_KEY, lifecycle]] : [],
       );
       const scope: Parameters<typeof withStoredRun>[0] = {
