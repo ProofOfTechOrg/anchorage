@@ -92,7 +92,7 @@ Retries of the same durable tool call reuse `toolCallId` and remain authorized. 
 
 Use the same principal ID in `onBehalfOf` that the host uses to authenticate the human as a reviewer. The field is immutable, and the HTTP create route rejects it.
 
-The cross-gate check reads the run's full approved and rejected history. A decision still counts if its resume returned `SUSPENSION_CHANGED` or a timeout advanced the run. Reviewers can decide parallel gates filed before either decision.
+The cross-gate check pages through the run's retained approvals and rejections. Approval retention can purge decided records while a long-running run is still active, removing those decisions from the check. A retained decision still counts if its resume returned `SUSPENSION_CHANGED` or a timeout advanced the run. Reviewers can decide parallel gates filed before either decision.
 
 The check skips rejections marked as superseded. Older rejected records without that marker count when the stored decider ID matches.
 

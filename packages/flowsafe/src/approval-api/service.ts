@@ -559,7 +559,10 @@ export class ApprovalService {
           `approval:${id}`,
           'denied',
           {
-            reason: 'self-approval: decider is the requester',
+            reason:
+              existing.onBehalfOf === authorized.id
+                ? 'self-approval: decider matches the on-behalf principal'
+                : 'self-approval: decider is the requester',
           },
         );
         throw new ApprovalAuthzError(
