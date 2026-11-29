@@ -13,6 +13,7 @@
 // These are Mastra Processor implementations plus tool/workflow wrappers, not a custom runtime.
 
 export type {
+  BundledGuardedAgentConfig,
   GuardedAgentCallOptions,
   GuardedAgentConfig,
   GuardedAgentHandle,
@@ -20,6 +21,7 @@ export type {
   GuardedInputProcessor,
   GuardedOutputProcessor,
   GuardedToolChoice,
+  PolicyBundleActorResolver,
 } from './agent/index.js';
 export {
   assertAcceptedCallProviderOptions,
@@ -72,6 +74,7 @@ export {
 } from './audit/index.js';
 export type {
   AtomicIdempotencyStore,
+  BundledConnectorConfig,
   Connector,
   ConnectorApprovalGrant,
   ConnectorApprovalGrantBase,
@@ -171,6 +174,24 @@ export {
   singleTenantConnectorPolicies,
   validateConnectorPosture,
 } from './connector-sdk/index.js';
+export type {
+  PolicyBundleAgentInput,
+  PolicyBundleConnectorInput,
+  PolicyBundleContentPolicy,
+  PolicyBundleImplementation,
+  PolicyBundleInput,
+  PolicyCoverageAgent,
+  PolicyCoverageAgentRow,
+  PolicyCoverageConnector,
+  PolicyCoverageConnectorRow,
+  PolicyCoverageOptions,
+  PolicyCoverageReport,
+} from './policy-bundle.js';
+export { compilePolicyBundle, policyCoverage } from './policy-bundle.js';
+export type {
+  PolicyBundle,
+  PolicyBundleMetadata,
+} from './policy-bundle-binding.js';
 export type {
   BackgroundExecutionOptions,
   ClassifierPolicyOptions,

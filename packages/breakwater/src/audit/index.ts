@@ -22,6 +22,7 @@ import {
   readNumberInRange,
   unknownFieldOf,
 } from '../host-input.js';
+import type { PolicyBundleMetadata } from '../policy-bundle-binding.js';
 import type { Actor } from '../rbac/actor.js';
 
 /** Request-context key for trusted agent and run correlation fields. */
@@ -206,6 +207,8 @@ export interface AuditEvent {
   decisionCode?: ConnectorDecisionCode | AgentDecisionCode;
   retryable?: boolean;
   policyKind?: ConnectorPolicyName;
+  /** Bundle applied at the boundary that recorded this decision. */
+  policyBundle?: PolicyBundleMetadata;
   /** Human-readable decision or failure reason. */
   reason?: string;
   /** Additional structured fields supplied by the emitting boundary. */
@@ -318,6 +321,23 @@ export class AuditLogger {
         console.warn('Breakwater: audit record failed');
       }
     }
+  }
+
+  /** @internal Stamp one boundary's events without changing a shared logger. */
+  static forPolicyBundle(
+    audit: AuditLogger,
+    policyBundle: PolicyBundleMetadata,
+  ): AuditLogger {
+    const record = audit.record.bind(audit);
+    const scoped = new AuditLogger({
+      onSinkError:
+        #onSinkError in audit && audit.#onSinkError
+          ? (error, event) =>
+              audit.#reportSinkError(error, { ...event, policyBundle })
+          : undefined,
+    });
+    scoped.record = (event) => record({ ...event, policyBundle });
+    return scoped;
   }
 
   /** Stamp, buffer, and optionally export an audit event. */

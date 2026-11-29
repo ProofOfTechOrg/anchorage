@@ -8,6 +8,45 @@ Breakwater policy runs at the boundary that has enough information to enforce it
 
 There is no YAML policy loader or standalone policy service. Applications construct typed evaluators in code.
 
+## Compile a versioned policy bundle
+
+Use `compilePolicyBundle()` to validate shared policy before constructing guarded agents and connectors. Give each bundle an ID, version, and issuance timestamp. Reuse the issuance timestamp when recompiling the same version.
+
+```typescript
+import { compilePolicyBundle } from '@proofoftech/breakwater';
+
+const policyBundle = await compilePolicyBundle({
+  id: 'support-policy',
+  version: '3',
+  issuedAt: new Date().toISOString(),
+  agents: [{
+    id: 'support',
+    allowedRoles: ['operator'],
+    maxSteps: 3,
+    toolChoice: 'none',
+    policies: [{ kind: 'deny-patterns', patterns: [/restricted/i] }],
+  }],
+  connectors: [{
+    id: 'lookup',
+    permissions: { sideEffect: 'read', egress: ['api.example.com'] },
+  }],
+});
+```
+
+Pass `policyBundle` to `createGuardedAgent()` or `createConnector()` with the matching ID. Compilation rejects duplicate IDs within a target list. Construction rejects missing entries or inline policy on a bound target.
+
+Supply the model and instructions at agent construction, and the schemas and execution functions at connector construction. Configure the audit logger at construction as well. Each emitted decision from either bound target includes `policyBundle: { id, version, hash }`.
+
+The bundle snapshots declarative inputs. Content evaluators keep their declaration order. Connector evaluators run after the network-egress evaluator in declaration order. Keep the previous compiled bundle available to construct targets with the earlier policy.
+
+Declare a supplied evaluator, classifier evaluator, `authorize` callback, `resolveActor` callback, connector base fetch, or store in `implementations`. Each entry pairs its actual function (the `evaluate` method for an evaluator) or store instance with a host-chosen `id` and `version`. Update that version when you change the implementation or its opaque configuration. The SHA-256 hash covers the declarative policy and these identities. It does not attest evaluator or store code. Verify the deployed code separately.
+
+### Inspect policy coverage
+
+Use `policyCoverage({ agents, connectors })` to report installed guardrails and deployment wiring. Supply entries as `{ agent }` and `{ connector }`. The report detects mandatory RBAC and content processors on guarded agents and reads approval, egress, idempotency, and scope requirements from connector inventory.
+
+Provide `routeAuthorization`, `isolationScopeMinter`, `durableIdempotencyStore` for custom stores, and `durableAuditSink` where you have verified those controls in the deployment. An external audit sink can receive events before durable delivery is in place. Use `validateConnectorPosture()` to enforce connector invariants in CI.
+
 ## Content policy
 
 `PolicyEngine` takes an ordered array of `PolicyEvaluator` values:

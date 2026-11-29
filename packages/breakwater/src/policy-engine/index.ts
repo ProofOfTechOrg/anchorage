@@ -928,6 +928,7 @@ function snapshotPolicies(
   caller: 'PolicyEngine' | 'createContentPolicyGate',
   policies: unknown,
   requireEntries = false,
+  declare?: (evaluate: PolicyEvaluator['evaluate']) => void,
 ): readonly SnapshottedPolicy[] {
   return readFrozenList<SnapshottedPolicy>(
     `${caller}: policies`,
@@ -940,6 +941,7 @@ function snapshotPolicies(
       const channels = policy.channels;
       const holdBackChars = policy.holdBackChars;
       const evaluator = policy.evaluate;
+      declare?.(evaluator);
       const evaluate = evaluator.bind(policy);
       const label = `${caller}: policy ${typeof name === 'string' ? `'${name}'` : index}`;
       return Object.freeze({
@@ -980,6 +982,20 @@ function snapshotPolicies(
     },
     requireEntries,
   );
+}
+
+/** @internal Pin a bundled evaluator before the asynchronous digest. */
+export function snapshotBundleEvaluator(
+  policy: PolicyEvaluator,
+  declare: (evaluate: PolicyEvaluator['evaluate']) => void,
+): PolicyEvaluator {
+  const [snapshot] = snapshotPolicies('PolicyEngine', [policy], false, declare);
+  if (!snapshot) throw new TypeError('compilePolicyBundle: missing evaluator');
+  const { evaluationErrorCode, ...evaluator } = snapshot;
+  if (evaluationErrorCode === 'POLICY_CLASSIFIER_FAILED_CLOSED') {
+    classifierEvaluators.add(evaluator.evaluate);
+  }
+  return Object.freeze(evaluator);
 }
 
 /**
