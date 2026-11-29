@@ -14,6 +14,7 @@ import {
 import { HUMAN_NOTIFICATION_INTENTS_TABLE } from '../approval-api/types.js';
 import { errorMessageOf, missingTableReadsEmpty } from './cause-chain.js';
 import type { D1DatabaseBinding } from './cf-types.js';
+import { CHILD_RUNS_TABLE } from './child-run-ledger.js';
 import {
   normalizeD1RunExecutionIdentity,
   normalizeStartExecutionIdentity,
@@ -164,6 +165,7 @@ const DEADLINE_LIVE_PLACEHOLDERS = DEADLINE_LIVE_STATUSES.map(() => '?').join(
 );
 const DEADLINE_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
 const UNREADABLE_DEADLINE_PAGE_SIZE = 10;
+const DEADLINE_TRANSITION_CONCURRENCY = 8;
 
 function deadlineCandidateSql(column: string): string {
   return `json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.deadlineAt') <= ?
@@ -472,27 +474,50 @@ export async function sweepExpiredRunDeadlines(
     await options.transition(candidate, now);
     processed += 1;
   };
-  for (const row of rows) {
-    const rowCursor = {
-      workflowId: row.workflow_name,
-      runId: row.run_id,
-      deadlineAt: row.deadline_at,
-    };
-    try {
-      await transition(row);
-    } catch (error) {
-      failures.push(
-        `${row.workflow_name}/${row.run_id}: ${errorMessageOf(error)}`,
-      );
+  const runPage = async <Row extends DeadlineRowKey>(
+    page: readonly Row[],
+    attempt: (row: Row) => Promise<void>,
+    advance: (row: Row) => Promise<void> | undefined,
+    cursorLabel: string,
+  ) => {
+    for (
+      let offset = 0;
+      offset < page.length;
+      offset += DEADLINE_TRANSITION_CONCURRENCY
+    ) {
+      const batch = page
+        .slice(offset, offset + DEADLINE_TRANSITION_CONCURRENCY)
+        .map((row) => ({
+          row,
+          failure: attempt(row).then(
+            () => undefined,
+            (error: unknown) => errorMessageOf(error),
+          ),
+        }));
+      // Advance in scan order so an interrupted pass cannot skip an unfinished row.
+      for (const { row, failure } of batch) {
+        const address = `${row.workflow_name}/${row.run_id}`;
+        const message = await failure;
+        if (message !== undefined) failures.push(`${address}: ${message}`);
+        try {
+          await advance(row);
+        } catch (error) {
+          failures.push(`${address}: ${cursorLabel} ${errorMessageOf(error)}`);
+        }
+      }
     }
-    try {
-      await options.advanceCursor?.(rowCursor);
-    } catch (error) {
-      failures.push(
-        `${row.workflow_name}/${row.run_id}: cursor ${errorMessageOf(error)}`,
-      );
-    }
-  }
+  };
+  await runPage(
+    rows,
+    transition,
+    (row) =>
+      options.advanceCursor?.({
+        workflowId: row.workflow_name,
+        runId: row.run_id,
+        deadlineAt: row.deadline_at,
+      }),
+    'cursor',
+  );
   const prefixKey = prefix.toLowerCase();
   const after = advanceUnreadableCursor
     ? unreadableCursor
@@ -508,21 +533,16 @@ export async function sweepExpiredRunDeadlines(
     );
   }
   let unreadableLifecycles = 0;
-  for (const row of unreadableRows) {
-    const address = `${row.workflow_name}/${row.run_id}`;
-    try {
+  await runPage(
+    unreadableRows,
+    async (row) => {
       const candidate = await unreadableDeadlineCandidate(db, row, now);
       if (candidate === null) unreadableLifecycles += 1;
       else if (candidate) await transition(candidate);
-    } catch (error) {
-      failures.push(`${address}: ${errorMessageOf(error)}`);
-    }
-    try {
-      await options.advanceUnreadableCursor?.(unreadableDeadlinePosition(row));
-    } catch (error) {
-      failures.push(`${address}: unreadable cursor ${errorMessageOf(error)}`);
-    }
-  }
+    },
+    (row) => advanceUnreadableCursor?.(unreadableDeadlinePosition(row)),
+    'unreadable cursor',
+  );
   if (!advanceUnreadableCursor) {
     const cursors = unreadableDeadlineCursors.get(db);
     // An overlapping sweep may already have advanced this scan.
@@ -576,6 +596,7 @@ export interface RunRetentionCursor {
   readonly startIdempotencyTable?: string;
   readonly snapshots?: RunRetentionScanPosition;
   readonly reservations?: RunRetentionScanPosition;
+  readonly childRuns?: RunRetentionScanPosition;
 }
 
 export interface PurgeExpiredRunsOptions {
@@ -609,6 +630,7 @@ export const RUN_TTL_FLOWSAFE_PURGE_TABLES: readonly string[] = [
   RESOURCE_OWNER_TABLE,
   START_IDEMPOTENCY_TABLE,
   QUESTIONS_TABLE,
+  CHILD_RUNS_TABLE,
 ];
 
 const RETENTION_SQL_BYTES = 90_000;
@@ -653,6 +675,7 @@ interface RetentionSchema {
   questions: boolean;
   questionNotifications: boolean;
   earlyAnswers: boolean;
+  childRuns: boolean;
   bindings: [string, string | null, string | null];
 }
 interface RetentionStatement {
@@ -707,12 +730,14 @@ export function parseRunRetentionCursor(
     startIdempotencyTable,
     snapshots,
     reservations,
+    childRuns,
   } = retentionRecord(value, [
     'version',
     'tablePrefix',
     'startIdempotencyTable',
     'snapshots',
     'reservations',
+    'childRuns',
   ]);
   if (version !== 1 || typeof tablePrefix !== 'string')
     throw new Error('run retention cursor is malformed');
@@ -738,6 +763,7 @@ export function parseRunRetentionCursor(
   };
   const snapshotPosition = capturePosition(snapshots);
   const reservationPosition = capturePosition(reservations);
+  const childRunPosition = capturePosition(childRuns);
   if (reservationPosition && table === undefined)
     throw new Error('reservation cursor requires a registry');
   return Object.freeze({
@@ -748,6 +774,7 @@ export function parseRunRetentionCursor(
     ...(reservationPosition === undefined
       ? {}
       : { reservations: reservationPosition }),
+    ...(childRunPosition === undefined ? {} : { childRuns: childRunPosition }),
   });
 }
 
@@ -855,12 +882,13 @@ async function observeRunRetentionSchema(
   const relatedTables = snapshotResultRows(
     await db
       .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?, ?)",
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?, ?, ?)",
       )
       .bind(
         QUESTIONS_TABLE,
         HUMAN_NOTIFICATION_INTENTS_TABLE,
         QUESTION_EARLY_ANSWERS_TABLE,
+        CHILD_RUNS_TABLE,
       )
       .all(),
   );
@@ -876,6 +904,7 @@ async function observeRunRetentionSchema(
     earlyAnswers: relatedTables.some(
       (row) => row.name === QUESTION_EARLY_ANSWERS_TABLE,
     ),
+    childRuns: relatedTables.some((row) => row.name === CHILD_RUNS_TABLE),
     bindings: [
       JSON.stringify(canonical),
       table ?? null,
@@ -1157,6 +1186,38 @@ function retentionMembership(
     selects = next;
   }
   return `${definitions.length > 0 ? `WITH ${definitions.join(', ')} ` : ''}${selects.join(' UNION ALL ')}`;
+}
+
+function retentionChildRunsGroup(
+  schema: RetentionSchema,
+  rowIds: readonly unknown[],
+): RetentionStatement[] {
+  const guard = retentionStatement(
+    `${RETENTION_SCHEMA_SQL} SELECT ok AS schema_ok FROM schema_ok`,
+    [...schema.bindings],
+  );
+  if (!schema.childRuns) return [guard];
+  const parentAbsent = schema.names
+    .map(
+      (name) =>
+        `AND NOT EXISTS (
+          SELECT 1 FROM "${name}" AS s
+          WHERE s.workflow_name COLLATE BINARY = c.parent_workflow_id
+            AND s.run_id COLLATE BINARY = c.parent_run_id
+        )`,
+    )
+    .join('\n');
+  return [
+    guard,
+    retentionStatement(
+      `${RETENTION_SCHEMA_SQL}
+      DELETE FROM ${CHILD_RUNS_TABLE} AS c WHERE (SELECT ok FROM schema_ok) = 1
+      AND c.rowid IN (SELECT value FROM json_each(?4))
+      AND c.state IN ('terminal', 'refused')
+      ${parentAbsent}`,
+      [...schema.bindings, retentionSelectorJson(rowIds)],
+    ),
+  ];
 }
 
 function retentionSnapshotGroup(
@@ -1609,7 +1670,7 @@ export async function purgeExpiredWorkflowRuns(
     }
   };
   const advance = async (
-    component: 'snapshots' | 'reservations',
+    component: 'snapshots' | 'reservations' | 'childRuns',
     position: RunRetentionScanPosition | undefined,
   ) => {
     const next = {
@@ -1917,6 +1978,29 @@ export async function purgeExpiredWorkflowRuns(
     }
     await advance('reservations', page.position);
   } else await advance('reservations', undefined);
+  if (schema.childRuns) {
+    const page = decodeRetentionPage(
+      await prepareRetentionStatement(
+        captured,
+        retentionPageStatement(
+          CHILD_RUNS_TABLE,
+          cursor?.childRuns,
+          limit,
+          's.state',
+        ),
+      ).all(),
+      cursor?.childRuns,
+      limit,
+    );
+    const settled = page.rows
+      .filter((row) => row.state === 'terminal' || row.state === 'refused')
+      .map((row) => row.rid);
+    if (settled.length > 0)
+      await execute(() => retentionChildRunsGroup(schema, settled));
+    await advance('childRuns', page.position);
+  } else if (cursor?.childRuns !== undefined) {
+    await advance('childRuns', undefined);
+  }
   if (failures.length > 0)
     throw new Error(
       `purgeExpiredWorkflowRuns: artifact deletion failed (${failures.join('; ')})`,

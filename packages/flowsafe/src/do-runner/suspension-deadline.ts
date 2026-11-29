@@ -23,7 +23,11 @@
 
 import { isPathSafeId } from './path-safe-id.js';
 import type { RunSummary } from './runtime.js';
-import { SUSPENSION_QUESTION_PAYLOAD_KEY } from './suspension-kinds.js';
+import {
+  childAwaitForStep,
+  SUSPENSION_QUESTION_PAYLOAD_KEY,
+  suspensionKindsOf,
+} from './suspension-kinds.js';
 
 /** Reserved key a step sets in its `suspend()` payload to arm a deadline. */
 export const SUSPENSION_DEADLINE_PAYLOAD_KEY = 'flowsafe.deadlineMs';
@@ -98,7 +102,7 @@ export interface SuspensionDeadlineEntry {
   /** Fence: the step's resume ordinal, normalized to 0 on a first suspension. */
   resumeCount: number;
   /**
-   * Failed timeout resumes so far; absent until the first failure. At the full
+   * Failed resumes so far; absent until the first failure. At the full
    * budget the entry is a TOMBSTONE: abandoned for the suspension it was armed
    * against, never selected and never armed again, and kept in the record only
    * so that suspension cannot re-derive itself a fresh budget.
@@ -109,6 +113,8 @@ export interface SuspensionDeadlineEntry {
    * tombstone carries none, because it is never retried.
    */
   nextAttemptAt?: number;
+  /** A child delivery or its failure settlement can retry before the deadline. */
+  childRetry?: 'resume' | 'settle';
   /**
    * Epoch milliseconds of the FIRST wake whose authoritative read did not
    * succeed, absent while reads are working. Such a wake charges nothing — an
@@ -215,7 +221,7 @@ function ambiguousSuspendedKeys(
 function storedEntry(value: unknown): SuspensionDeadlineEntry {
   const stored = record(value);
   if (!stored) throw new Error(MALFORMED);
-  const { attempts, nextAttemptAt, unreadableSince } = stored;
+  const { attempts, nextAttemptAt, childRetry, unreadableSince } = stored;
   // A ledger below the budget is still retrying and needs its floor; one AT the
   // budget is a tombstone, which is never selected again and so must carry no
   // floor. The two fields are otherwise one fact — a count with no floor would
@@ -236,6 +242,8 @@ function storedEntry(value: unknown): SuspensionDeadlineEntry {
         (attempts as number) > MAX_SUSPENSION_DEADLINE_ATTEMPTS)) ||
     (nextAttemptAt !== undefined) !== retrying ||
     (nextAttemptAt !== undefined && !nonNegativeInteger(nextAttemptAt)) ||
+    (childRetry !== undefined &&
+      (!retrying || (childRetry !== 'resume' && childRetry !== 'settle'))) ||
     // Unpaired with the ledger, unlike the floor above: it records how long
     // reads have been failing, which is independent of how many resumes have.
     (unreadableSince !== undefined && !nonNegativeInteger(unreadableSince))
@@ -251,6 +259,7 @@ function storedEntry(value: unknown): SuspensionDeadlineEntry {
     ...(nextAttemptAt === undefined
       ? {}
       : { nextAttemptAt: nextAttemptAt as number }),
+    ...(childRetry === undefined ? {} : { childRetry }),
     ...(unreadableSince === undefined
       ? {}
       : { unreadableSince: unreadableSince as number }),
@@ -406,6 +415,24 @@ export function suspensionDeadlinesOf(summary: RunSummary): {
   return { entries, rejected };
 }
 
+export function hasInvalidChildAwait(summary: RunSummary): boolean {
+  const steps = Object.entries(suspensionKindsOf(summary, []) ?? {})
+    .filter(([, kind]) => kind === 'children')
+    .map(([step]) => step);
+  if (steps.length === 0) return false;
+  const { entries } = suspensionDeadlinesOf(summary);
+  const payloads = record(summary.suspendPayload);
+  return steps.some(
+    (step) =>
+      !entries.some((entry) => entry.step === step) ||
+      childAwaitForStep(summary, step) === undefined ||
+      Object.hasOwn(
+        record(payloads?.[step]) ?? {},
+        SUSPENSION_QUESTION_PAYLOAD_KEY,
+      ),
+  );
+}
+
 /**
  * Reject a suspended summary without paths so reconciliation cannot erase
  * durable wake state from a suspension it cannot reconstruct. This also
@@ -475,9 +502,11 @@ function sameSuspension(
   );
 }
 
-/** When an entry needs its wake: the deadline, or the retry floor past it. */
+/** When an entry needs its wake, including child retries before the deadline. */
 function dueAt(entry: SuspensionDeadlineEntry): number {
-  return Math.max(entry.deadlineAt, entry.nextAttemptAt ?? 0);
+  return entry.childRetry !== undefined && entry.nextAttemptAt !== undefined
+    ? entry.nextAttemptAt
+    : Math.max(entry.deadlineAt, entry.nextAttemptAt ?? 0);
 }
 
 /** Earliest wake the record needs, honouring a retry floor over a due entry. */
@@ -625,6 +654,9 @@ export function mergeSuspensionDeadlines(
           ...(carried.nextAttemptAt === undefined
             ? {}
             : { nextAttemptAt: carried.nextAttemptAt }),
+          ...(carried.childRetry === undefined
+            ? {}
+            : { childRetry: carried.childRetry }),
         };
   });
 }

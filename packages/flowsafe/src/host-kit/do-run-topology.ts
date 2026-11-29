@@ -18,6 +18,12 @@ import {
   expectedSuspensionFor,
 } from '../approval-api/index.js';
 import {
+  ChildRunRefusedError,
+  type ChildRunTopology,
+  isChildRunRefusalCode,
+} from '../do-runner/child-runs.js';
+import { codedReason } from '../do-runner/do-status-error.js';
+import {
   deploymentIdentityHeaders,
   EXECUTION_PRINCIPAL_HEADER,
   InvalidRunRequestError,
@@ -59,6 +65,7 @@ export interface RunnerStubLike {
       method?: string;
       headers?: Record<string, string>;
       body?: string;
+      signal?: AbortSignal;
     },
   ): Promise<DoResponseLike>;
 }
@@ -159,6 +166,8 @@ export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology &
+  ChildRunTopology &
+  Required<Pick<ChildRunTopology, 'notifyChildSettled'>> &
   Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
     questions: Required<NonNullable<RunRouterOptions['questions']>>;
     authoritativeStatus(
@@ -395,6 +404,90 @@ export function createDoRunTopology<Id>(
               : { scheduleId, dispatchId, deadlineMs }),
           }),
         }),
+      );
+    },
+    startChild: async ({
+      workflowId,
+      runId,
+      inputData,
+      deadlineMs,
+      requestContext,
+    }) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid child run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/start-child`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+            'content-type': 'application/json',
+          }),
+          body: JSON.stringify({ inputData, deadlineMs, requestContext }),
+        },
+      );
+      if (!response.ok) {
+        const error = await objectAnswerError(
+          'run-object',
+          response,
+          'child run',
+        );
+        const code = codedReason(error.reason)?.code;
+        if (response.status === 409 && isChildRunRefusalCode(code))
+          throw new ChildRunRefusedError(code);
+        throw error;
+      }
+      if (response.status !== 202)
+        throw new RunRouteError(
+          503,
+          'child start admission is not acknowledged',
+        );
+    },
+    resolveChildStart: async (workflowId, runId) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid child run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/resolve-child-start`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret),
+        },
+      );
+      if (response.status !== 204)
+        throw await objectAnswerError('run-object', response, 'child run');
+    },
+    cascadeTerminate: async (workflowId, runId, parent, signal) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid child run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/cascade-terminate`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+            'content-type': 'application/json',
+          }),
+          body: JSON.stringify(parent),
+          signal,
+        },
+      );
+      if (!response.ok)
+        throw await objectAnswerError('run-object', response, 'child run');
+    },
+    notifyChildSettled: async (workflowId, runId, signal) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid parent run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/child-settled`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret),
+          signal,
+        },
+      );
+      if (response.status === 404) return 'parent-missing';
+      if (response.ok) return 'acknowledged';
+      throw new RunRouteError(
+        response.status,
+        'child settlement notice failed',
       );
     },
     startLiveness: async (workflowId, runId) =>

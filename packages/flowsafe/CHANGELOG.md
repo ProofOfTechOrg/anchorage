@@ -1,5 +1,33 @@
 # @proofoftech/flowsafe
 
+## 0.37.0
+
+### Minor Changes
+
+- 80699eb: A top-level step can suspend until any or all of its child runs finish with `childRuns().awaitChildren(keys, { mode, timeoutMs })`. An early resume requires an undelivered outcome and carries the cumulative outcomes for the requested keys. On expiry, the step also receives the suspension timeout envelope. Child results over 16 KiB or deeper than 256 levels are marked `resultOmitted: 'too-large'` or `resultOmitted: 'too-deep'` and remain available through `childRuns().result(key)`.
+
+  Undeliverable child suspensions fail with `INVALID_CHILD_AWAIT`. Child resumes use bounded retries, and a rejected resume schema fails the run with `CHILD_AWAIT_RESUME_FAILED`.
+
+  Custom approval bridges must skip `children` suspensions. Before downgrading, let runs awaiting children finish or expire, or terminate them.
+
+- 15bf4d9: A terminate or deadline request commits the run's intent before sending `cancelled` or `timed_out` to its unfinished children. The run reaches its terminal state after each child is terminal, refused, or recorded as indeterminate. Custom child topologies must implement `cascadeTerminate`.
+
+  Child calls run in parallel with a 25-second timeout per call. Timeouts overlap across levels of the tree. Deadline sweeps dispatch up to eight transitions concurrently. Runs that finish on their own also cancel unfinished children. The run's alarm retries indeterminate children for up to 24 hours. Unresolved children remain visible as `child-runs` work in drain inventory. Before downgrading to a version without child cascades, drain or terminate run trees.
+
+- 94b3e4b: A workflow step can start a child workflow with `childRuns().start`. It returns after admission, while the child runs its first leg independently. Flowsafe checks a supplied version pin against the host's version and applies depth and per-parent limits. Reusing a key in the same parent run returns the original child. Keys can use up to 128 UTF-8 bytes. Give each loop or `foreach` iteration a distinct key if it needs its own child. Use `childRuns().result(key)` to read the child's run summary.
+
+  The child inherits the parent's registered owner and the root's stored requester, if present. The host's context provider builds context for the child and receives the parent in `leg.parent`. The parent's request context stays with the parent.
+
+  Pass the Worker's workflow catalog and `beforeStart` policy to `createFlowsafeRunnerLifecycle()` to authorize child starts using the parent's registered owner. The `beforeStartChild` hook receives that owner's execution principal in `parent.owner`. Starts without a verified parent receipt and starts that target a durable agent are refused.
+
+  **Breaking type changes.** A `RunLeg` with `kind: 'start'` can include `parent` for a child workflow start. A custom `ChildRunTopology` must expose start-principal lookup and child-start resolution. Its `startChild` resolves without a summary once admission is acknowledged.
+
+- f3acf20: Run summaries carry `rootRunId`, `rootWorkflowId` and `depth`, plus `parentRunId` and `parentWorkflowId` for child runs. Runs stored before this version read as roots. Adds table `flowsafe_child_runs` and the `child-runs` drain category. `flowsafe.runLineage` is a reserved request-context key.
+
+  **Breaking type change.** Update exhaustive `InventoryCategory` handlers to include `child-runs`.
+
+  Drain or terminate run trees before downgrading. Earlier versions read child runs as roots and cannot cascade termination to them.
+
 ## 0.36.0
 
 ### Minor Changes

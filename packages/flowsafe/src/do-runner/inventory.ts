@@ -53,6 +53,10 @@ import {
 } from '../approval-api/types.js';
 import { missingTableReadsEmpty } from './cause-chain.js';
 import {
+  CHILD_RUNS_TABLE,
+  UNRESOLVED_CHILD_RUNS_SQL,
+} from './child-run-ledger.js';
+import {
   BACKGROUND_TASK_TERMINAL_STATUSES,
   RESOURCE_OWNER_TABLE,
   RUN_TERMINAL_SNAPSHOT_SQL,
@@ -72,6 +76,11 @@ import {
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
 } from './remote-step-journal.js';
+import {
+  parseRunLineage,
+  projectRunLineage,
+  RUN_LINEAGE_CONTEXT_KEY,
+} from './run-lineage.js';
 import {
   QUESTION_EARLY_ANSWERS_TABLE,
   QUESTIONS_TABLE,
@@ -130,6 +139,7 @@ export type InventoryCategoryClass = 'work' | 'standing' | 'informational';
  */
 export const INVENTORY_CATEGORIES = [
   'runs',
+  'child-runs',
   'remote-steps',
   'approvals-waiting',
   'schedule-deferred-dispatches',
@@ -163,7 +173,7 @@ export interface InventoryCategoryDescriptor {
 /** One row, projected to what an operator needs to act on it. */
 export interface InventoryEntry {
   /**
-   * The row's primary-key components, in the order the keyset scan visits
+   * The row's unique key components, in the order the keyset scan visits
    * them. Passing the LAST entry's key back as `cursor` resumes after it.
    */
   readonly key: readonly string[];
@@ -304,6 +314,12 @@ export interface FlowsafeTableEntry {
  * characters.
  */
 export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
+  {
+    table: CHILD_RUNS_TABLE,
+    purpose:
+      'the child-run ledger, including unresolved admissions and settlements',
+    accounting: { category: 'child-runs' },
+  },
   {
     table: REMOTE_STEP_NOTIFICATION_CURSOR_TABLE,
     purpose: 'position of the scheduled notification operation recovery scan',
@@ -551,6 +567,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
         'a workflow or agent run that has not reached a terminal state (cancelled and timed_out count as live until their lifecycle cleanup completes)',
     },
     {
+      category: 'child-runs',
+      class: 'work',
+      table: CHILD_RUNS_TABLE,
+      holds: 'a child run whose admission or terminal outcome is unresolved',
+    },
+    {
       category: 'remote-steps',
       class: 'work',
       table: REMOTE_STEP_TABLE,
@@ -715,6 +737,26 @@ interface MutableInventoryEntry {
 }
 
 type RawRow = Record<string, unknown>;
+
+function inventoryRunDetail(
+  row: RawRow,
+  key: readonly string[],
+): MutableInventoryEntry['detail'] {
+  const { storedLineage, ...publicFields } = row;
+  const [workflowId, runId] = key;
+  const detail = detailOf(publicFields, ['workflow_name', 'run_id'], []);
+  if (workflowId === undefined || runId === undefined) return detail;
+  try {
+    const lineage =
+      typeof storedLineage === 'string'
+        ? parseRunLineage(JSON.parse(storedLineage))
+        : undefined;
+    return Object.assign(detail, projectRunLineage(workflowId, runId, lineage));
+  } catch {
+    // A malformed lineage must not hide an unfinished run from a drain.
+    return detail;
+  }
+}
 
 function placeholdersFor(values: readonly unknown[]): string {
   return values.map(() => '?').join(', ');
@@ -991,10 +1033,16 @@ export class DeploymentInventory {
       if (missingTableReadsEmpty(error, table)) return { ...base, entries: [] };
       throw error;
     }
-    const entries: MutableInventoryEntry[] = rows.map((row) => ({
-      key: keyOf(row, query.key),
-      detail: detailOf(row, query.key, query.flags ?? []),
-    }));
+    const entries: MutableInventoryEntry[] = rows.map((row) => {
+      const key = keyOf(row, query.key);
+      return {
+        key,
+        detail:
+          category === 'runs'
+            ? inventoryRunDetail(row, key)
+            : detailOf(row, query.key, query.flags ?? []),
+      };
+    });
     await query.annotate?.(this.#db, entries);
     // A cursor is offered only when the page filled: a short page reached the
     // end of the category as of this read, and that is the observation the
@@ -1206,6 +1254,8 @@ export class DeploymentInventory {
             // the deployment.
             `CASE WHEN json_valid(snapshot)
                   THEN json_extract(snapshot, '$.status') END AS status`,
+            `CASE WHEN json_valid(snapshot)
+                  THEN snapshot -> '$.requestContext."${RUN_LINEAGE_CONTEXT_KEY}"' END AS storedLineage`,
             'updatedAt',
           ],
           // The predicate is the NEGATION of the retention purge's own terminal
@@ -1218,6 +1268,19 @@ export class DeploymentInventory {
                     ELSE 1 END`,
           binds: RUN_TERMINAL_STATUSES,
           annotate: annotateRunOwners,
+        };
+      case 'child-runs':
+        return {
+          key: ['child_run_id'],
+          detail: [
+            'parent_workflow_id',
+            'parent_run_id',
+            'child_workflow_id',
+            'state',
+            'cancel_requested_at',
+          ],
+          where: UNRESOLVED_CHILD_RUNS_SQL,
+          binds: [],
         };
       case 'remote-steps':
       case 'expired-remote-steps':

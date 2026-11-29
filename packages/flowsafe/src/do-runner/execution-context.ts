@@ -9,6 +9,7 @@ import {
   BREAKWATER_WORKFLOW_SCOPE_KEY,
 } from './breakwater-keys.js';
 import { RUN_LIFECYCLE_CONTEXT_KEY } from './run-lifecycle.js';
+import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 
 const BREAKWATER_KEY_PREFIX = 'breakwater.';
 const GOAL_REQUEST_CONTEXT_KEY = 'mastra:goal';
@@ -43,6 +44,7 @@ export const RESERVED_EXECUTION_CONTEXT_KEYS: readonly string[] = [
   QUESTION_ANSWER_RESUME_KEY,
   RUN_PROVENANCE_CONTEXT_KEY,
   RUN_LIFECYCLE_CONTEXT_KEY,
+  RUN_LINEAGE_CONTEXT_KEY,
   LEG_OUTCOME_CONTEXT_KEY,
   'startReservation',
   'runId',

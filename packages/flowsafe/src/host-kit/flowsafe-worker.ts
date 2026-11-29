@@ -21,6 +21,7 @@ import {
   createPrincipalActorContext,
   createResourceOwnershipSchema,
   DECIDER_ROLES,
+  principalActor,
   RESOURCE_OWNERSHIP_TABLE,
   selfDecisionExempts,
   trustAutomationPrincipal,
@@ -33,13 +34,18 @@ import {
   createAuditProxyQueue,
   type InfrastructureAuditEnvelope,
 } from '../audit-export/index.js';
+import { ChildRunRefusedError } from '../do-runner/child-runs.js';
 import { parseRunRetentionCursor } from '../do-runner/d1-storage.js';
 import {
   credentialsMatch,
   isDatabaseBinding,
 } from '../do-runner/deployment-identity.js';
 import { isRefusalStatus, refusalBody } from '../do-runner/do-status-error.js';
-import type { DurableObjectRunLifecycleHooks } from '../do-runner/durable-object.js';
+import type {
+  BeforeStartChild,
+  DurableObjectRunLifecycleHooks,
+  WorkflowVersion,
+} from '../do-runner/durable-object.js';
 import {
   assertMutationEpoch,
   InvalidMutationEpochError,
@@ -133,7 +139,10 @@ import {
   verifyAsymmetricMaintenanceCapability,
   verifyMaintenanceCapability,
 } from './maintenance-capability.js';
+import { RunRouteError } from './run-route-error.js';
 import {
+  assertRunStartRole,
+  assertWorkflowStartAccess,
   createRunRouter,
   type RunRequesterResolver,
   type RunResumeAction,
@@ -426,6 +435,18 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   authorizeAnswer?: (env: Env) => AuthorizeAnswer;
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;
+  /** The public workflow catalog used to authorize child starts. */
+  workflows?: ReadonlyArray<WorkflowMeta>;
+  /** Host policy immediately before a validated start reaches the run DO. */
+  beforeStart?: (
+    context: ActorContext,
+    env: Env,
+    workflowId: string,
+    inputData: unknown,
+    requestContext: Record<string, unknown> | undefined,
+  ) => Promise<void>;
+  beforeStartChild?: (env: Env) => BeforeStartChild;
+  workflowVersion?: (env: Env) => WorkflowVersion;
 }
 
 export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
@@ -529,14 +550,6 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
   ) => ReturnType<RunRequesterResolver>;
   /** Roles that may start with a resolved requester. Defaults to admin and operator. */
   runRequesterRoles?: readonly ApprovalRole[];
-  /** Host policy immediately before a validated start reaches the run DO. */
-  beforeStart?: (
-    context: ActorContext,
-    env: Env,
-    workflowId: string,
-    inputData: unknown,
-    requestContext: Record<string, unknown> | undefined,
-  ) => Promise<void>;
   /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
@@ -748,6 +761,48 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
       : undefined,
   });
   return {
+    childRunTopology: topology,
+    authorizeChildStart: async ({ owner }, request, mutationEpoch) => {
+      const { workflowId, inputData, requestContext } = request;
+      const { role } = principalActor(owner);
+      try {
+        assertRunStartRole(role);
+        assertWorkflowStartAccess(
+          workflowId,
+          config.workflows?.find((meta) => meta.id === workflowId),
+          role,
+        );
+        if (config.beforeStart) {
+          const context = createPrincipalActorContext({
+            principal: owner,
+            mutationEpoch,
+            storeFactory: approvalStoreFactoryFor(
+              env.DB,
+              storageTablePrefix,
+              config.humanNotifications !== undefined,
+            ),
+            deploymentTag: env.DEPLOYMENT_TENANT,
+            buildService: () => service,
+            canSelfDecide: (actorRole) =>
+              DECIDER_ROLES.includes(actorRole) &&
+              selfDecisionExempts(allowSelfDecision, actorRole),
+          });
+          await config.beforeStart(
+            context,
+            env,
+            workflowId,
+            inputData,
+            requestContext,
+          );
+        }
+      } catch (error) {
+        if (error instanceof RunRouteError && error.status < 500)
+          throw new ChildRunRefusedError('HOST_REFUSED');
+        throw error;
+      }
+    },
+    beforeStartChild: config.beforeStartChild?.(env),
+    workflowVersion: config.workflowVersion?.(env),
     humanNotifications: config.humanNotifications !== undefined,
     authorizeAnswer: config.authorizeAnswer?.(env),
     audit: hostAuditSink({
@@ -2362,6 +2417,8 @@ const MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY =
 const MAINTENANCE_DEADLINE_COUNT_CACHE_MS = 30_000;
 const MAINTENANCE_RUN_RETENTION_CURSOR_KEY =
   'flowsafe:maintenance-run-retention-cursor:v1';
+const MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY =
+  'flowsafe:maintenance-child-run-retention-cursor:v1';
 const MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY =
   'flowsafe:maintenance-bound-reservation-cursor:v1';
 const DUTY_ORDER = [
@@ -2781,14 +2838,26 @@ export function createFlowsafeMaintenanceDurableObject<
           },
         });
       } else if (duty === 'purge') {
-        const [retentionCursor, boundReservationCursor] = await Promise.all([
+        const [
+          storedRetentionCursor,
+          boundReservationCursor,
+          storedChildRunCursor,
+        ] = await Promise.all([
           this.#state.storage.get<RunRetentionCursor>(
             MAINTENANCE_RUN_RETENTION_CURSOR_KEY,
           ),
           this.#state.storage.get<BoundReservationSettlementCursor | null>(
             boundReservationCursorKey,
           ),
+          this.#state.storage.get<RunRetentionCursor['childRuns'] | null>(
+            MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY,
+          ),
         ]);
+        const retentionCursor =
+          storedRetentionCursor === undefined || storedChildRunCursor == null
+            ? storedRetentionCursor
+            : { ...storedRetentionCursor, childRuns: storedChildRunCursor };
+        let childRunCursor = storedChildRunCursor ?? undefined;
         outcome = await worker.runMaintenanceDuty(duty, this.#env, {
           ...(retentionCursor === undefined ? {} : { retentionCursor }),
           boundReservationCursor: boundReservationCursor ?? undefined,
@@ -2796,13 +2865,21 @@ export function createFlowsafeMaintenanceDurableObject<
             this.#state.storage.transaction((transaction) =>
               transaction.put(boundReservationCursorKey, cursor ?? null),
             ),
-          advanceRetentionCursor: (cursor) =>
-            this.#state.storage.transaction(async (transaction) => {
+          advanceRetentionCursor: async ({ childRuns, ...cursor }) => {
+            await this.#state.storage.transaction(async (transaction) => {
               await transaction.put(
                 MAINTENANCE_RUN_RETENTION_CURSOR_KEY,
                 cursor,
               );
-            }),
+              // Older releases reject unrecognized fields in the run cursor.
+              if (childRunCursor !== childRuns)
+                await transaction.put(
+                  MAINTENANCE_CHILD_RUN_RETENTION_CURSOR_KEY,
+                  childRuns ?? null,
+                );
+            });
+            childRunCursor = childRuns;
+          },
         });
       } else {
         outcome = await worker.runMaintenanceDuty(duty, this.#env);
