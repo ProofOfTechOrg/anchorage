@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Schedule, ScheduleUpdate } from '@mastra/core/storage';
+import type { Schedule } from '@mastra/core/storage';
 import type { ResourceOwner } from '../approval-api/resource-ownership.js';
 import { DoStatusError } from '../do-runner/do-status-error.js';
 import type { MutationEpochContext } from '../do-runner/execution-admission.js';
 import type { SignalDatabase } from '../signals/d1-shared.js';
+import type {
+  FlowsafeSchedule,
+  FlowsafeScheduleUpdate,
+} from './schedule-extensions.js';
 import type { AuthorizedSchedule } from './target-policy.js';
 
 export const FENCED_SCHEDULE_STORAGE: unique symbol = Symbol(
@@ -14,6 +18,7 @@ export const FENCED_SCHEDULE_STORAGE: unique symbol = Symbol(
 export interface ScheduleResumeMutation {
   readonly expectedCron: Schedule['cron'];
   readonly expectedTimezone: Schedule['timezone'];
+  readonly expectedAt?: number;
   readonly nextFireAt: Schedule['nextFireAt'];
 }
 
@@ -21,22 +26,26 @@ export interface ScheduleResumeMutation {
 export interface FencedScheduleMutationCapability {
   readonly database: SignalDatabase & Required<Pick<SignalDatabase, 'batch'>>;
   createOwnedSchedule(
-    schedule: AuthorizedSchedule,
+    schedule: AuthorizedSchedule & FlowsafeSchedule,
     owner: ResourceOwner,
     maxSchedules: number,
     context: MutationEpochContext,
-  ): Promise<Schedule | null>;
+  ): Promise<FlowsafeSchedule | null>;
   updateSchedule(
     id: string,
-    patch: ScheduleUpdate,
+    patch: FlowsafeScheduleUpdate,
     context: MutationEpochContext,
-  ): Promise<Schedule>;
-  pauseSchedule(id: string, context: MutationEpochContext): Promise<Schedule>;
+    expected?: Pick<FlowsafeSchedule, 'at' | 'completedAt'>,
+  ): Promise<FlowsafeSchedule>;
+  pauseSchedule(
+    id: string,
+    context: MutationEpochContext,
+  ): Promise<FlowsafeSchedule>;
   resumeSchedule(
     id: string,
     mutation: ScheduleResumeMutation,
     context: MutationEpochContext,
-  ): Promise<Schedule>;
+  ): Promise<FlowsafeSchedule>;
   deleteOwnedSchedule(
     id: string,
     context: MutationEpochContext,
@@ -45,7 +54,7 @@ export interface FencedScheduleMutationCapability {
     id: string,
     operation: 'pause' | 'resume',
     context: MutationEpochContext,
-  ): Promise<Schedule | null>;
+  ): Promise<FlowsafeSchedule | null>;
 }
 
 export class ScheduleMutationConflictError extends DoStatusError {

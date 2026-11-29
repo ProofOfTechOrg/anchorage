@@ -581,8 +581,25 @@ export class ApprovalService {
     this.#assertDecisionInput(input);
     const admitted = await this.#assertDecidable(id);
     const existing = await this.#store.get(id);
-    if (!existing) throw new UnknownApprovalError(id);
-    if (!selfDecisionExempts(this.#allowSelfDecision, authorized.role)) {
+    const exempt = selfDecisionExempts(
+      this.#allowSelfDecision,
+      authorized.role,
+    );
+    if (!existing) {
+      if (exempt) {
+        this.#record(
+          authorized,
+          'approval.decide',
+          `approval:${id}`,
+          'denied',
+          {
+            reason: 'unknown approval',
+          },
+        );
+      }
+      throw new UnknownApprovalError(id);
+    }
+    if (!exempt) {
       if (isSelfDecision(existing, authorized.id)) {
         this.#record(
           authorized,
