@@ -3223,9 +3223,11 @@ async function main() {
         .filter((entry) => entry.class === 'standing')
         .map((entry) => entry.category);
       assert(
-        work.length === 8 &&
+        work.length === 9 &&
           work.includes('remote-steps') &&
-          standing.length === 2,
+          work.includes('pending-human-notifications') &&
+          standing.length === 3 &&
+          standing.includes('open-questions'),
         'the index splits work from standing configuration',
         { work, standing },
       );

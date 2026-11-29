@@ -11,6 +11,10 @@ export type {
   HubDurableObjectState,
   WebSocketLike,
 } from './cf-types.js';
+export {
+  APPROVAL_ANSWERS_RESUME_KEY,
+  SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY,
+} from './constants.js';
 export type {
   D1StorageOptions,
   PurgeExpiredBackgroundTasksOptions,
@@ -113,6 +117,7 @@ export {
 export {
   assertNoReservedExecutionContext,
   findReservedExecutionContextKey,
+  isPausedLegFinish,
   isReservedExecutionContextKey,
   RESERVED_EXECUTION_CONTEXT_KEYS,
   ReservedExecutionContextError,
@@ -233,6 +238,15 @@ export { mintThreadId, resourceIdFromKey } from './memory-id.js';
 export { isPathSafeId, PATH_SAFE_ID_PATTERN } from './path-safe-id.js';
 export type { HostPubSub } from './pubsub.js';
 export { createHostPubSub } from './pubsub.js';
+export {
+  type AuthorizeAnswer,
+  type EarlyQuestionAnswer,
+  isQuestionAnswerResumeData,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionAnswerResumeData,
+  type QuestionRecord,
+  questionSuspendPayload,
+} from './questions.js';
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,
@@ -251,6 +265,7 @@ export {
 export type {
   RunEconomicOperation,
   RunLifecyclePrincipal,
+  RunLifecycleState,
   RunScheduleDispatch,
   RunTerminalCleanup,
   RunTerminalErrorEnvelope,
@@ -259,6 +274,7 @@ export type {
 export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
   AuthoritativeStartState,
+  PauseRunOptions,
   RecoveredStart,
   RequestContextProvider,
   ResumeRunOptions,
@@ -273,8 +289,14 @@ export type {
 } from './runtime.js';
 export {
   InvalidRunRequestError,
+  PauseConflictError,
+  PauseGenerationStaleError,
+  PauseHoldsScheduleError,
+  PauseInProgressError,
+  PauseUnsupportedError,
   RunAlreadyExistsError,
   RunLifecycleBlockedError,
+  RunNotPausedError,
   RunNotSuspendedError,
   RunnerRuntime,
   RunSettledConflictError,

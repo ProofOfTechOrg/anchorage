@@ -21,11 +21,16 @@ import {
   deploymentIdentityHeaders,
   EXECUTION_PRINCIPAL_HEADER,
   InvalidRunRequestError,
+  type PauseRunOptions,
   type RunLifecycleCas,
   type RunSummary,
   stampMutationEpoch,
 } from '../do-runner/index.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import type {
+  EarlyQuestionAnswer,
+  QuestionRecord,
+} from '../do-runner/questions.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import {
   encodeRunRequester,
@@ -40,10 +45,11 @@ import {
   doStartPrincipal,
   doSummary,
   doWorkflowRemoteStepResume,
+  objectAnswerError,
   type StartPrincipalReceipt,
 } from './do-response.js';
 import { RunRouteError } from './run-route-error.js';
-import type { RunStartInput } from './run-router.js';
+import type { RunRouterOptions, RunStartInput } from './run-router.js';
 
 /** The subset of a DurableObjectStub the topology uses. */
 export interface RunnerStubLike {
@@ -112,6 +118,18 @@ export interface DoRunLifecycleTopology extends DoRunTopology {
     principal: ExecutionPrincipal,
     replayOnly?: boolean,
   ): Promise<RunSummary>;
+  pause?(
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    options: PauseRunOptions,
+  ): Promise<RunSummary>;
+  resumePaused?(
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    options: { expectedGeneration: number },
+  ): Promise<RunSummary>;
   timeOut(
     workflowId: string,
     runId: string,
@@ -140,12 +158,14 @@ export interface DoRunRemoteStepTopology extends DoRunLifecycleTopology {
 export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
-): DoRunRemoteStepTopology & {
-  authoritativeStatus(
-    workflowId: string,
-    runId: string,
-  ): Promise<RunSummary | null>;
-} {
+): DoRunRemoteStepTopology &
+  Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
+    questions: Required<NonNullable<RunRouterOptions['questions']>>;
+    authoritativeStatus(
+      workflowId: string,
+      runId: string,
+    ): Promise<RunSummary | null>;
+  } {
   // One DO per (workflowId, runId): the name join is unambiguous because
   // PATH_SAFE_ID_PATTERN excludes ':' from both ids.
   const stub = (workflowId: string, runId: string): RunnerStubLike =>
@@ -175,7 +195,103 @@ export function createDoRunTopology<Id>(
       ),
     );
 
+  const sendPauseAction = async (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    action: 'pause' | 'resume-paused',
+    body: PauseRunOptions | { expectedGeneration: number },
+  ): Promise<RunSummary> =>
+    doSummary(
+      await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/${action}`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+            'content-type': 'application/json',
+            [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+          }),
+          body: JSON.stringify(body),
+        },
+      ),
+    );
+
   return {
+    questions: {
+      list: async (workflowId, runId) => {
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions`,
+          { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord[];
+      },
+      get: async (workflowId, runId, questionId, suspension) => {
+        const query = suspension
+          ? `?${new URLSearchParams({
+              stepKey: suspension.stepKey,
+              suspendedAt: String(suspension.suspendedAt),
+              resumeCount: String(suspension.resumeCount),
+            })}`
+          : '';
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}${query}`,
+          { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
+        );
+        if (response.status === 404) return null;
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord;
+      },
+      answer: async (question, principal, body) => {
+        const {
+          workflowId,
+          runId,
+          questionId,
+          stepKey,
+          suspendedAt,
+          resumeCount,
+        } = question;
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}/answer`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+              'content-type': 'application/json',
+              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+            }),
+            body: JSON.stringify({
+              ...body,
+              expected: { stepKey, suspendedAt, resumeCount },
+            }),
+          },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord;
+      },
+      answerEarly: async (
+        { workflowId, runId, questionId },
+        principal,
+        body,
+      ) => {
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}/answer`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+              'content-type': 'application/json',
+              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+            }),
+            body: JSON.stringify({ ...body, early: true }),
+          },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as EarlyQuestionAnswer | QuestionRecord;
+      },
+    },
     resumeWorkflowRemoteStep: async (
       workflowId,
       runId,
@@ -326,6 +442,10 @@ export function createDoRunTopology<Id>(
       return doSummary(response);
     },
     resume,
+    pause: (workflowId, runId, principal, options) =>
+      sendPauseAction(workflowId, runId, principal, 'pause', options),
+    resumePaused: (workflowId, runId, principal, options) =>
+      sendPauseAction(workflowId, runId, principal, 'resume-paused', options),
     terminate: async (workflowId, runId, principal, replayOnly = false) =>
       doSummary(
         await stub(workflowId, runId).fetch(

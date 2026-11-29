@@ -12,6 +12,7 @@ import {
   type ExecutionPrincipalKind,
   RUN_START_ROLES,
 } from '../approval-api/index.js';
+import { APPROVAL_ANSWERS_RESUME_KEY } from '../do-runner/constants.js';
 import {
   refusalReason,
   refusalStatus,
@@ -28,6 +29,7 @@ import {
   beginIdempotentStart,
   type ExecutionFenceWiring,
   isPathSafeId,
+  type PauseRunOptions,
   type PersistedStartResult,
   type RunSummary,
   requireStartIdempotency,
@@ -37,10 +39,23 @@ import {
   type StartReservationReading,
 } from '../do-runner/index.js';
 import {
+  type AuthorizeAnswer,
+  type EarlyQuestionAnswer,
+  isQuestionFingerprint,
+  isQuestionId,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionRecord,
+  sameQuestionSuspension,
+} from '../do-runner/questions.js';
+import {
   captureRunRequester,
   type RunRequester,
 } from '../do-runner/run-requester.js';
-import { assertRunInputDepth } from '../do-runner/runtime.js';
+import {
+  assertRunInputDepth,
+  parsePauseGeneration,
+  parsePauseRunOptions,
+} from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
 import {
   internalErrorMessage,
@@ -56,6 +71,8 @@ export type RunRequesterResolver = (
   request: Request,
   target: { readonly workflowId: string },
 ) => RunRequester | null | undefined | Promise<RunRequester | null | undefined>;
+
+export type RunResumeAction = 'resume' | 'restart';
 
 export interface RunRouterOptions {
   /**
@@ -111,12 +128,60 @@ export interface RunRouterOptions {
     requestedBy: string,
     requestedByKind: ExecutionPrincipalKind,
   ) => Promise<RunSummary>;
+  /**
+   * Question records and the trusted run operation that applies an answer.
+   * POST .../questions/:questionId/answer accepts `{ answers, idempotencyKey,
+   * suspension: { stepKey, suspendedAt, resumeCount } }` or `{ answers,
+   * idempotencyKey, early: true }` before the question opens.
+   */
+  questions?: {
+    list(workflowId: string, runId: string): Promise<QuestionRecord[]>;
+    /** With a suspension fingerprint, read the record for that suspension. */
+    get(
+      workflowId: string,
+      runId: string,
+      questionId: string,
+      suspension?: Pick<
+        QuestionRecord,
+        'stepKey' | 'suspendedAt' | 'resumeCount'
+      >,
+    ): Promise<QuestionRecord | null>;
+    answer(
+      question: QuestionRecord,
+      principal: ExecutionPrincipal,
+      body: { answers: unknown; idempotencyKey: string },
+    ): Promise<QuestionRecord>;
+    /** Retain an answer for a question that has yet to open. */
+    answerEarly?(
+      question: EarlyQuestionAnswer,
+      principal: ExecutionPrincipal,
+      body: { answers: unknown; idempotencyKey: string },
+    ): Promise<EarlyQuestionAnswer | QuestionRecord>;
+  };
+  /**
+   * Authorize submissions at the answer route. When the runner rechecks the
+   * policy with `context.storedSubmission`, resolve the submitter's current
+   * role from their identity before deciding.
+   */
+  authorizeAnswer?: AuthorizeAnswer;
   /** Optional for compatibility; when supplied, mounts POST .../terminate. */
   terminate?: (
     workflowId: string,
     runId: string,
     principal: ExecutionPrincipal,
     replayOnly: boolean,
+  ) => Promise<RunSummary>;
+  pause?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: PauseRunOptions,
+  ) => Promise<RunSummary>;
+  resumePaused?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: { expectedGeneration: number },
   ) => Promise<RunSummary>;
   /**
    * Derive the requester from host-authenticated identity after body parsing.
@@ -133,12 +198,13 @@ export interface RunRouterOptions {
     inputData: unknown,
     requestContext: Record<string, unknown> | undefined,
   ) => Promise<void>;
-  /** Host policy that must pass immediately before a validated raw resume. */
+  /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
     workflowId: string,
     runId: string,
     body: unknown,
+    action: RunResumeAction,
   ) => Promise<void>;
   /**
    * Self-healing hook invoked after a status() read reports the run
@@ -767,6 +833,167 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         );
       }
 
+      if (action === 'questions' && workflowId && runId && options.questions) {
+        const questionId = segments[4];
+        if (request.method === 'GET' && segments.length === 4) {
+          return json(await options.questions.list(workflowId, runId));
+        }
+        if (!isQuestionId(questionId))
+          return json({ error: 'question not found' }, 404);
+        if (request.method === 'GET' && segments.length === 5) {
+          const question = await options.questions.get(
+            workflowId,
+            runId,
+            questionId,
+          );
+          return question
+            ? json(question)
+            : json({ error: 'question not found' }, 404);
+        }
+        if (
+          request.method === 'POST' &&
+          segments.length === 6 &&
+          segments[5] === 'answer'
+        ) {
+          if (!options.authorizeAnswer) {
+            throw new RunRouteError(
+              403,
+              'question answer authorization is not configured',
+              {
+                code: 'ANSWER_AUTHORIZATION_UNCONFIGURED',
+              },
+            );
+          }
+          const body = await readJson(request);
+          if (
+            body === null ||
+            typeof body !== 'object' ||
+            !('answers' in body) ||
+            !('idempotencyKey' in body) ||
+            !isPathSafeId(body.idempotencyKey)
+          ) {
+            throw new RunRouteError(
+              400,
+              'question answer requires answers and a path-safe idempotency key',
+            );
+          }
+          assertRunInputDepth('answers', body.answers);
+          if ('early' in body && body.early === true) {
+            if ('suspension' in body)
+              throw new RunRouteError(
+                400,
+                'early answers cannot name a suspension',
+              );
+            const address: EarlyQuestionAnswer = {
+              workflowId,
+              runId,
+              questionId,
+              state: 'not-open',
+            };
+            if (
+              (await options.authorizeAnswer(address, context.principal)) !==
+              true
+            )
+              throw new RunRouteError(403, 'forbidden');
+            if (!options.questions.answerEarly)
+              throw new RunRouteError(409, 'early answers are unavailable', {
+                code: 'QUESTION_NOT_OPEN',
+              });
+            const result = await options.questions.answerEarly(
+              address,
+              context.principal,
+              { answers: body.answers, idempotencyKey: body.idempotencyKey },
+            );
+            return json(result, result.state === 'not-open' ? 202 : 200);
+          }
+          if (
+            !('suspension' in body) ||
+            !isQuestionFingerprint(body.suspension)
+          ) {
+            throw new RunRouteError(
+              400,
+              'question answer requires answers, a path-safe idempotency key, and a suspension fingerprint',
+            );
+          }
+          const question = await options.questions.get(
+            workflowId,
+            runId,
+            questionId,
+            body.suspension,
+          );
+          if (
+            question &&
+            (question.workflowId !== workflowId ||
+              question.runId !== runId ||
+              question.questionId !== questionId ||
+              !sameQuestionSuspension(question, body.suspension))
+          ) {
+            throw new Error('question record does not match the request');
+          }
+          const allowed = await options.authorizeAnswer(
+            question ?? { workflowId, runId, questionId, state: 'not-open' },
+            context.principal,
+          );
+          if (allowed !== true) throw new RunRouteError(403, 'forbidden');
+          if (!question) {
+            throw new RunRouteError(409, 'question is not open', {
+              code: 'QUESTION_NOT_OPEN',
+            });
+          }
+          return json(
+            await options.questions.answer(question, context.principal, {
+              answers: body.answers,
+              idempotencyKey: body.idempotencyKey,
+            }),
+          );
+        }
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
+        action === 'pause' &&
+        workflowId &&
+        runId &&
+        options.pause
+      ) {
+        const body = parsePauseRunOptions(await readJson(request));
+        return json(
+          await options.pause(workflowId, runId, context.principal, body),
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
+        action === 'resume-paused' &&
+        workflowId &&
+        runId &&
+        options.resumePaused
+      ) {
+        const input = (await readJson(request)) as {
+          expectedGeneration?: unknown;
+        } | null;
+        const body = {
+          expectedGeneration: parsePauseGeneration(input?.expectedGeneration),
+        };
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'restart',
+        );
+        return json(
+          await options.resumePaused(
+            workflowId,
+            runId,
+            context.principal,
+            body,
+          ),
+        );
+      }
+
       if (
         request.method === 'POST' &&
         segments.length === 4 &&
@@ -775,15 +1002,40 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         runId
       ) {
         const body = (await readJson(request)) ?? {};
-        // The refusal names no other key: a caller's key can be as long as
-        // the body.
-        if (typeof body === 'object')
-          for (const [field, value] of Object.entries(body))
+        if (typeof body === 'object') {
+          for (const [field, value] of Object.entries(body)) {
+            if (
+              field === 'resumeData' &&
+              value !== null &&
+              typeof value === 'object'
+            ) {
+              for (const key of [
+                APPROVAL_ANSWERS_RESUME_KEY,
+                QUESTION_ANSWER_RESUME_KEY,
+              ]) {
+                if (Object.hasOwn(value, key)) {
+                  throw new RunRouteError(
+                    400,
+                    `resume data must not carry the reserved '${key}' key`,
+                  );
+                }
+              }
+            }
+            // The refusal names no other key: a caller's key can be as long as
+            // the body.
             assertRunInputDepth(
               field === 'resumeData' ? field : 'a resume body field',
               value,
             );
-        await options.beforeResume?.(context, workflowId, runId, body);
+          }
+        }
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'resume',
+        );
         return json(
           await options.resume(
             workflowId,

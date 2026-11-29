@@ -509,6 +509,7 @@ describe('deployment drain inventory', () => {
       ...WORK_CATEGORIES,
       'schedules',
       'signal-subscriptions',
+      'open-questions',
       'expired-remote-steps',
       'abandoned-start-reservations',
     ]);
@@ -1182,6 +1183,20 @@ describe('deployment drain inventory', () => {
     expect(
       (await inventory.read('runs')).entries.map((entry) => entry.key[1]),
     ).toEqual(complete ? [] : ['abc_r1']);
+  });
+
+  it('lists a paused workflow run as unfinished drain work', async () => {
+    const { sqlite, inventory } = await seeded();
+    sqlite
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE workflow_name = ? AND run_id = ?',
+      )
+      .run(JSON.stringify({ status: 'paused' }), 'gated', 'abc_r1');
+
+    const page = await inventory.read('runs');
+    expect(page.entries).toMatchObject([
+      { key: ['gated', 'abc_r1'], detail: { status: 'paused' } },
+    ]);
   });
 
   it('reads a table that was never created as an EMPTY category, not a fault', async () => {

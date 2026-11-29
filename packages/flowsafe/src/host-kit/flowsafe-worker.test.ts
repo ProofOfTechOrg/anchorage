@@ -24,6 +24,8 @@ import {
   executionFenceFor,
   InvalidMutationEpochError,
   MUTATION_EPOCH_HEADER,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionRecord,
   type RunDeadlineCursor,
   type RunSummary,
   startIdempotencyFor,
@@ -1483,15 +1485,16 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(h.doCalls).toEqual([]);
   });
 
-  it('runs the context-aware start and resume policies before the topology thunks', async () => {
+  it('passes the trusted resume action to the host policy', async () => {
     // #given
     const wrapped: string[] = [];
     const worker = makeWorker({
       beforeStart: async (context, _env, workflowId) => {
         wrapped.push(`start:${workflowId}:${context.actor.id}`);
       },
-      beforeResume: async (context, _env, workflowId, runId) => {
-        wrapped.push(`resume:${workflowId}:${runId}:${context.actor.id}`);
+      beforeResume: async (context, _env, workflowId, runId, _body, action) => {
+        wrapped.push(`${action}:${workflowId}:${runId}:${context.actor.id}`);
+        if (action === 'restart') throw new RunRouteError(403, 'denied');
       },
     });
     const { env, ctx, doCalls } = makeEnv();
@@ -1516,7 +1519,11 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     const resumed = await worker.fetch(
       authed(`http://host/runs/wf/${summary.runId}/resume`, {
         method: 'POST',
-        body: JSON.stringify({ step: ['gate'], resumeData: {} }),
+        body: JSON.stringify({
+          step: ['gate'],
+          resumeData: {},
+          action: 'restart',
+        }),
       }),
       env,
       ctx,
@@ -1524,6 +1531,19 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     // #then
     expect(resumed.status).toBe(200);
     expect(wrapped).toEqual(['start:wf:ada', `resume:wf:${summary.runId}:ada`]);
+
+    const forwarded = doCalls.length;
+    const restarted = await worker.fetch(
+      authed(`http://host/runs/wf/${summary.runId}/resume-paused`, {
+        method: 'POST',
+        body: JSON.stringify({ expectedGeneration: 3, action: 'resume' }),
+      }),
+      env,
+      ctx,
+    );
+    expect(restarted.status).toBe(403);
+    expect(wrapped.at(-1)).toBe(`restart:wf:${summary.runId}:ada`);
+    expect(doCalls).toHaveLength(forwarded);
   });
 
   it('mounts an opt-in buildObjectiveRouter; absent seam is byte-identical (unmounted)', async () => {
@@ -1715,6 +1735,241 @@ describe('createFlowsafeWorker fetch pipeline', () => {
   });
 });
 
+describe('createFlowsafeWorker question routes', () => {
+  const path = 'http://host/runs/wf/question-run/questions';
+  const suspension = { stepKey: 'review', suspendedAt: 100, resumeCount: 0 };
+  const question: QuestionRecord = {
+    workflowId: 'wf',
+    runId: 'question-run',
+    questionId: 'confirm',
+    ...suspension,
+    state: 'open',
+    schema: {
+      version: 1,
+      fields: [
+        { kind: 'boolean', id: 'confirm', label: 'Confirm', required: true },
+      ],
+    },
+    createdAt: new Date(100).toISOString(),
+    updatedAt: new Date(100).toISOString(),
+  };
+
+  async function questionEnv(ownerId = 'ada') {
+    const { env, ctx } = makeEnv();
+    await approvalStoreFactoryFor(env.DB)
+      .resources()
+      .claim('run', question.runId, {
+        kind: 'human',
+        id: ownerId,
+      });
+    const transport = vi.fn<RunnerStubLike['fetch']>(async (url) =>
+      Response.json(
+        new URL(url).pathname.endsWith('/questions') ? [question] : question,
+      ),
+    );
+    env.RUNNER = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: transport }),
+    };
+    return { env, ctx, transport };
+  }
+
+  function answerRequest(
+    token = 'tok-ada',
+    body: object = {
+      answers: { confirm: true },
+      idempotencyKey: 'answer-1',
+      suspension,
+    },
+  ) {
+    return new Request(`${path}/confirm/answer`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('fails closed without an answer policy', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const response = await makeWorker().fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      reason: { code: 'ANSWER_AUTHORIZATION_UNCONFIGURED' },
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('passes the recorded question to the policy and does not apply a denied answer', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const authorize = vi.fn(() => false);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const response = await worker.fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(403);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(question, {
+      id: 'ada',
+      kind: 'human',
+      role: 'admin',
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0]?.[0]).toBe(
+      'http://do/runs/wf/question-run/questions/confirm?stepKey=review&suspendedAt=100&resumeCount=0',
+    );
+  });
+
+  it('requires a suspension fingerprint before looking up a question answer', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const worker = makeWorker({ authorizeAnswer: () => () => true });
+    const response = await worker.fetch(
+      answerRequest('tok-ada', {
+        answers: { confirm: true },
+        idempotencyKey: 'answer-1',
+      }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('authorizes an early submission against its question address and returns 202', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const pending = {
+      workflowId: 'wf',
+      runId: 'question-run',
+      questionId: 'confirm',
+      state: 'not-open',
+    };
+    transport.mockResolvedValueOnce(Response.json(pending, { status: 202 }));
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const body = {
+      answers: { confirm: true },
+      idempotencyKey: 'answer-1',
+      early: true,
+    };
+    const response = await worker.fetch(
+      answerRequest('tok-ada', body),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toEqual(pending);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(pending, {
+      kind: 'human',
+      id: 'ada',
+      role: 'admin',
+    });
+    expect(transport).toHaveBeenCalledExactlyOnceWith(
+      'http://do/runs/wf/question-run/questions/confirm/answer',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(body) }),
+    );
+  });
+
+  it('authorizes the named suspension when the same question has been re-asked', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const answered: QuestionRecord = { ...question, state: 'answered' };
+    transport.mockImplementation(async (url, init) => {
+      if (init?.method === 'POST') return Response.json(answered);
+      return Response.json(
+        new URL(url).searchParams.get('suspendedAt') === '100'
+          ? answered
+          : { ...question, suspendedAt: 200, resumeCount: 1 },
+      );
+    });
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const response = await worker.fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(200);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(answered, {
+      id: 'ada',
+      kind: 'human',
+      role: 'admin',
+    });
+    const forwardedBody = transport.mock.calls[1]?.[1]?.body;
+    if (forwardedBody === undefined) throw new Error('missing answer body');
+    expect(JSON.parse(forwardedBody)).toMatchObject({ expected: suspension });
+  });
+
+  it.each([
+    {
+      role: 'operator',
+      ownerId: 'another-owner',
+      allowedRoles: undefined,
+      expected: 404,
+    },
+    {
+      role: 'viewer',
+      ownerId: 'reader',
+      allowedRoles: undefined,
+      expected: 403,
+    },
+    {
+      role: 'operator',
+      ownerId: 'reader',
+      allowedRoles: ['builder'],
+      expected: 403,
+    },
+  ] as const)('applies ownership and resume roles before authorization for $role with $ownerId', async ({
+    role,
+    ownerId,
+    allowedRoles,
+    expected,
+  }) => {
+    const { env, ctx, transport } = await questionEnv(ownerId);
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({
+      workflows: WORKFLOWS.map((workflow) => ({ ...workflow, allowedRoles })),
+      buildVerifier: () =>
+        staticTokenVerifier(new Map([['tok-reader', { id: 'reader', role }]])),
+      authorizeAnswer: () => authorize,
+    });
+    expect(
+      (await worker.fetch(answerRequest('tok-reader'), env, ctx)).status,
+    ).toBe(expected);
+    expect(authorize).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('lets a viewer with run read access list and read questions', async () => {
+    const { env, ctx } = await questionEnv();
+    const worker = makeWorker({
+      buildVerifier: () =>
+        staticTokenVerifier(
+          new Map([['tok-reader', { id: 'reader', role: 'viewer' } as const]]),
+        ),
+    });
+    const read = (url: string) =>
+      worker.fetch(
+        new Request(url, {
+          headers: { authorization: 'Bearer tok-reader' },
+        }),
+        env,
+        ctx,
+      );
+    expect(await (await read(path)).json()).toEqual([question]);
+    expect(await (await read(`${path}/confirm`)).json()).toEqual(question);
+  });
+
+  it('rejects a question answer envelope on the public raw resume route', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const response = await makeWorker().fetch(
+      authed('http://host/runs/wf/question-run/resume', {
+        method: 'POST',
+        body: JSON.stringify({
+          resumeData: { [QUESTION_ANSWER_RESUME_KEY]: { answered: true } },
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
+  });
+});
+
 describe('createFlowsafeWorker maintenance duties', () => {
   const config = {
     workflows: WORKFLOWS,
@@ -1805,6 +2060,200 @@ describe('createFlowsafeWorker maintenance duties', () => {
     expect(await status.json()).toMatchObject({
       lastTickError: 'unknown error',
     });
+  });
+
+  it('schedules human notification delivery and records its maintenance health', async () => {
+    const now = 100_000;
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { env } = makeEnv();
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const active = {
+      ...config,
+      maintenance: {
+        ...config.maintenance,
+        humanNotificationIntervalMs: 1_000,
+      },
+    };
+    expect(() => createFlowsafeMaintenanceDurableObject(active)).toThrow(
+      /humanNotificationIntervalMs and humanNotifications/,
+    );
+
+    const Maintenance = createFlowsafeMaintenanceDurableObject({
+      ...active,
+      humanNotifications: { deliver: () => deliver },
+    });
+    const maintenance = new Maintenance(maintenanceState(), env);
+    const at = new Date(now).toISOString();
+    await approvalStoreFactoryFor(env.DB, undefined, true).store().create({
+      id: 'request',
+      workflowId: 'wf',
+      runId: 'run-request',
+      title: 'Review a request',
+      connectors: [],
+      priority: 'normal',
+      status: 'pending',
+      createdAt: at,
+      updatedAt: at,
+    });
+    capturedLogs();
+    const headers = deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET);
+    const ensured = await maintenance.fetch(
+      new Request('http://maintenance/ensure', { method: 'POST', headers }),
+    );
+    expect(await ensured.json()).toMatchObject({
+      nextHumanNotificationAt: now,
+    });
+    for (let alarm = 0; alarm < 4; alarm += 1) await maintenance.alarm();
+
+    expect(deliver).toHaveBeenCalledOnce();
+    const status = await maintenance.fetch(
+      new Request('http://maintenance/status', { headers }),
+    );
+    expect(await status.json()).toMatchObject({
+      nextHumanNotificationAt: now + 1_000,
+      lastHumanNotificationAt: now,
+      lastHumanNotificationAttemptAt: now,
+    });
+  });
+
+  it('shares the notification tick budget across deliveries and leaves further intents pending', async () => {
+    const now = 100_000;
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      vi.setSystemTime(now);
+      capturedLogs();
+      const { env } = makeEnv();
+      const store = approvalStoreFactoryFor(env.DB, undefined, true).store();
+      for (const [index, id] of ['first', 'second', 'third'].entries()) {
+        const at = new Date(now - 3 + index).toISOString();
+        await store.create({
+          id,
+          workflowId: 'wf',
+          runId: `run-${id}`,
+          title: 'Review a request',
+          connectors: [],
+          priority: 'normal',
+          status: 'pending',
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+      const firstDelivery = workerDeferredSignal();
+      const signals: AbortSignal[] = [];
+      const worker = makeWorker({
+        maintenance: {
+          ...config.maintenance,
+          humanNotificationIntervalMs: 1_000,
+        },
+        humanNotifications: {
+          deliver: () => async (_intent, _record, signal) => {
+            signals.push(signal);
+            const result = new Promise<'delivered'>((resolve) => {
+              setTimeout(() => resolve('delivered'), 300);
+            });
+            firstDelivery.release();
+            return result;
+          },
+        },
+      });
+
+      const tick = worker.runMaintenanceDuty('humanNotification', env);
+      await firstDelivery.promise;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, false]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, true]);
+      await tick;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(signals).toHaveLength(2);
+      expect(await store.get('third')).toMatchObject({
+        deliveryState: 'pending',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('runs the oldest due maintenance duty when an earlier duty is due again', async () => {
+    const now = 100_000;
+    const interval = 1_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    capturedLogs();
+    const { env } = makeEnv();
+    const recovery = vi.fn(async () => undefined);
+    const expiry = vi.fn(async () => undefined);
+    const tick = vi.fn(async () => {
+      clock.mockReturnValue(Date.now() + interval + 1);
+    });
+    const Maintenance = createFlowsafeMaintenanceDurableObject({
+      ...config,
+      maintenance: {
+        ...config.maintenance,
+        sweepIntervalMs: interval,
+        tickIntervalMs: interval,
+        remoteStepRecoveryIntervalMs: interval,
+        remoteStepExpiryIntervalMs: interval,
+      },
+      scheduleTick: () => tick,
+      remoteStepRecoveryTick: () => recovery,
+      remoteStepExpiryTick: () => expiry,
+    });
+    const maintenance = new Maintenance(maintenanceState(), env);
+    const headers = deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET);
+    await maintenance.fetch(
+      new Request('http://maintenance/ensure', { method: 'POST', headers }),
+    );
+
+    for (let alarm = 0; alarm < 8; alarm++) await maintenance.alarm();
+
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(expiry).toHaveBeenCalledOnce();
+    expect(tick).toHaveBeenCalledOnce();
+    const status = await maintenance.fetch(
+      new Request('http://maintenance/status', { headers }),
+    );
+    expect(await status.json()).toMatchObject({
+      lastDeadlineAttemptAt: now + interval + 1,
+      lastSweepAttemptAt: now + interval + 1,
+    });
+  });
+
+  it('idles human notification delivery behind the fence and drains when it reopens', async () => {
+    const { env } = makeEnv();
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const humanNotifications = { deliver: () => deliver };
+    const worker = makeWorker({ humanNotifications });
+    const lifecycle = createFlowsafeRunnerLifecycle(
+      { systemPrincipalId: 'composer-system', humanNotifications },
+      env,
+    );
+    await lifecycle.reconcileApprovals?.('wf', {
+      runId: 'run-request',
+      status: 'suspended',
+      suspended: [['gate']],
+      suspendedAt: { gate: 1 },
+      requestedBy: 'operator',
+      requestedByKind: 'human',
+    });
+    const fence = executionFenceFor(env.DB);
+    await fence.seed('open');
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    capturedLogs();
+
+    expect(
+      await worker.runMaintenanceDuty('humanNotification', env),
+    ).toMatchObject({ ok: true });
+    expect(deliver).not.toHaveBeenCalled();
+    await fence.transition({ expected: 'migration-locked', next: 'open' });
+    expect(
+      await worker.runMaintenanceDuty('humanNotification', env),
+    ).toMatchObject({ ok: true });
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ event: 'created', attempts: 1 }),
+      expect.objectContaining({ runId: 'run-request' }),
+      expect.any(AbortSignal),
+    );
   });
 
   it('schedules the configured remote-step expiry duty and reports its health', async () => {
@@ -3944,8 +4393,11 @@ describe('createFlowsafeWorker drain inventory', () => {
     expect(body.categories).toContainEqual(
       expect.objectContaining({ category: 'remote-steps', class: 'work' }),
     );
-    expect(body.categories.filter((c) => c.class === 'standing')).toHaveLength(
-      2,
+    expect(body.categories).toContainEqual(
+      expect.objectContaining({
+        category: 'open-questions',
+        class: 'standing',
+      }),
     );
     expect(body.unenumerable.map((entry) => entry.name)).toContain(
       'run-owner-recovery-journal',

@@ -15,6 +15,7 @@
 // records that carry grants are minted in-process from an observed suspension,
 // never from a request body.
 
+import { DoStatusError } from '../do-runner/do-status-error.js';
 import { isExecutionFenceRefusal } from '../do-runner/execution-fence.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
 import {
@@ -75,6 +76,7 @@ export const TCB_ONLY_CREATE_FIELDS = [
   'requestedByKind',
   'onBehalfOf',
   'resumeTarget',
+  'answersSchema',
 ] as const;
 
 /**
@@ -167,6 +169,9 @@ function errorResponse(error: unknown): Response {
       error: error.message,
       ...(error instanceof ApprovalConflictError
         ? { currentStatus: error.currentStatus }
+        : {}),
+      ...(code === 'invalid' && error instanceof DoStatusError
+        ? { reason: error.reason }
         : {}),
     },
     APPROVAL_ERROR_STATUS[code],
@@ -399,6 +404,7 @@ export function createApprovalRouter(
               {
                 decision: body.decision as ApprovalDecision,
                 comment: body.comment as string | undefined,
+                answers: body.answers,
               },
               actor,
             ),
@@ -416,6 +422,7 @@ export function createApprovalRouter(
               {
                 decision: body.decision as ApprovalDecision,
                 comment: body.comment as string | undefined,
+                answers: body.answers,
               },
               actor,
             ),

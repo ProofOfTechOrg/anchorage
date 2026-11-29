@@ -40,7 +40,7 @@ Compatibility:
 | `@proofoftech/flowsafe/agent-host` | Server-only guarded-agent catalogs, authenticated run routes, thread hosting, NDJSON observation, and approval-only resume |
 | `@proofoftech/flowsafe/approval-api` | Approval records, actor resolver, service, deployment store, REST router, grants, SLA, retention, notifications, and stream events |
 | `@proofoftech/flowsafe/do-runner` | Durable Object runner, D1 storage, deployment sentinel, run summaries, snapshot provenance, identities, pub/sub, and retention |
-| `@proofoftech/flowsafe/do-runner/constants` | Suspension deadline values, duration validation, and timeout detection |
+| `@proofoftech/flowsafe/do-runner/constants` | Suspension deadline values, duration validation, timeout detection, and reserved payload keys `SUSPENSION_QUESTION_PAYLOAD_KEY` and `SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY` |
 | `@proofoftech/flowsafe/do-runner/testing` | Timeout resume fixtures for workflow tests |
 | `@proofoftech/flowsafe/approval-ui` | Styling-library-agnostic React dashboard, DOM-free API client, headless hook, and live transport |
 | `@proofoftech/flowsafe/host-kit` | Authenticator and verifier seams, topologies, run/stream routers, approval bridges, and composed Worker |
@@ -141,9 +141,21 @@ Durable-agent records produce `tool-call` scope. Workflow gates produce exact `s
 
 The same durable tool call may retry with its persisted `toolCallId`; a new model tool call requires approval. Legacy records without explicit scope and legacy connector ID arrays fail closed.
 
+## Pause a workflow run
+
+Send `POST /runs/:workflowId/:runId/pause` with a `reason` of 1 to 500 characters. See the [runtime lifecycle guide](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#pause-a-run) for scheduled runs and workflows that suspend inside `foreach`.
+
+| Run summary | Workflow state |
+| --- | --- |
+| `running` with `pauseRequestedAt` | The pause is pending. The running entry can finish. |
+| `suspended` with `pauseRequestedAt` | The run still waits on its current suspension. |
+| `paused` with `pausedAt` | The run holds no execution. Its deadline and terminate remain available. |
+
+Send `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` set to the run summary's `pauseGeneration` to continue the run.
+
 ## Terminate runs and enforce deadlines
 
-The composed host mounts `POST /runs/:workflowId/:runId/terminate`. It transitions `running`, waiting, retry, and suspended runs to `cancelled`. The summary contains this exact structured reason:
+The composed host mounts `POST /runs/:workflowId/:runId/terminate`. It transitions `running`, waiting, retry, suspended, and paused runs to `cancelled`. The summary contains this exact structured reason:
 
 ```json
 {
