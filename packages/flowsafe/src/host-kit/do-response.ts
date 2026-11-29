@@ -285,12 +285,12 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
   )
     invalid();
   for (const key of ['pauseRequestedAt', 'pausedAt', 'pauseGeneration']) {
-    const value = summary[key];
+    const field = summary[key];
     if (
-      value !== undefined &&
-      (typeof value !== 'number' ||
-        !Number.isSafeInteger(value) ||
-        value < (key === 'pauseGeneration' ? 1 : 0))
+      field !== undefined &&
+      (typeof field !== 'number' ||
+        !Number.isSafeInteger(field) ||
+        field < (key === 'pauseGeneration' ? 1 : 0))
     )
       invalid();
   }

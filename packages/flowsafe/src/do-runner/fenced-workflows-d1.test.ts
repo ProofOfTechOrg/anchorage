@@ -306,7 +306,7 @@ describe('cooperative pause entry boundary', () => {
           .filter(isEntryBoundarySnapshot)
           .map(
             (snapshot) =>
-              snapshot.serializedStepGraph[snapshot.activePaths[0]!]?.type,
+              snapshot.serializedStepGraph[snapshot.activePaths[0] ?? -1]?.type,
           ),
       ),
     ).toEqual(
