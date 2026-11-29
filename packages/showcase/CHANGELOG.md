@@ -1,5 +1,13 @@
 # showcase
 
+## 0.0.36
+
+### Patch Changes
+
+- Updated dependencies [fb9610e]
+  - @proofoftech/breakwater@0.18.0
+  - @proofoftech/flowsafe@0.31.0
+
 ## 0.0.35
 
 ### Patch Changes
