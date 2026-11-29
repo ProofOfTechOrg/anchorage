@@ -290,6 +290,8 @@ The fixed maintenance Durable Object schedules these independent duties:
 3. Retention purge
 4. Schedule fire tick, when enabled
 5. Notification dispatch, when enabled
+6. Remote-step notification recovery, when enabled
+7. Remote-step expiry, when enabled
 
 Each alarm persists its successor before running exactly one due duty. If several duties are due, the object schedules an immediate follow-up alarm. A termination during one duty cannot starve another duty or break the alarm chain.
 
@@ -303,6 +305,10 @@ Within the purge invocation, each domain is failure-isolated:
 - schedule trigger history;
 - terminal background tasks;
 - host-owned extra duties.
+
+If your host uses a remote-step journal, configure `remoteStepExpiryTick` to return `createRemoteStepExpirySweep({ journal })` from `@proofoftech/flowsafe/host-kit`. Set `maintenance.remoteStepExpiryIntervalMs` to a positive integer in milliseconds. Configure both settings to enable the duty. The duty runs while the execution fence is `open` or `draining`.
+
+Read `nextRemoteStepExpiryAt`, `lastRemoteStepExpiryAt`, `lastRemoteStepExpiryAttemptAt`, and `lastRemoteStepExpiryError` at `GET /admin/maintenance-status`. The `remote-step-expiry` log reports settlements, replays, skipped live runs, suspended runs, and refusals. The sweep’s `limit` defaults to 16 settlements and accepts integers from 1 to 100.
 
 Provisioning must authenticate `POST /admin/ensure-maintenance` after deployment. The drift watchdog reads `GET /admin/maintenance-status` and re-arms a missing or stale alarm. Provider polling and background recovery also use Durable Object alarms.
 

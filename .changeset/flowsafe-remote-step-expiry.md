@@ -1,0 +1,5 @@
+---
+"@proofoftech/flowsafe": minor
+---
+
+Add `RemoteStepJournal.settleExpiredInvocation` and `settleExpiredInvocations`, which settle a `pending` or `dispatched` remote-step invocation with no retained result to `failed` / `deadline-expired` once its deadline has passed and its run can no longer use a result (the run is terminal or gone, or the run's own deadline has passed, or a workflow run has no deadline of its own), and the `remoteStepExpiry` maintenance duty (`remoteStepExpiryTick`, `maintenance.remoteStepExpiryIntervalMs`, `createRemoteStepExpirySweep`). A late result on a live run with a later run deadline stays usable. `recordResult` and `consumePermit` refuse a settled invocation before calling the host verifier. The drain inventory adds the `informational` class and the `expired-remote-steps` category; settled and unusable remote steps, including `failed` / `deadline-expired` rows with a retained result, no longer count as `remote-steps` work. Code that switches over `InventoryCategoryClass` or `InventoryCategory` must handle the new members.

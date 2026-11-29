@@ -20,13 +20,6 @@
 // operator draining a deployment may ignore it. The guarantee an operator reads
 // off an empty inventory is only ever as good as that obligation.
 //
-// TWO CLASSES, because a drain proof defined over everything can never pass.
-// `work` is what must reach empty: runs, approvals awaiting a decision, queued
-// tasks, pending dispatches, unsettled reservations. `standing` is configuration
-// that ARMS future work — schedules, provider subscriptions — and by design it
-// never empties; a deployment with three cron schedules is drainable, and
-// demanding otherwise would make the proof unreachable rather than strict.
-//
 // ZERO SIDE EFFECTS, MECHANICALLY. Every read here is a bare SELECT. Nothing
 // calls `#ensureSchema`, because a lazy `CREATE TABLE IF NOT EXISTS` is a WRITE
 // and the whole value of this surface is that an operator can run it against a
@@ -116,14 +109,14 @@ const SIGNAL_SUBSCRIPTIONS_INVENTORY_TABLE = 'flowsafe_signal_subscriptions';
  *
  * `work` is outstanding obligation: something is expected to happen and has not
  * happened yet. `standing` is configuration that survives the migration and is
- * reported so an operator can reconcile it on the far side, never so they can
- * wait for it to disappear.
+ * reported for reconciliation. `informational` is historical or unusable state
+ * reported for inspection.
  */
-export type InventoryCategoryClass = 'work' | 'standing';
+export type InventoryCategoryClass = 'work' | 'standing' | 'informational';
 
 /**
  * Every category name, in the order the index reports them: work first, then
- * standing.
+ * standing and informational categories.
  */
 export const INVENTORY_CATEGORIES = [
   'runs',
@@ -136,6 +129,7 @@ export const INVENTORY_CATEGORIES = [
   'start-reservations',
   'schedules',
   'signal-subscriptions',
+  'expired-remote-steps',
 ] as const;
 
 /** One inventory category's name. */
@@ -259,6 +253,7 @@ export type InventoryTableAccounting =
   | {
       /** Rows of this table are reported under this category. */
       readonly category: InventoryCategory;
+      readonly informational?: readonly InventoryCategory[];
     }
   | {
       /**
@@ -313,7 +308,10 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
   {
     table: REMOTE_STEP_TABLE,
     purpose: 'durable remote tool invocations and their dispatch permits',
-    accounting: { category: 'remote-steps' },
+    accounting: {
+      category: 'remote-steps',
+      informational: ['expired-remote-steps'],
+    },
   },
   {
     table: APPROVALS_TABLE,
@@ -582,6 +580,13 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: SIGNAL_SUBSCRIPTIONS_INVENTORY_TABLE,
       holds:
         'an armed provider subscription routing an external resource to a thread — carried, not drained',
+    },
+    {
+      category: 'expired-remote-steps',
+      class: 'informational',
+      table: REMOTE_STEP_TABLE,
+      holds:
+        'remote invocations closed without an applied result or expired invocations whose runs are terminal or gone',
     },
   ];
 
@@ -911,8 +916,8 @@ export class DeploymentInventory {
       );
     }
     const query =
-      category === 'remote-steps'
-        ? await this.#remoteStepQuery()
+      category === 'remote-steps' || category === 'expired-remote-steps'
+        ? await this.#remoteStepQuery(category)
         : this.#queryFor(category);
     const table = this.#tableFor(descriptor);
     const cursor = parseCursor(options.cursor, category, query.key.length);
@@ -979,28 +984,74 @@ export class DeploymentInventory {
       : descriptor.table;
   }
 
-  async #remoteStepQuery(): Promise<CategoryQuery> {
+  async #remoteStepQuery(
+    category: 'remote-steps' | 'expired-remote-steps',
+  ): Promise<CategoryQuery> {
+    const now = this.#now();
     const base = this.#queryFor('remote-steps');
     const { results } = await this.#db
       .prepare('SELECT name FROM pragma_table_xinfo(?)')
       .bind(REMOTE_STEP_TABLE)
       .all<{ name: unknown }>();
     const columns = new Set(results.map((row) => row.name));
-    if (!columns.has('operation_state')) return base;
-    if (!columns.has('resume_admitted_at'))
+    const hasOperations = columns.has('operation_state');
+    if (hasOperations && !columns.has('resume_admitted_at'))
       throw new Error('remote step inventory schema is unreadable');
+    const snapshotTable = `${this.#prefix}${SNAPSHOT_TABLE}`;
+    const { results: snapshotTables } = await this.#db
+      .prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE",
+      )
+      .bind(snapshotTable)
+      .all();
+    const hasSnapshotTable = snapshotTables.length !== 0;
+    const noLiveRun = hasSnapshotTable
+      ? `AND NOT EXISTS (
+      SELECT 1 FROM "${snapshotTable}" AS s
+      WHERE s.workflow_name = ${REMOTE_STEP_TABLE}.workflow_id
+        AND s.run_id = ${REMOTE_STEP_TABLE}.run_id
+        AND CASE WHEN json_valid(s.snapshot)
+          THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS NOT TRUE ELSE 1 END)`
+      : '';
+    const expired = `(${hasOperations ? 'operation_state IS NULL AND ' : ''}(
+      (status = 'failed' AND settlement_outcome IN ('deadline-expired', 'terminal-not-success'))
+      OR (status IN ('pending', 'dispatched') AND result_json IS NULL AND deadline_at <= ?
+        AND table_prefix = ? ${noLiveRun}))) IS TRUE`;
+    const binds = [
+      now,
+      this.#prefix,
+      ...(hasSnapshotTable ? RUN_TERMINAL_STATUSES : []),
+    ];
+    const detail = hasOperations
+      ? [
+          ...base.detail,
+          'operation_state',
+          'resume_admitted_at',
+          'settlement_outcome',
+        ]
+      : base.detail;
+    if (category === 'expired-remote-steps') {
+      return {
+        ...base,
+        binds,
+        where: expired,
+        detail: [
+          ...detail,
+          ...(hasOperations ? [] : ['settlement_outcome']),
+          'settled_at',
+        ],
+      };
+    }
+    const unresolvedOperations = hasOperations
+      ? `OR
+      (operation_state IN ('resume-admitted', 'unresolved')
+        AND status IN ('failed', 'settled') AND settlement_outcome IS NOT 'applied')`
+      : '';
     return {
       ...base,
-      detail: [
-        ...base.detail,
-        'operation_state',
-        'resume_admitted_at',
-        'settlement_outcome',
-      ],
-      where: `((${base.where}) OR
-        (operation_state IN ('resume-admitted', 'unresolved')
-          AND status IN ('failed', 'settled')
-          AND settlement_outcome IS NOT 'applied'))`,
+      binds,
+      detail,
+      where: `(((${base.where}) AND NOT (${expired})) ${unresolvedOperations})`,
     };
   }
 
@@ -1083,6 +1134,7 @@ export class DeploymentInventory {
           annotate: annotateRunOwners,
         };
       case 'remote-steps':
+      case 'expired-remote-steps':
         return {
           key: ['invocation_id'],
           detail: [

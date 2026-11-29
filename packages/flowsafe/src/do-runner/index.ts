@@ -225,8 +225,11 @@ export { mintThreadId, resourceIdFromKey } from './memory-id.js';
 export { isPathSafeId, PATH_SAFE_ID_PATTERN } from './path-safe-id.js';
 export type { HostPubSub } from './pubsub.js';
 export { createHostPubSub } from './pubsub.js';
+export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,
+  type RemoteStepExpirySettlement,
+  type RemoteStepExpirySweepResult,
   type RemoteStepInvocation,
   RemoteStepJournal,
   type RemoteStepNotificationOperation,

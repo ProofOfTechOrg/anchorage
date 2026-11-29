@@ -49,6 +49,7 @@ import type {
   StartIdempotencyStore,
 } from '../do-runner/index.js';
 import {
+  admitsDrainableExecution,
   assertExecutionFenceState,
   DEPLOYMENT_IDENTITY_HEADER,
   DeploymentIdentityError,
@@ -182,23 +183,27 @@ export interface MaintenanceHealth {
   nextTickAt?: number;
   nextNotificationAt?: number;
   nextRemoteStepRecoveryAt?: number;
+  nextRemoteStepExpiryAt?: number;
   lastSweepAt?: number;
   lastPurgeAt?: number;
   lastTickAt?: number;
   lastNotificationAt?: number;
   lastRemoteStepRecoveryAt?: number;
+  lastRemoteStepExpiryAt?: number;
   lastDeadlineAt?: number;
   lastSweepAttemptAt?: number;
   lastPurgeAttemptAt?: number;
   lastTickAttemptAt?: number;
   lastNotificationAttemptAt?: number;
   lastRemoteStepRecoveryAttemptAt?: number;
+  lastRemoteStepExpiryAttemptAt?: number;
   lastDeadlineAttemptAt?: number;
   lastSweepError?: string;
   lastPurgeError?: string;
   lastTickError?: string;
   lastNotificationError?: string;
   lastRemoteStepRecoveryError?: string;
+  lastRemoteStepExpiryError?: string;
   lastDeadlineError?: string;
 }
 
@@ -408,7 +413,8 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
    * duty receives its own alarm invocation; `tickIntervalMs` is required when
    * `scheduleTick` is configured and omitted otherwise, and
    * `notificationIntervalMs` likewise with `notificationTick`, and
-   * `remoteStepRecoveryIntervalMs` with `remoteStepRecoveryTick`.
+   * `remoteStepRecoveryIntervalMs` with `remoteStepRecoveryTick`, and
+   * `remoteStepExpiryIntervalMs` with `remoteStepExpiryTick`.
    */
   maintenance: {
     sweepIntervalMs: number;
@@ -416,6 +422,7 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
     tickIntervalMs?: number;
     notificationIntervalMs?: number;
     remoteStepRecoveryIntervalMs?: number;
+    remoteStepExpiryIntervalMs?: number;
     /** Deadline duty cadence. Defaults to sweepIntervalMs. */
     deadlineIntervalMs?: number;
     /** Maximum runs per deadline pass. Default 100. */
@@ -592,6 +599,7 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
    */
   notificationTick?: (env: Env) => () => Promise<unknown>;
   remoteStepRecoveryTick?: (env: Env) => () => Promise<unknown>;
+  remoteStepExpiryTick?: (env: Env) => () => Promise<unknown>;
   /**
    * Extra purge duties. The
    * returned fields fold into the ONE combined `{type:'maintenance'}` log
@@ -805,7 +813,8 @@ export type MaintenanceDuty =
   | 'purge'
   | 'tick'
   | 'notification'
-  | 'remoteStepRecovery';
+  | 'remoteStepRecovery'
+  | 'remoteStepExpiry';
 
 /**
  * The cursor seam a duty resumes from and advances. Each field is optional
@@ -860,6 +869,11 @@ const INJECTED_TICK_DUTIES = {
     builder: 'remoteStepRecoveryTick',
     interval: 'remoteStepRecoveryIntervalMs',
     logType: 'remote-step-notification-recovery',
+  },
+  remoteStepExpiry: {
+    builder: 'remoteStepExpiryTick',
+    interval: 'remoteStepExpiryIntervalMs',
+    logType: 'remote-step-expiry',
   },
 } as const;
 
@@ -1557,6 +1571,12 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
     env: Env,
   ): Promise<MaintenanceOutcome> {
     const { builder, logType } = INJECTED_TICK_DUTIES[duty];
+    if (
+      duty === 'remoteStepExpiry' &&
+      config.remoteStepExpiryTick &&
+      !admitsDrainableExecution(await executionFenceForEnv(env).read())
+    )
+      return { ok: true, value: undefined };
     const tick = config[builder]?.(env);
     if (!tick) {
       // The duty ran but its builder is not wired — a misconfig. Do not fall
@@ -1988,6 +2008,7 @@ const DUTY_ORDER = [
   'tick',
   'notification',
   'remoteStepRecovery',
+  'remoteStepExpiry',
 ] as const;
 
 export type MaintenanceDurableObjectConstructor<Env extends FlowsafeWorkerEnv> =
@@ -2012,6 +2033,7 @@ export function createFlowsafeMaintenanceDurableObject<
     tick: config.maintenance.tickIntervalMs,
     notification: config.maintenance.notificationIntervalMs,
     remoteStepRecovery: config.maintenance.remoteStepRecoveryIntervalMs,
+    remoteStepExpiry: config.maintenance.remoteStepExpiryIntervalMs,
   };
   for (const duty of DUTY_ORDER) {
     const interval = intervals[duty];
@@ -2400,6 +2422,12 @@ const DUTY_HEALTH_FIELDS = {
     last: 'lastRemoteStepRecoveryAt',
     attempt: 'lastRemoteStepRecoveryAttemptAt',
     error: 'lastRemoteStepRecoveryError',
+  },
+  remoteStepExpiry: {
+    next: 'nextRemoteStepExpiryAt',
+    last: 'lastRemoteStepExpiryAt',
+    attempt: 'lastRemoteStepExpiryAttemptAt',
+    error: 'lastRemoteStepExpiryError',
   },
 } as const satisfies Record<
   MaintenanceDuty,

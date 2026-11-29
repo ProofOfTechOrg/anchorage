@@ -56,6 +56,7 @@ export {
   type InitialTerminalizationResult,
 } from '../do-runner/fenced-workflow-capability.js';
 export { isDefinitiveInitialAdmissionRefusal } from '../do-runner/initial-admission-refusal.js';
+export { createRemoteStepExpirySweep } from '../do-runner/remote-step-expiry.js';
 export type { RunTerminalCleanup } from '../do-runner/run-lifecycle.js';
 export type {
   D1RunAddress,
