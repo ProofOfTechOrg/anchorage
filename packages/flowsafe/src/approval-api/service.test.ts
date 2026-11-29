@@ -370,6 +370,9 @@ describe('ApprovalService.create', () => {
       { requestedBy: 'requester\nforged' },
       { requestedBy: 42 as unknown as string },
       { requestedByKind: 'human' },
+      { onBehalfOf: '' },
+      { onBehalfOf: 'r'.repeat(201) },
+      { onBehalfOf: 'requester\nforged' },
       // runScoped is a capability switch (mints on every leg of the run), so
       // only a real boolean opts in — never a truthy string from a lax caller.
       { runScoped: 'true' as unknown as boolean },
@@ -1450,6 +1453,58 @@ describe('ApprovalService.metrics', () => {
 });
 
 describe('ApprovalService self-approval control', () => {
+  const requester: ApprovalActor = { id: 'human-1', role: 'reviewer' };
+
+  it.each([
+    'human',
+    'system',
+  ] as const)('bars the human named on an approval filed by a %s principal', async (kind) => {
+    const harness = makeHarness();
+    const approval = input({ onBehalfOf: requester.id });
+    const { record } =
+      kind === 'human'
+        ? await harness.service.create(approval, ADMIN)
+        : await harness.service.createAsPrincipal(
+            approval,
+            trustAutomationPrincipal(SWEEP_PRINCIPAL),
+          );
+
+    expect(record).toMatchObject({
+      requestedBy: kind === 'human' ? ADMIN.id : SWEEP_PRINCIPAL.id,
+      requestedByKind: kind,
+      onBehalfOf: requester.id,
+    });
+    await expect(
+      harness.service.decide(record.id, { decision: 'approve' }, requester),
+    ).rejects.toBeInstanceOf(ApprovalAuthzError);
+    await expect(
+      harness.service.decide(
+        record.id,
+        { decision: 'approve' },
+        {
+          id: 'reviewer-2',
+          role: 'reviewer',
+        },
+      ),
+    ).resolves.toMatchObject({ record: { status: 'approved' } });
+  });
+
+  it('audits a permitted on-behalf self-decision under the role exemption', async () => {
+    const harness = makeHarness({ allowSelfDecision: { roles: ['reviewer'] } });
+    const record = await seedPending(harness, { onBehalfOf: requester.id });
+
+    await expect(
+      harness.service.decide(record.id, { decision: 'approve' }, requester),
+    ).resolves.toMatchObject({ record: { status: 'approved' } });
+    expect(harness.events).toContainEqual(
+      expect.objectContaining({
+        action: 'approval.decide',
+        decision: 'allowed',
+        detail: expect.objectContaining({ selfDecision: true }),
+      }),
+    );
+  });
+
   it('distinguishes automated requesters from humans with the same id and treats legacy rows as human', async () => {
     const harness = makeHarness();
     const sharedReviewer: ApprovalActor = {
@@ -1652,13 +1707,6 @@ describe('ApprovalService self-approval control', () => {
 });
 
 describe('ApprovalService cross-gate separation of duties', () => {
-  // The gap this closes: resumeRunWithRequeue attributes gate B to the gate-A
-  // decider (so the requestedBy self-check already bars them), but a gate filed
-  // by reconciliation carries the run's recorded requester, which is not always
-  // the gate-A approver (a system-started run, or a timeout resume recorded by
-  // flowsafe before 0.24.0, records a system principal). The bar below is derived
-  // from the run's APPROVED history instead, so it catches BOTH filings.
-
   it("refuses the gate-A approver at gate B even when gate B's requester is a system principal", async () => {
     // #given — ray approves gate A; the run advances and re-suspends at gate B,
     // whose recorded requester is a system principal (NOT ray)
@@ -1699,8 +1747,7 @@ describe('ApprovalService cross-gate separation of duties', () => {
       expect.objectContaining({
         action: 'approval.decide',
         decision: 'denied',
-        reason:
-          'cross-gate separation of duties: this actor approved an earlier gate of the run',
+        reason: expect.stringContaining('cross-gate separation of duties'),
       }),
     );
   });
@@ -1735,95 +1782,66 @@ describe('ApprovalService cross-gate separation of duties', () => {
     expect(decided.record.status).toBe('approved');
   });
 
-  it('does NOT block two independent parallel gates one reviewer clears', async () => {
-    // #given — two gates filed TOGETHER before any decision (a .parallel() split)
+  it.each([
+    'approve',
+    'reject',
+  ] as const)('permits a reviewer to decide a parallel gate after they %s its sibling', async (decision) => {
     const harness = makeHarness();
-    const gate1 = await seedPending(harness, {
-      runId: 'acme_run-par',
-      stepPath: ['branchA'],
-    });
-    const gate2 = await seedPending(harness, {
-      runId: 'acme_run-par',
-      stepPath: ['branchB'],
-    });
-    // Decisions happen AFTER both were filed, so a prior approval's decidedAt is
-    // strictly LATER than the sibling's createdAt — the causal anchor never fires.
+    const gate1 = await seedPending(harness, { stepPath: ['branchA'] });
+    const gate2 = await seedPending(harness, { stepPath: ['branchB'] });
     harness.advance(1000);
 
-    // #when — ray decides both
-    const firstDecision = await harness.service.decide(
-      gate1.id,
-      { decision: 'approve' },
-      REVIEWER,
-    );
-    const secondDecision = await harness.service.decide(
-      gate2.id,
-      { decision: 'approve' },
-      REVIEWER,
-    );
-
-    // #then — both clear: independent parallel gates are not over-blocked
-    expect(firstDecision.record.status).toBe('approved');
-    expect(secondDecision.record.status).toBe('approved');
+    await harness.service.decide(gate1.id, { decision }, REVIEWER);
+    await expect(
+      harness.service.decide(gate2.id, { decision: 'approve' }, REVIEWER),
+    ).resolves.toMatchObject({ record: { status: 'approved' } });
   });
 
-  it('a prior same-actor REJECTION does not bar a later re-review gate (approved-only scope)', async () => {
-    // #given — ray REJECTS gate A (reject -> revise); the re-review gate is filed
+  it('bars a prior rejecter at a later gate filed under the original run requester', async () => {
     const harness = makeHarness();
-    const gateA = await seedPending(harness, {
-      runId: 'acme_run-rej',
-      stepPath: ['review'],
-    });
+    const gateA = await seedPending(harness, { stepPath: ['gateA'] });
     await harness.service.decide(gateA.id, { decision: 'reject' }, REVIEWER);
     harness.advance(1000);
-    const reReview = await harness.service.create(
-      input({
-        runId: 'acme_run-rej',
-        stepPath: ['review'],
-        requestedBy: 'flowsafe-system',
-      }),
-      OPERATOR,
-    );
+    const gateB = await seedPending(harness, { stepPath: ['gateB'] });
 
-    // #when — ray re-reviews the revised submission
-    const decided = await harness.service.decide(
-      reReview.record.id,
-      { decision: 'approve' },
-      REVIEWER,
-    );
-
-    // #then — allowed: a rejection is a denial, not an advancement, so the
-    // approved-only history query excludes it and the normal cycle is unbroken
-    expect(decided.record.status).toBe('approved');
+    await expect(
+      harness.service.decide(gateB.id, { decision: 'approve' }, REVIEWER),
+    ).rejects.toBeInstanceOf(ApprovalAuthzError);
+    await expect(harness.store.get(gateB.id)).resolves.toMatchObject({
+      status: 'pending',
+    });
   });
 
-  it('still lets the demo admin ({ roles: [admin] }) clear both gates of a run', async () => {
-    // #given — the single-operator config: admin is exempt from SoD entirely
-    const harness = makeHarness({ allowSelfDecision: { roles: ['admin'] } });
-    const gateA = await seedPending(harness, {
-      runId: 'acme_run-adm',
-      stepPath: ['gateA'],
+  it('does not bar a reviewer whose id matches a system superseder', async () => {
+    const harness = makeHarness();
+    const gateA = await seedPending(harness, { stepPath: ['gateA'] });
+    const system = trustAutomationPrincipal({
+      kind: 'system',
+      id: REVIEWER.id,
+      purpose: 'approval-reconcile',
     });
-    await harness.service.decide(gateA.id, { decision: 'approve' }, ADMIN);
+    await harness.service.supersedeStaleAsPrincipal(gateA.id, system, 'stale');
     harness.advance(1000);
-    const gateB = await harness.service.create(
-      input({
-        runId: 'acme_run-adm',
-        stepPath: ['gateB'],
-        requestedBy: 'flowsafe-system',
-      }),
-      OPERATOR,
-    );
+    const gateB = await seedPending(harness, { stepPath: ['gateB'] });
 
-    // #when — the SAME admin decides gate B
-    const decided = await harness.service.decide(
-      gateB.record.id,
-      { decision: 'approve' },
-      ADMIN,
-    );
+    await expect(
+      harness.service.decide(gateB.id, { decision: 'approve' }, REVIEWER),
+    ).resolves.toMatchObject({ record: { status: 'approved' } });
+  });
 
-    // #then — the exemption skips BOTH the requestedBy self-check and this bar
-    expect(decided.record.status).toBe('approved');
+  it.each([
+    'approve',
+    'reject',
+  ] as const)('exempts the configured admin after they %s an earlier gate', async (decision) => {
+    const harness = makeHarness({ allowSelfDecision: { roles: ['admin'] } });
+    const gateA = await seedPending(harness, { stepPath: ['gateA'] });
+    await harness.service.decide(gateA.id, { decision }, ADMIN);
+    harness.advance(1000);
+    const gateB = await seedPending(harness, { stepPath: ['gateB'] });
+
+    await expect(
+      harness.service.decide(gateB.id, { decision: 'approve' }, ADMIN),
+    ).resolves.toMatchObject({ record: { status: 'approved' } });
   });
 
   it('a run where the actor has no prior approval is unaffected (per-run scope)', async () => {
@@ -1852,13 +1870,12 @@ describe('ApprovalService cross-gate separation of duties', () => {
     expect(decided.record.status).toBe('approved');
   });
 
-  it('reads the COMPLETE approved history via after-cursor paging, barring a causally-prior approval past the default page', async () => {
-    // #given — a run with MORE approved records than one default page holds. The
-    // filler (page 1) was decided by admin; the ONE record decided by ray sits
-    // on a LATER page (newest createdAt). A single default-bounded first page
-    // would miss it and fail the bar OPEN — this pins the after-cursor paging.
+  it.each([
+    'approved',
+    'rejected',
+  ] as const)('bars a causally prior %s gate past the default page', async (status) => {
     const harness = makeHarness();
-    const runId = 'acme_run-page';
+    const runId = 'run-paged-history';
     const base = new Date(T0).toISOString();
     for (let index = 0; index < MAX_APPROVAL_LIST_LIMIT; index += 1) {
       await harness.store.create({
@@ -1869,45 +1886,33 @@ describe('ApprovalService cross-gate separation of duties', () => {
         title: `filler ${index}`,
         connectors: [],
         priority: 'normal',
-        status: 'approved',
+        status,
         createdAt: base,
         updatedAt: base,
         decidedBy: ADMIN.id,
         decidedAt: base,
       });
     }
-    // ray's causally-prior approval — newest createdAt, so it lands on page 2
-    const rayApprovedAt = new Date(T0 + 1000).toISOString();
+    const priorAt = new Date(T0 + 1000).toISOString();
     await harness.store.create({
-      id: 'ray-prior',
+      id: 'prior-decision',
       workflowId: 'wf',
       runId,
-      stepPath: ['gateRay'],
-      title: 'ray approved an earlier gate',
+      stepPath: ['gateA'],
+      title: 'Earlier gate',
       connectors: [],
       priority: 'normal',
-      status: 'approved',
-      createdAt: rayApprovedAt,
-      updatedAt: rayApprovedAt,
+      status,
+      createdAt: priorAt,
+      updatedAt: priorAt,
       decidedBy: REVIEWER.id,
-      decidedAt: rayApprovedAt,
+      decidedAt: priorAt,
     });
 
-    // gate B, filed AFTER ray's approval (createdAt >= ray's decidedAt)
     harness.advance(2000);
-    const gateB = await harness.service.create(
-      input({ runId, stepPath: ['gateB'], requestedBy: 'flowsafe-system' }),
-      OPERATOR,
-    );
-
-    // #when / #then — ray is barred: the paging read reached page 2 and found
-    // ray's causally-prior approval past the 500-record default page
+    const gateB = await seedPending(harness, { runId, stepPath: ['gateB'] });
     await expect(
-      harness.service.decide(
-        gateB.record.id,
-        { decision: 'approve' },
-        REVIEWER,
-      ),
+      harness.service.decide(gateB.id, { decision: 'approve' }, REVIEWER),
     ).rejects.toBeInstanceOf(ApprovalAuthzError);
   });
 

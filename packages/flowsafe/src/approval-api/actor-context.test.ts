@@ -6,6 +6,7 @@ import {
   MUTATION_EPOCH_HEADER,
 } from '../do-runner/execution-admission.js';
 import { EXECUTION_PRINCIPAL_HEADER } from '../do-runner/execution-principal-header.js';
+import { RUN_REQUESTER_HEADER } from '../do-runner/run-requester.js';
 import {
   type ActorContext,
   ActorResolutionError,
@@ -681,6 +682,7 @@ describe('createActorResolver boundary validation', () => {
   it.each([
     DEPLOYMENT_IDENTITY_HEADER,
     EXECUTION_PRINCIPAL_HEADER,
+    RUN_REQUESTER_HEADER,
     'x-flowsafe-actor',
     'x-flowsafe-role',
     'x-flowsafe-tenant',

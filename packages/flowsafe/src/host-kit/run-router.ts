@@ -7,6 +7,7 @@ import {
   ActorResolutionError,
   type ActorResolver,
   type ApprovalRecord,
+  type ApprovalRole,
   type ExecutionPrincipal,
   type ExecutionPrincipalKind,
   RUN_START_ROLES,
@@ -36,13 +37,26 @@ import {
   type StartReservation,
   type StartReservationReading,
 } from '../do-runner/index.js';
+import {
+  captureRunRequester,
+  type RunRequester,
+} from '../do-runner/run-requester.js';
 import { assertRunInputDepth } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
-import { internalErrorResponse } from '../internal-error-response.js';
+import {
+  internalErrorMessage,
+  internalErrorResponse,
+} from '../internal-error-response.js';
 import { queueApprovalForSuspension } from './approval-bridge.js';
 import { requireResourceAccess } from './resource-access.js';
 import { RunRouteError, runRouteErrorBody } from './run-route-error.js';
 import type { WorkflowMeta } from './workflow-meta.js';
+
+export type RunRequesterResolver = (
+  context: ActorContext,
+  request: Request,
+  target: { readonly workflowId: string },
+) => RunRequester | null | undefined | Promise<RunRequester | null | undefined>;
 
 export interface RunRouterOptions {
   /**
@@ -85,7 +99,7 @@ export interface RunRouterOptions {
    * fall back to guessing.
    */
   startIdempotency: RunRouterStartIdempotency;
-  /** Host topology: in-process runtime, or a DO stub fetch. */
+  /** Start through an in-process runtime or a DO stub and preserve any supplied runRequester in the summary. */
   start: (input: RunStartInput) => Promise<RunSummary>;
   status: (
     workflowId: string,
@@ -105,6 +119,14 @@ export interface RunRouterOptions {
     principal: ExecutionPrincipal,
     replayOnly: boolean,
   ) => Promise<RunSummary>;
+  /**
+   * Derive the requester from host-authenticated identity after body parsing.
+   * Return null or undefined to start without a requester. Throws, including
+   * RunRouteError, return HTTP 503. Use beforeStart for caller-safe refusals.
+   */
+  resolveRunRequester?: RunRequesterResolver;
+  /** Roles that may start with a resolved requester. Defaults to admin and operator. */
+  runRequesterRoles?: readonly ApprovalRole[];
   /** Host policy that must pass immediately before a validated run start. */
   beforeStart?: (
     context: ActorContext,
@@ -139,9 +161,9 @@ export interface RunRouterOptions {
    * Absent, a status read files nothing: a gate a DurableObjectRunner reaches
    * on its own, such as the gate after a timer's timeout resume, is then filed
    * only by the run object's DurableObjectRunLifecycleHooks.reconcileApprovals,
-   * and a host that wires neither never files it. Hosts wire
-   * reconcileApprovalsOnStatus(systemPrincipalId) here, optionally wrapped for
-   * waitUntil-detachment.
+   * and a host that wires neither never files it. Pass the topology's
+   * authoritative reader to `reconcileApprovalsOnStatus`, or to its detached
+   * counterpart, to check filings from status and start replay against storage.
    */
   reconcileApprovals?: (
     context: ActorContext,
@@ -197,6 +219,8 @@ export interface RunStartInput {
   requestContext?: Record<string, unknown>;
   /** Full trusted identity stamped onto the target Durable Object request. */
   principal: ExecutionPrincipal;
+  /** Human requester supplied by the trusted host. */
+  readonly runRequester?: RunRequester;
   /** Present only for a target-verifiable schedule fire. */
   scheduleId?: string;
   /** Relative deadline measured from the accepted start. */
@@ -324,6 +348,7 @@ async function startIdempotently(
   mutationEpoch: number | undefined,
   workflowId: string,
   body: StartBody,
+  runRequester: RunRequester | undefined,
   rawKey: unknown,
   signal: AbortSignal,
 ): Promise<IdempotentStartResult> {
@@ -369,6 +394,7 @@ async function startIdempotently(
         ? {}
         : { requestContext: body.requestContext }),
       principal,
+      ...(runRequester === undefined ? {} : { runRequester }),
       mutationEpoch,
       idempotencyKey: key,
       startReservation: decision.reservation,
@@ -381,7 +407,10 @@ async function startIdempotently(
 }
 
 export function createRunRouter(options: RunRouterOptions): RunRouter {
-  const { workflows, resolve } = options;
+  const { workflows, resolve, resolveRunRequester } = options;
+  const runRequesterRoles = new Set<ApprovalRole>(
+    options.runRequesterRoles ?? ['admin', 'operator'],
+  );
   const systemPrincipalId = options.systemPrincipalId ?? 'flowsafe-system';
   const metaById = new Map(workflows.map((meta) => [meta.id, meta]));
 
@@ -448,6 +477,9 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           'attemptToken',
           'runOwnerGuard',
           'onPreparedStartIdentity',
+          'runRequester',
+          'requestedBy',
+          'requestedByKind',
         ].find((field) => Object.hasOwn(parsed, field));
         if (forbidden !== undefined) {
           return json({ error: `field '${forbidden}' is not allowed` }, 400);
@@ -512,6 +544,34 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           assertRunInputDepth('a requestContext value', value);
         assertRunInputDepth('deadlineMs', deadlineMs);
         body.requestContext = requestContext;
+        let runRequester: RunRequester | undefined;
+        if (resolveRunRequester) {
+          let resolvedRequester: RunRequester | null | undefined;
+          try {
+            resolvedRequester = await resolveRunRequester(context, request, {
+              workflowId: startTarget,
+            });
+          } catch (error) {
+            return internalErrorResponse('run-requester-resolver', error, 503);
+          }
+          if (resolvedRequester !== null && resolvedRequester !== undefined) {
+            if (!runRequesterRoles.has(actor.role)) {
+              return json(
+                { error: 'forbidden', reason: 'run-requester-not-permitted' },
+                403,
+              );
+            }
+            runRequester = captureRunRequester(resolvedRequester);
+            if (runRequester === undefined) {
+              const reason = 'run-requester-invalid';
+              const error = internalErrorMessage(
+                reason,
+                new Error('expected a valid human principal'),
+              );
+              return json({ error, reason }, 500);
+            }
+          }
+        }
         await options.beforeStart?.(
           context,
           startTarget,
@@ -529,6 +589,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                     ? {}
                     : { requestContext: body.requestContext }),
                   principal,
+                  ...(runRequester === undefined ? {} : { runRequester }),
                   mutationEpoch,
                   ...(body.deadlineMs === undefined
                     ? {}
@@ -543,20 +604,28 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 mutationEpoch,
                 startTarget,
                 body,
+                runRequester,
                 body.idempotencyKey,
                 request.signal,
               );
+        if (
+          !replayed &&
+          runRequester !== undefined &&
+          (summary.runRequester?.id !== runRequester.id ||
+            summary.runRequester?.kind !== runRequester.kind)
+        ) {
+          const reason = 'run-requester-not-recorded';
+          console.error(
+            JSON.stringify({
+              type: reason,
+              workflowId: startTarget,
+              runId: summary.runId,
+            }),
+          );
+          return json({ error: 'internal error', reason }, 500);
+        }
         if (summary.status !== 'suspended') return json(summary);
         if (replayed) {
-          // A replay answers with the run's persisted state and files nothing.
-          // Re-running the start's approval filing here would create a SECOND
-          // approval record for the same gate on every retry — the exact
-          // duplication the key was bought to prevent — because
-          // queueApprovalForSuspension files unconditionally (its deduplicating
-          // sibling is the reconcile below, which the status route also uses).
-          // So the replay takes the reconcile instead: it files only a gate
-          // that genuinely has no open record, and is a no-op for the normal
-          // case where the original start already filed one.
           if (options.reconcileApprovals) {
             try {
               await options.reconcileApprovals(context, startTarget, summary);

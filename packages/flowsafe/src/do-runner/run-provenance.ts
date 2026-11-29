@@ -14,6 +14,7 @@ import {
   type StartIdentity,
 } from './execution-admission.js';
 import { isPathSafeId } from './path-safe-id.js';
+import { captureRunRequester, type RunRequester } from './run-requester.js';
 
 export interface DecodedRunStartIdentity {
   readonly version: 2;
@@ -26,6 +27,7 @@ export interface InitialRunProvenance extends DecodedRunStartIdentity {
   readonly attemptToken: string;
   readonly requestedBy?: string;
   readonly requestedByKind?: ExecutionPrincipalKind;
+  readonly runRequester?: RunRequester;
   readonly resumeCounts: readonly [];
   readonly mutationEpoch?: number;
   readonly initialAdmission?: true;
@@ -35,6 +37,7 @@ export interface ProgressRunProvenance extends DecodedRunStartIdentity {
   readonly attemptToken: string;
   readonly requestedBy?: string;
   readonly requestedByKind?: ExecutionPrincipalKind;
+  readonly runRequester?: RunRequester;
   readonly resumeCounts: Array<[string, number]>;
   readonly mutationEpoch?: number;
   readonly initialAdmission?: true;
@@ -78,6 +81,7 @@ export function decodeProgressRunProvenance(
       attemptToken,
       requestedBy,
       requestedByKind,
+      runRequester: rawRequester,
       resumeCounts,
       mutationEpoch: rawEpoch,
       initialAdmission,
@@ -91,6 +95,7 @@ export function decodeProgressRunProvenance(
           !isExecutionPrincipalKind(requestedByKind)))
     )
       throw new Error('run provenance is malformed');
+    const runRequester = runRequesterFromProvenance(rawRequester);
     const start = startIdentityFromObject(row);
     const counts = decodeResumeCounts(resumeCounts);
     const mutationEpoch = normalizeMutationEpoch(rawEpoch);
@@ -103,6 +108,7 @@ export function decodeProgressRunProvenance(
             requestedBy: requestedBy as string,
             requestedByKind: requestedByKind as ExecutionPrincipalKind,
           }),
+      ...(runRequester === undefined ? {} : { runRequester }),
       resumeCounts: counts,
       ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
       ...(initialAdmission === undefined ? {} : { initialAdmission: true }),
@@ -118,6 +124,13 @@ function provenanceObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     throw new Error('run provenance must be an object');
   return value as Record<string, unknown>;
+}
+
+function runRequesterFromProvenance(value: unknown): RunRequester | undefined {
+  if (value === undefined) return undefined;
+  const runRequester = captureRunRequester(value);
+  if (runRequester === undefined) throw new Error('runRequester is malformed');
+  return runRequester;
 }
 
 function startIdentityFromObject(
@@ -183,6 +196,7 @@ export function decodeInitialRunProvenance(
       attemptToken,
       requestedBy,
       requestedByKind,
+      runRequester: rawRequester,
       resumeCounts,
       mutationEpoch: rawEpoch,
       initialAdmission,
@@ -213,6 +227,7 @@ export function decodeInitialRunProvenance(
           start.startIdentity.owner.kind !== requestedByKind))
     )
       throw new Error('initial requester disagrees with start identity');
+    const runRequester = runRequesterFromProvenance(rawRequester);
     return Object.freeze({
       ...start,
       attemptToken,
@@ -222,6 +237,7 @@ export function decodeInitialRunProvenance(
             requestedBy: requestedBy as string,
             requestedByKind: requestedByKind as ExecutionPrincipalKind,
           }),
+      ...(runRequester === undefined ? {} : { runRequester }),
       resumeCounts: Object.freeze([]) as readonly [],
       ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
       ...(marker === 'present' ? { initialAdmission: true as const } : {}),

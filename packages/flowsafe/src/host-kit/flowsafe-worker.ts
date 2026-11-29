@@ -6,6 +6,7 @@ import type {
   ApprovalAuditEvent,
   ApprovalDatabase,
   ApprovalNotificationSink,
+  ApprovalRole,
   ApprovalService,
   ApprovalStore,
   ApprovalStreamSink,
@@ -50,11 +51,13 @@ import type {
   RunRetentionCursor,
   SnapshotDatabase,
   StartIdempotencyStore,
+  UnreadableRunDeadlineCursor,
 } from '../do-runner/index.js';
 import {
   admitsDrainableExecution,
   assertExecutionFenceState,
   BOUND_RESERVATION_SETTLEMENT_AGE_MS,
+  countUnreadableExpiredRunDeadlines,
   DEPLOYMENT_IDENTITY_HEADER,
   DeploymentIdentityError,
   DeploymentInventory,
@@ -122,7 +125,7 @@ import {
   verifyAsymmetricMaintenanceCapability,
   verifyMaintenanceCapability,
 } from './maintenance-capability.js';
-import { createRunRouter } from './run-router.js';
+import { createRunRouter, type RunRequesterResolver } from './run-router.js';
 import {
   type StateEgressBinding,
   type StateEgressEnv,
@@ -491,6 +494,15 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
       ) => Promise<ActorContext | undefined>;
     },
   ) => Promise<Response | null>;
+  /** Derive the requester from host-authenticated identity in the current Worker environment. */
+  resolveRunRequester?: (
+    context: ActorContext,
+    env: Env,
+    request: Request,
+    target: { readonly workflowId: string },
+  ) => ReturnType<RunRequesterResolver>;
+  /** Roles that may start with a resolved requester. Defaults to admin and operator. */
+  runRequesterRoles?: readonly ApprovalRole[];
   /** Host policy immediately before a validated start reaches the run DO. */
   beforeStart?: (
     context: ActorContext,
@@ -826,17 +838,16 @@ export type MaintenanceDuty =
   | 'remoteStepExpiry';
 
 /**
- * The cursor seam a duty resumes from and advances. Each field is optional
- * because the deadline duty and the retention purge own one pair each, and a
- * caller driving one duty has nothing to say about the other's cursor. The
- * purge takes `MaintenancePurgeDutyContext` instead, which requires its half.
- * The deadline duty reads `deadlineCursor` only alongside
- * `advanceDeadlineCursor`: a cursor supplied without the callback that
- * advances it is ignored.
+ * A caller supplies the cursor and callback for the scan it drives. The
+ * deadline duty uses each saved cursor when its callback is present.
  */
 export interface MaintenanceDutyContext {
   deadlineCursor?: RunDeadlineCursor;
   advanceDeadlineCursor?(cursor: RunDeadlineCursor): Promise<void>;
+  unreadableDeadlineCursor?: UnreadableRunDeadlineCursor;
+  advanceUnreadableDeadlineCursor?(
+    cursor: UnreadableRunDeadlineCursor | undefined,
+  ): Promise<void>;
   retentionCursor?: RunRetentionCursor;
   advanceRetentionCursor?(cursor: RunRetentionCursor): Promise<void>;
 }
@@ -915,7 +926,10 @@ export interface FlowsafeWorker<Env extends FlowsafeWorkerEnv> {
 function json(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+    },
   });
 }
 
@@ -1821,6 +1835,12 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
               advanceCursor: context.advanceDeadlineCursor,
             }
           : {}),
+        ...(context?.advanceUnreadableDeadlineCursor
+          ? {
+              unreadableCursor: context.unreadableDeadlineCursor,
+              advanceUnreadableCursor: context.advanceUnreadableDeadlineCursor,
+            }
+          : {}),
         transition: async (candidate) => {
           await topology.timeOut(
             candidate.workflowId,
@@ -2055,6 +2075,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         );
         if (approvalResponse) return approvalResponse;
 
+        const resolveRunRequester = config.resolveRunRequester;
         const beforeStart = config.beforeStart;
         const beforeResume = config.beforeResume;
         const runResponse = await createRunRouter({
@@ -2076,6 +2097,16 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
             persistedStart: topology.persistedStart,
             executionFence: executionFenceForEnv(env),
           },
+          resolveRunRequester: resolveRunRequester
+            ? (resolveContext, startRequest, startTarget) =>
+                resolveRunRequester(
+                  resolveContext,
+                  env,
+                  startRequest,
+                  startTarget,
+                )
+            : undefined,
+          runRequesterRoles: config.runRequesterRoles,
           beforeStart: beforeStart
             ? (context, workflowId, inputData, requestContext) =>
                 beforeStart(context, env, workflowId, inputData, requestContext)
@@ -2089,6 +2120,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           reconcileApprovals: reconcileApprovalsOnStatusDetached(
             config.systemPrincipalId,
             waitUntil,
+            { readCurrentSummary: topology.authoritativeStatus },
           ),
         })(request);
         if (runResponse) return runResponse;
@@ -2194,6 +2226,9 @@ const MAINTENANCE_HEALTH_KEY = 'flowsafe:maintenance-health:v1';
 const MAINTENANCE_NONCES_KEY = 'flowsafe:maintenance-nonces:v1';
 const MAINTENANCE_DEADLINE_CURSOR_KEY =
   'flowsafe:maintenance-deadline-cursor:v1';
+const MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY =
+  'flowsafe:maintenance-deadline-unreadable-cursor:v1';
+const MAINTENANCE_DEADLINE_COUNT_CACHE_MS = 30_000;
 const MAINTENANCE_RUN_RETENTION_CURSOR_KEY =
   'flowsafe:maintenance-run-retention-cursor:v1';
 const MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY =
@@ -2252,11 +2287,19 @@ export function createFlowsafeMaintenanceDurableObject<
     }
   }
   const worker = createFlowsafeWorker(config);
-  const boundReservationCursorKey = `${MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY}:${config.storageTablePrefix?.toLowerCase() ?? ''}`;
+  const { storageTablePrefix } = config;
+  const boundReservationCursorKey = `${MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY}:${storageTablePrefix?.toLowerCase() ?? ''}`;
 
   return class FlowsafeMaintenanceDurableObject {
     readonly #state: MaintenanceDurableObjectState;
     readonly #env: Env;
+    #unreadableDeadlineCountCache?: {
+      expiresAt: number;
+      result: Promise<
+        | Awaited<ReturnType<typeof countUnreadableExpiredRunDeadlines>>
+        | { error: string }
+      >;
+    };
 
     constructor(state: MaintenanceDurableObjectState, env: Env) {
       this.#state = state;
@@ -2454,6 +2497,22 @@ export function createFlowsafeMaintenanceDurableObject<
       return response;
     }
 
+    #readUnreadableDeadlineCount() {
+      const now = Date.now();
+      const cached = this.#unreadableDeadlineCountCache;
+      if (cached && now < cached.expiresAt) return cached.result;
+
+      const result = countUnreadableExpiredRunDeadlines(this.#env.DB, {
+        tablePrefix: storageTablePrefix,
+        now: () => now,
+      }).catch(() => ({ error: 'deadline-count-unavailable' }));
+      this.#unreadableDeadlineCountCache = {
+        expiresAt: now + MAINTENANCE_DEADLINE_COUNT_CACHE_MS,
+        result,
+      };
+      return result;
+    }
+
     async fetch(request: Request): Promise<Response> {
       try {
         this.#assertInstanceName();
@@ -2486,10 +2545,13 @@ export function createFlowsafeMaintenanceDurableObject<
           const health = await this.#state.storage.get<MaintenanceHealth>(
             MAINTENANCE_HEALTH_KEY,
           );
+          const unreadableExpiredRunDeadlines =
+            await this.#readUnreadableDeadlineCount();
           return this.#response(
             {
               ...(health ?? {}),
               alarmAt: await this.#state.storage.getAlarm(),
+              unreadableExpiredRunDeadlines,
             },
             authorized,
           );
@@ -2539,20 +2601,38 @@ export function createFlowsafeMaintenanceDurableObject<
         hasDueDuty(health, intervals, now) ? now : followUpAt,
       );
 
-      // Each duty carries the cursor pair it owns, so the call sits inside the
+      // Each duty carries the cursors it owns, so the call sits inside the
       // branch that builds it: the purge seam is required by its context type,
       // which a single call over the whole duty union cannot satisfy.
       let outcome: MaintenanceOutcome;
       if (duty === 'deadline') {
-        const deadlineCursor = await this.#state.storage.get<RunDeadlineCursor>(
-          MAINTENANCE_DEADLINE_CURSOR_KEY,
-        );
+        const [deadlineCursor, storedUnreadableCursor] = await Promise.all([
+          this.#state.storage.get<RunDeadlineCursor>(
+            MAINTENANCE_DEADLINE_CURSOR_KEY,
+          ),
+          this.#state.storage.get<UnreadableRunDeadlineCursor | null>(
+            MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY,
+          ),
+        ]);
+        let unreadableDeadlineCursor = storedUnreadableCursor ?? undefined;
         outcome = await worker.runMaintenanceDuty(duty, this.#env, {
           ...(deadlineCursor ? { deadlineCursor } : {}),
           advanceDeadlineCursor: (cursor) =>
             this.#state.storage.transaction(async (transaction) => {
               await transaction.put(MAINTENANCE_DEADLINE_CURSOR_KEY, cursor);
             }),
+          unreadableDeadlineCursor,
+          advanceUnreadableDeadlineCursor: async (cursor) => {
+            if (cursor === undefined && unreadableDeadlineCursor === undefined)
+              return;
+            await this.#state.storage.transaction((transaction) =>
+              transaction.put(
+                MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY,
+                cursor ?? null,
+              ),
+            );
+            unreadableDeadlineCursor = cursor;
+          },
         });
       } else if (duty === 'purge') {
         const [retentionCursor, boundReservationCursor] = await Promise.all([
@@ -2704,7 +2784,8 @@ function setLastError(
   duty: MaintenanceDuty,
   value: string,
 ): void {
-  health[DUTY_HEALTH_FIELDS[duty].error] = value.slice(0, 1_024);
+  const text = value.length > 0 ? value : 'unknown error';
+  health[DUTY_HEALTH_FIELDS[duty].error] = text.slice(0, 1_024);
 }
 
 function clearLastError(

@@ -349,10 +349,9 @@ export interface ScheduleTickAuditEvent {
   /** Infrastructure-verified deployment tag for audit attribution. */
   deploymentTag?: string;
   /**
-   * The fire's target kind. A stored kind other than `agent` is audited as
-   * `workflow`, as the tick dispatches it. A deferred fire settled without a
-   * dispatch record that parses names its schedule's target as the store reads
-   * it at settlement.
+   * The fire's target kind, with `workflow` as the audit label for an unknown
+   * kind. A deferred fire settled without a dispatch record that parses names
+   * its schedule's target as the store reads it at settlement.
    */
   target: 'workflow' | 'agent';
   outcome: ScheduleFireOutcome;
@@ -820,10 +819,6 @@ function isPermanentDispatchError(error: unknown): boolean {
   return status === 400 || status === 403 || status === 404 || status === 422;
 }
 
-/**
- * The audit target of a stored target kind: the tick dispatches every kind
- * other than `agent` as a workflow, so the audit names it the same way.
- */
 function auditTargetOfKind(kind: unknown): ScheduleTickAuditEvent['target'] {
   return kind === 'agent' ? 'agent' : 'workflow';
 }
@@ -1373,7 +1368,9 @@ export function createScheduleTick(
     result: ScheduleTickResult,
     mutationEpoch: number | undefined,
   ): Promise<void> => {
-    const targetType = auditTargetOfKind(schedule.target.type);
+    const storedTarget = schedule.target;
+    const { type: targetKind } = storedTarget;
+    const targetType = auditTargetOfKind(targetKind);
     // 1. Compute the next fire time. A corrupt cron cannot be advanced — the
     // facade validates cron at create, so this is a defense-in-depth edge. We do
     // NOT CAS-claim it (leaving nextFireAt would hot-loop, but a permanently
@@ -1510,12 +1507,18 @@ export function createScheduleTick(
 
     // 4. We own this fire — nextFireAt is already advanced (consumed, never
     // hot-looped), whatever happens below.
+    if (targetKind !== 'workflow' && targetKind !== 'agent') {
+      const reason = 'unknown-target-kind';
+      await recordUndispatched(targetType, 'failed', reason, reason);
+      return;
+    }
+
     let targetDecision:
       | ReturnType<ScheduleTargetPolicy['authorize']>
       | undefined;
     try {
       targetDecision = options.targetPolicy.authorize(
-        schedule.target,
+        storedTarget,
         scheduleCreatorRole(schedule),
       );
     } catch {
@@ -1527,7 +1530,7 @@ export function createScheduleTick(
       return;
     }
 
-    const deepField = deepScheduleTargetField(schedule.target);
+    const deepField = deepScheduleTargetField(storedTarget);
     if (deepField !== undefined) {
       await recordUndispatched(
         targetType,
@@ -1538,11 +1541,8 @@ export function createScheduleTick(
       return;
     }
 
-    if (schedule.target.type === 'agent') {
-      const target = normalizeAndSanitizeAgentTarget(
-        schedule.id,
-        schedule.target,
-      );
+    if (targetKind === 'agent') {
+      const target = normalizeAndSanitizeAgentTarget(schedule.id, storedTarget);
       if (!target) {
         await recordUndispatched(
           'agent',
@@ -1704,7 +1704,7 @@ export function createScheduleTick(
       return;
     }
 
-    const target = normalizeAndSanitizeWorkflowTarget(schedule.target);
+    const target = normalizeAndSanitizeWorkflowTarget(storedTarget);
     if (!target) {
       await recordUndispatched(
         'workflow',

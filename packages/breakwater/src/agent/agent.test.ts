@@ -229,6 +229,56 @@ describe('createGuardedAgent direct execution', () => {
   });
 
   it.each([
+    'generate',
+    'stream',
+  ] as const)('evaluates authorization once per %s call', async (method) => {
+    const authorize = vi.fn(() => true);
+    const modelCall = vi.fn();
+    const agent = guarded({
+      authorize,
+      model: testModel('authorized', modelCall),
+      requestContextSchema: z.strictObject({
+        [ACTOR_CONTEXT_KEY]: z.object({ id: z.string(), role: z.string() }),
+      }),
+    });
+    const requestContext = new RequestContext();
+    requestContext.set(ACTOR_CONTEXT_KEY, { id: 'actor-1', role: 'operator' });
+
+    const result = await agent[method]('hello', { requestContext });
+    expect(await result.text).toBe('authorized');
+    expect(authorize).toHaveBeenCalledOnce();
+
+    authorize.mockReturnValue(false);
+    await expect(agent[method]('hello', { requestContext })).rejects.toThrow(
+      /^GuardedAgent authorization denied: AUTHZ_PERMISSION_DENIED:/,
+    );
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(modelCall).toHaveBeenCalledOnce();
+  });
+
+  it('denies a Promise-returning authorization evaluator before model execution', async () => {
+    const audit = new AuditLogger();
+    const modelCall = vi.fn();
+    const agent = guarded({
+      audit,
+      authorize: (async () => {
+        throw new Error('private evaluator error');
+      }) as never,
+      model: testModel('unreachable', modelCall),
+    });
+
+    await expect(
+      agent.generate('hello', { requestContext: actorContext() }),
+    ).rejects.toThrow(
+      /^GuardedAgent authorization denied: AUTHZ_EVALUATOR_FAILED:/,
+    );
+    expect(audit.events()).toMatchObject([
+      { decision: 'error', decisionCode: 'AUTHZ_EVALUATOR_FAILED' },
+    ]);
+    expect(modelCall).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['missing', undefined],
     ['malformed', 42],
     ['whitespace id', { id: '   ', role: 'operator' }],
@@ -2199,6 +2249,7 @@ describe('guarded construction and processor validation', () => {
     const config: Record<keyof GuardedAgentConfig<'writer'>, unknown> = {
       allowedRoles: ['operator'],
       allowedPrincipalKinds: ['human'],
+      authorize: () => true,
       allowedInputAssetOrigins: [],
       policies: [],
       audit: new AuditLogger(),
@@ -2243,6 +2294,7 @@ describe('guarded construction and processor validation', () => {
 const GUARDED_CONFIG_FIELDS = [
   'allowedRoles',
   'allowedPrincipalKinds',
+  'authorize',
   'allowedInputAssetOrigins',
   'policies',
   'audit',
@@ -2676,7 +2728,7 @@ describe('guarded audit behavior', () => {
       requestContext: actorContext(),
     });
 
-    expect(result.tripwire?.reason).toBe('policy evaluation failed');
+    expect(result.tripwire?.reason).toMatch(/^POLICY_EVALUATION_FAILED:/);
     expect(sinkError).toHaveBeenCalledTimes(2);
     expect(audit.events()[1]).toMatchObject({
       resource: 'agent:writer',
@@ -2725,9 +2777,7 @@ describe('createGuardedAgent principal kinds', () => {
     expect(agent.allowedPrincipalKinds).toEqual(['human']);
     await expect(
       agent.generate('hello', { requestContext: automatedContext('system') }),
-    ).rejects.toThrow(
-      /principal kind 'system' is not in allowed kinds \[human\]/,
-    );
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
     const result = await agent.generate('hello', {
       requestContext: actorContext(),
@@ -2744,9 +2794,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then
     await expect(
       agent.generate('hello', { requestContext: automatedContext('system') }),
-    ).rejects.toThrow(
-      /principal kind 'system' is not in allowed kinds \[human\]/,
-    );
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
     expect(agent.allowedRoles).toContain('operator');
     expect(agent.allowedPrincipalKinds).toEqual(['human']);
@@ -2767,7 +2815,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then
     await expect(
       agent[method]('hello', { requestContext: automatedContext('agent') }),
-    ).rejects.toThrow(/principal kind 'agent' is not in allowed kinds/);
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 
@@ -2804,7 +2852,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then — a real human operator is still refused.
     await expect(
       agent.generate('hello', { requestContext: actorContext('operator') }),
-    ).rejects.toThrow(/role 'operator' is not in allowed roles \[admin\]/);
+    ).rejects.toThrow(/authorization denied: RBAC_ROLE_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 

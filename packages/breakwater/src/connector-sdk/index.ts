@@ -9,6 +9,7 @@ import {
 import type { Tool, ToolExecutionContext } from '@mastra/core/tools';
 import { createTool, isValidationError, noopObserve } from '@mastra/core/tools';
 import {
+  AuditLogger,
   agentAuditDetail,
   malformedAgentAuditContextEvent,
 } from '../audit/index.js';
@@ -47,6 +48,7 @@ import {
   ISOLATION_SCOPE_CONTEXT_KEY,
   isConnectorIdText,
   isSideEffect,
+  isTenantIsolationEvaluator,
   LLM_BACKGROUND_OVERRIDE_KEY,
   MANIFEST_BOOLEAN_FIELD_SET,
   networkEgress,
@@ -66,7 +68,6 @@ import type {
   AtomicIdempotencyStore,
   Connector,
   ConnectorConfig,
-  ConnectorEgressPosture,
   ConnectorInvocationOptions,
   ConnectorRuntime,
   IdempotencyInspection,
@@ -98,6 +99,11 @@ import {
   ATOMIC_LEGACY_IDEMPOTENCY_MIGRATION,
   isAtomicLegacyIdempotencyMigrator,
 } from './idempotency-migration.js';
+import {
+  connectorEgressPosture,
+  connectorManifest,
+  registerConnectorInventory,
+} from './inventory.js';
 import {
   connectorInvocationBoundary,
   isConnectorInvocationBoundaryCurrent,
@@ -500,7 +506,6 @@ export const IDEMPOTENCY_KEY_CONTEXT_KEY = 'breakwater.idempotencyKey';
  */
 export const DRY_RUN_CONTEXT_KEY = 'breakwater.dryRun';
 
-const manifests = new WeakMap<object, PermissionManifest>();
 const DIRECT_INVOCATION_STATE = Symbol('breakwater.direct-invocation-state');
 
 interface DirectInvocationState {
@@ -526,22 +531,6 @@ const idempotencyMigrations = new WeakMap<
   object,
   ConnectorIdempotencyMigration
 >();
-
-/** Manifest a connector was created with (undefined for plain tools). */
-export function connectorManifest(
-  tool: object,
-): PermissionManifest | undefined {
-  return manifests.get(tool);
-}
-
-/** Resolved egress posture; `undefined` for a tool createConnector did not build. */
-export function connectorEgressPosture(
-  tool: object,
-): ConnectorEgressPosture | undefined {
-  const manifest = manifests.get(tool);
-  if (manifest === undefined) return undefined;
-  return resolveEgressPosture(manifest);
-}
 
 function assertLegacyMigrationIdentity(
   identity: LegacyConnectorIdempotencyIdentity,
@@ -909,11 +898,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     permissions.requiredPermissions,
   );
   const egress = normalizedEgress(id, permissions.egress);
-  const manifest: PermissionManifest = Object.freeze({
+  const manifest = Object.freeze({
     ...permissions,
     egress,
     ...(requiredPermissions !== undefined ? { requiredPermissions } : {}),
-  });
+  }) satisfies PermissionManifest;
   if (!isSideEffect(manifest.sideEffect)) {
     throw new TypeError(
       `connector ${id}: permissions.sideEffect must be ${SIDE_EFFECT_MEMBERS} (got ${describeEntry(manifest.sideEffect)})`,
@@ -1940,7 +1929,17 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   }
   const connector = tool as Connector<TInput, TOutput>;
 
-  manifests.set(connector, manifest);
+  const audit = policies.audit;
+  registerConnectorInventory(connector, manifest, {
+    id,
+    egressEnforcement,
+    requiresApproval: needsApproval,
+    hasIdempotencyStore: manifest.idempotencyKey === true && Boolean(store),
+    hasExternalAuditSink:
+      isInstanceOf(audit, AuditLogger) &&
+      AuditLogger.prototype.hasExternalSink.call(audit),
+    requiresIsolationScope: evaluators.some(isTenantIsolationEvaluator),
+  });
   registerConnectorInvocation(connector);
   if (manifest.idempotencyKey && store) {
     idempotencyMigrations.set(connector, {
@@ -2018,7 +2017,7 @@ export async function invokeConnector<TInput, TOutput>(
   if (
     (typeof connector !== 'object' && typeof connector !== 'function') ||
     connector === null ||
-    !manifests.has(connector)
+    connectorManifest(connector) === undefined
   ) {
     throw new ConnectorInvocationError(
       undefined,
@@ -2197,6 +2196,18 @@ export {
   EgressGuardError,
   egressFetch,
 } from './egress-fetch.js';
+export type {
+  ConnectorInventoryRow,
+  ConnectorPostureFinding,
+  ConnectorPostureReport,
+} from './inventory.js';
+export {
+  connectorEgressPosture,
+  connectorInventory,
+  connectorManifest,
+  connectorPolicyDrift,
+  validateConnectorPosture,
+} from './inventory.js';
 export type {
   SingleTenantAuditPosture,
   SingleTenantConnectorPolicies,

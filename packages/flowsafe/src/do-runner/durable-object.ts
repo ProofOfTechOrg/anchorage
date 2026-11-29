@@ -54,6 +54,7 @@ import {
 } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
+import { ownDataCopy } from './own-data-copy.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
   RemoteStepSettlementFencedError,
@@ -65,6 +66,7 @@ import {
   lifecycleFromRequestContext,
   terminalCleanupFor,
 } from './run-lifecycle.js';
+import { decodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
   isDurableRunStatus,
   isTerminalRunStatus,
@@ -176,11 +178,10 @@ export interface DurableObjectRunLifecycleHooks {
    *
    * Best effort, one attempt: a failure is logged and never retried, and a
    * host read with approval reconciliation files what it missed, so it must be
-   * idempotent beside that read. A failed read or hook, an eviction between the
-   * resume and this call, a resume that throws after its result was saved (the
-   * later wake names no ended suspension), or a host status read that files
-   * from a summary taken before the resume leaves the ended suspension's
-   * record open, and the SLA sweep escalates it.
+   * idempotent beside that read. Host reconciliation can use an authoritative
+   * read after filing to withdraw an approval that arrived after the close.
+   * A failed read or hook, an eviction before this call, or a resume that
+   * throws after saving its result can leave an ended approval for the SLA sweep.
    */
   reconcileApprovals?(
     workflowId: string,
@@ -280,17 +281,9 @@ interface RunStartFrame {
 }
 
 function recoveryObject(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
+  return ownDataCopy(value, () => {
     throw new Error('stored run owner recovery is malformed');
-  const copy: Record<string, unknown> = Object.create(null);
-  for (const [key, descriptor] of Object.entries(
-    Object.getOwnPropertyDescriptors(value),
-  )) {
-    if (!('value' in descriptor))
-      throw new Error('stored run owner recovery is malformed');
-    copy[key] = descriptor.value;
-  }
-  return copy;
+  });
 }
 
 function runLegMarker(value: unknown): RunLegMarker {
@@ -2582,6 +2575,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
 
     if (request.method === 'POST' && segments.length === 1) {
       const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+      const encodedRequester = request.headers.get(RUN_REQUESTER_HEADER);
+      const runRequester =
+        encodedRequester === null
+          ? undefined
+          : decodeRunRequester(encodedRequester);
+      if (encodedRequester !== null && runRequester === undefined)
+        throw new InvalidRunRequestError('runRequester is malformed');
       const body = await readJson<StartBody>(request);
       return this.#withOperationLock(async () => {
         if (
@@ -2756,6 +2756,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                     : {}),
                   requestedBy: principal.id,
                   requestedByKind: principal.kind,
+                  ...(runRequester === undefined || scheduleId !== undefined
+                    ? {}
+                    : { runRequester }),
                   attemptToken: recovery.token,
                   ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
                   startIdentity,
@@ -2880,6 +2883,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       const summary = await runtime.status(workflowId, runId);
       if (!summary) return json({ error: 'run not found' }, 404);
       return json(await this.#withSuspensionTimers(workflowId, summary));
+    }
+    if (
+      request.method === 'GET' &&
+      segments.length === 4 &&
+      action === 'authoritative-status' &&
+      workflowId &&
+      runId
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      const summary = await this.#authoritativeStatusOrUnreadable(
+        this.#ensureRuntime(),
+        workflowId,
+        runId,
+      );
+      return summary === null
+        ? new Response(null, { status: 204 })
+        : json(summary);
     }
     if (
       request.method === 'GET' &&

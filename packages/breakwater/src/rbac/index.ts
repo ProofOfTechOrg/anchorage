@@ -20,7 +20,10 @@ import {
 } from '../host-input.js';
 import { stopWithoutCallMessages } from '../input-refusal.js';
 import type { Actor, Role } from './actor.js';
-import { authorizeActor } from './authorize.js';
+import {
+  type ActorAuthorizationEvaluator,
+  authorizeActor,
+} from './authorize.js';
 import {
   assertPrincipalKinds,
   PRINCIPAL_KINDS,
@@ -35,6 +38,8 @@ export type {
 } from '../audit/index.js';
 export { AuditLogger } from '../audit/index.js';
 export type { Actor, Role } from './actor.js';
+export type { ActorAuthorizationEvaluator } from './authorize.js';
+export { isNormalizedActorId } from './authorize.js';
 // Re-exported for hosts; `assertPrincipalKinds` stays internal to the package.
 export type { Permission, PrincipalPermissions } from './permission.js';
 export {
@@ -122,6 +127,11 @@ export interface RBACMiddlewareOptions {
    * not a {@link PRINCIPAL_KINDS} member, is an audited denial.
    */
   getActor?: (args: ProcessInputArgs) => Actor | undefined;
+  /**
+   * Optional synchronous authorization after the principal kind and role checks.
+   * Without a configured `resource`, the evaluator receives `'breakwater-rbac'`.
+   */
+  authorize?: ActorAuthorizationEvaluator;
 }
 
 const RBAC_MIDDLEWARE_OPTION_KEYS = {
@@ -130,6 +140,7 @@ const RBAC_MIDDLEWARE_OPTION_KEYS = {
   audit: true,
   resource: true,
   getActor: true,
+  authorize: true,
 } satisfies Record<keyof RBACMiddlewareOptions, true>;
 
 /** Mastra input processor that authorizes an actor before model execution. */
@@ -140,6 +151,7 @@ export class RBACMiddleware implements Processor<'breakwater-rbac'> {
   readonly #allowedPrincipalKinds: readonly PrincipalKind[];
   readonly #audit?: AuditLogger;
   readonly #getActor: (args: ProcessInputArgs) => Actor | undefined;
+  readonly #authorize?: ActorAuthorizationEvaluator;
   readonly #resource: string;
 
   constructor(options: RBACMiddlewareOptions) {
@@ -156,10 +168,6 @@ export class RBACMiddleware implements Processor<'breakwater-rbac'> {
       options.allowedPrincipalKinds,
       'RBACMiddleware',
     );
-    // A logger that cannot record would throw at the first decision, before
-    // the denial, and Mastra's durable preparation runs the model past that
-    // error. A present value without a callable `record`, null included, is
-    // therefore refused rather than read as omitted.
     const audit = options.audit;
     if (
       audit !== undefined &&
@@ -176,6 +184,11 @@ export class RBACMiddleware implements Processor<'breakwater-rbac'> {
     this.#getActor =
       options.getActor ??
       ((args) => actorFromRequestContext(args.requestContext));
+    const authorize = options.authorize;
+    if (authorize !== undefined && typeof authorize !== 'function') {
+      throw new TypeError('RBACMiddleware: authorize must be a function');
+    }
+    this.#authorize = authorize;
   }
 
   processInput(args: ProcessInputArgs): ProcessInputResult {
@@ -186,6 +199,7 @@ export class RBACMiddleware implements Processor<'breakwater-rbac'> {
       resource: this.#resource,
       requestContext: args.requestContext,
       resolveActor: () => this.#getActor(args),
+      authorize: this.#authorize,
       deny: (reason) =>
         stopWithoutCallMessages(args.messageList, {}, () => args.abort(reason)),
     });

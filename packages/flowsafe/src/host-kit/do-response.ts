@@ -20,8 +20,10 @@ import {
   type StartExecutionIdentity,
 } from '../do-runner/execution-admission.js';
 import type { RunSummary } from '../do-runner/index.js';
+import { ownDataCopy } from '../do-runner/own-data-copy.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import { isRunTerminalErrorCode } from '../do-runner/run-lifecycle.js';
+import { isRunRequester } from '../do-runner/run-requester.js';
 import { isRunStatus } from '../do-runner/run-terminal-state.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
 import {
@@ -179,19 +181,9 @@ const EXECUTION_AUTHORITY_FIELDS = new Set([
 
 /** @internal Strict private transport objects never invoke accessors. */
 export function persistedStartRecord(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  return ownDataCopy(value, () => {
     throw new RunRouteError(503, 'persisted start is not readable');
-  }
-  const result: Record<string, unknown> = Object.create(null);
-  for (const [key, descriptor] of Object.entries(
-    Object.getOwnPropertyDescriptors(value),
-  )) {
-    if (!('value' in descriptor)) {
-      throw new RunRouteError(503, 'persisted start is not readable');
-    }
-    result[key] = descriptor.value;
-  }
-  return result;
+  });
 }
 
 /** @internal Canonical complete identity for protected replay only. */
@@ -235,6 +227,7 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     'status',
     'requestedBy',
     'requestedByKind',
+    'runRequester',
     'result',
     'error',
     'errorEnvelope',
@@ -264,6 +257,12 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
       !isExecutionPrincipalKind(summary.requestedByKind))
   )
     invalid();
+  if (summary.runRequester !== undefined) {
+    const { id, kind } = persistedStartRecord(summary.runRequester);
+    const runRequester = { id, kind };
+    if (!isRunRequester(runRequester)) invalid();
+    summary.runRequester = runRequester;
+  }
   for (const key of ['error', 'createdAt', 'updatedAt']) {
     if (summary[key] !== undefined && typeof summary[key] !== 'string')
       invalid();

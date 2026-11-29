@@ -33,9 +33,11 @@ export type {
   SnapshotDatabase,
   SnapshotStatement,
   SweepExpiredRunDeadlinesOptions,
+  UnreadableRunDeadlineCursor,
 } from './d1-storage.js';
 export {
   BACKGROUND_TASK_TTL_PURGE_TABLES,
+  countUnreadableExpiredRunDeadlines,
   createD1Storage,
   d1Changes,
   NOTIFICATION_TTL_PURGE_TABLES,
@@ -258,6 +260,7 @@ export type {
   RunTerminalErrorEnvelope,
   RunTerminalStatus,
 } from './run-lifecycle.js';
+export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
   AuthoritativeStartState,
   RecoveredStart,

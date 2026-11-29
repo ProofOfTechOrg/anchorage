@@ -58,7 +58,7 @@ import {
 import {
   type ApprovalPatch,
   type ApprovalStore,
-  listAllApprovedForRun,
+  listAllForRunByStatus,
 } from './store.js';
 import {
   APPROVAL_PRIORITIES,
@@ -137,6 +137,14 @@ export function selfDecisionExempts(
   return policy.roles.includes(role);
 }
 
+function isSelfDecision(record: ApprovalRecord, actorId: string): boolean {
+  return (
+    record.onBehalfOf === actorId ||
+    (record.requestedBy === actorId &&
+      (record.requestedByKind ?? 'human') === 'human')
+  );
+}
+
 export interface ApprovalServiceOptions {
   /**
    * The deployment's approval store. Obtain via a store factory's store()
@@ -187,11 +195,10 @@ export interface ApprovalServiceOptions {
     decision: ApprovalDecision,
   ) => Promise<unknown>;
   /**
-   * Permit the requester to decide their own request. Off by default —
-   * separation of duties is the safe enterprise default. `true` exempts every
-   * decider; `{ roles }` exempts only those roles (a single-operator
-   * deployment sets e.g. `{ roles: ['admin'] }`). A permitted self-decision is
-   * audited with `detail.selfDecision: true`.
+   * Exempt deciders from the request attribution and cross-gate checks.
+   * Use `true` to exempt all deciders or `{ roles }` to exempt named roles.
+   * The default enforces separation of duties. A permitted self-decision
+   * records `detail.selfDecision: true` in the audit event.
    */
   allowSelfDecision?: SelfDecisionPolicy;
   /**
@@ -340,6 +347,7 @@ export class ApprovalService {
     provenance?: Record<string, unknown>,
   ): Promise<{ record: ApprovalRecord; created: boolean }> {
     this.#validateCreate(input);
+    const { onBehalfOf } = input;
     const now = this.#now();
     const slaSeconds = input.slaSeconds ?? this.#defaultSlaSeconds;
     const connectors = [...(input.connectors ?? [])];
@@ -361,6 +369,7 @@ export class ApprovalService {
       connectors,
       priority: input.priority ?? 'normal',
       status: 'pending',
+      ...(onBehalfOf === undefined ? {} : { onBehalfOf }),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
@@ -385,8 +394,6 @@ export class ApprovalService {
     if (resumeTarget !== undefined) {
       record.resumeTarget = this.#canonicalResumeTarget(resumeTarget);
     }
-    // Attribution powers the self-approval check. Trusted bridges may file on
-    // behalf of the run requester; direct human creation defaults to its actor.
     record.requestedBy = input.requestedBy ?? actor.id;
     record.requestedByKind = input.requestedByKind ?? defaultRequestedByKind;
     if (slaSeconds !== undefined) {
@@ -573,70 +580,57 @@ export class ApprovalService {
     );
     this.#assertDecisionInput(input);
     const admitted = await this.#assertDecidable(id);
+    const exempt = selfDecisionExempts(
+      this.#allowSelfDecision,
+      authorized.role,
+    );
     const existing = await this.#store.get(id);
-    if (!existing) throw new UnknownApprovalError(id);
-    if (!selfDecisionExempts(this.#allowSelfDecision, authorized.role)) {
-      // requestedBy and requestedByKind are immutable after create, so this
-      // read-then-CAS has no TOCTOU hazard. Missing kind denotes a legacy row
-      // and is treated as human: ambiguity must preserve the SoD bar, not let
-      // an old row become self-decidable after this field is introduced.
-      if (
-        existing.requestedBy === authorized.id &&
-        (existing.requestedByKind ?? 'human') === 'human'
-      ) {
+    if (!existing) {
+      if (exempt) {
         this.#record(
           authorized,
           'approval.decide',
           `approval:${id}`,
           'denied',
           {
-            reason: 'self-approval: decider is the requester',
+            reason: 'unknown approval',
+          },
+        );
+      }
+      throw new UnknownApprovalError(id);
+    }
+    if (!exempt) {
+      if (isSelfDecision(existing, authorized.id)) {
+        this.#record(
+          authorized,
+          'approval.decide',
+          `approval:${id}`,
+          'denied',
+          {
+            reason:
+              existing.onBehalfOf === authorized.id
+                ? 'self-approval: decider matches the on-behalf principal'
+                : 'self-approval: decider is the requester',
           },
         );
         throw new ApprovalAuthzError(
           'the requester cannot decide their own approval (separation of duties; set allowSelfDecision to permit)',
         );
       }
-      // Cross-gate causal SoD: a reviewer who APPROVED an earlier gate of THIS
-      // run advanced it to the gate now before them, so they must not also
-      // decide this one. requestedBy attribution cannot carry this on its own:
-      // a gate's requestedBy is the run's recorded requester when it is filed,
-      // which need not be the reviewer who approved an earlier gate, so the bar
-      // is derived from the run's own APPROVED history instead.
-      //
-      // Read the COMPLETE approved history via the shared complete-reader (the
-      // same drain-all-pages helper connectorGrantsForLeg uses, so the SoD
-      // bar and grant derivation can never drift): a many-gate run's
-      // causally-prior approval can sit past MAX_APPROVAL_LIST_LIMIT, and a
-      // single default-bounded first page would drop the newest under FIFO
-      // 'created' order and fail the bar OPEN — violating the fail-closed SoD
-      // MUST.
-      const priorApproved = await listAllApprovedForRun(
+      // Reconciliation can file a gate under the run requester, so the
+      // filing attribution alone cannot identify a prior reviewer.
+      const priorDecisions = await listAllForRunByStatus(
         this.#store,
         existing.workflowId,
         existing.runId,
+        ['approved', 'rejected'],
       );
-      // APPROVED-ONLY scope: a human REJECTION also resumes the run and re-files
-      // the next gate (reject -> revise -> re-review), so barring a prior
-      // same-actor rejection would break the normal review cycle; querying
-      // 'approved' also excludes system supersede-rejections. The causal anchor
-      // priorAt <= gateAt fires for a SEQUENTIAL gate (filed after the earlier
-      // approval) but never for PARALLEL gates filed together before any
-      // decision, so independent same-actor gates are not over-blocked.
-      // existing.createdAt is mandatory so the anchor is always present;
-      // requestedBy/decidedBy/decidedAt/createdAt are immutable post-decision,
-      // so this read-then-CAS carries no TOCTOU.
-      //
-      // gateAt is constant per call — compute it once. Fail CLOSED on an
-      // unparseable stamp: `NaN <= x` and `x <= NaN` are both false, so a bare
-      // `priorAt <= gateAt` would silently DROP the bar (fail OPEN) on garbage,
-      // the opposite of the SoD MUST. A NaN priorAt OR a NaN gateAt therefore
-      // BARS (a NaN gate bars every prior-by-this-actor — the correct
-      // fail-closed direction). Unreachable today (createdAt/decidedAt are
-      // server-stamped ISO), but the security bar must not rest on that.
+      // Parallel gates can predate a sibling's decision. An invalid timestamp
+      // cannot establish that ordering and must preserve the bar.
       const gateAt = Date.parse(existing.createdAt);
-      const barred = priorApproved.some((prior) => {
+      const barred = priorDecisions.some((prior) => {
         if (prior.id === existing.id) return false;
+        if (prior.status === 'rejected' && prior.superseded) return false;
         if (prior.decidedBy !== authorized.id) return false;
         if (typeof prior.decidedAt !== 'string') return false;
         const priorAt = Date.parse(prior.decidedAt);
@@ -652,11 +646,11 @@ export class ApprovalService {
           'denied',
           {
             reason:
-              'cross-gate separation of duties: this actor approved an earlier gate of the run',
+              'cross-gate separation of duties: this actor decided an earlier gate of the run',
           },
         );
         throw new ApprovalAuthzError(
-          'the reviewer who advanced this run at an earlier gate cannot also decide this gate (separation of duties; set allowSelfDecision to permit)',
+          'the reviewer who decided an earlier gate of this run cannot also decide this gate (separation of duties; set allowSelfDecision to permit)',
         );
       }
     }
@@ -690,9 +684,7 @@ export class ApprovalService {
     // Annotate a PERMITTED self-decision from the post-transition record (no
     // extra read): an exercised SoD exemption must leave an audit trail. Fires
     // for both a global `true` and a role-scoped exemption.
-    const selfDecision =
-      updated.requestedBy === authorized.id &&
-      (updated.requestedByKind ?? 'human') === 'human';
+    const selfDecision = isSelfDecision(updated, authorized.id);
     this.#record(authorized, 'approval.decide', `approval:${id}`, 'allowed', {
       detail: {
         decision: input.decision,
@@ -895,6 +887,7 @@ export class ApprovalService {
       status: 'rejected',
       decidedBy: actor.id,
       decision: 'reject',
+      superseded: true,
       comment: reason,
       decidedAt: now,
       updatedAt: now,
@@ -1243,6 +1236,14 @@ export class ApprovalService {
     ) {
       throw new InvalidApprovalInputError(
         'requestedBy and requestedByKind must be provided together',
+      );
+    }
+    if (
+      input.onBehalfOf !== undefined &&
+      !isExecutionPrincipalId(input.onBehalfOf)
+    ) {
+      throw new InvalidApprovalInputError(
+        'onBehalfOf must be a valid execution principal id',
       );
     }
     // runScoped is a capability switch (mints on every leg); only a real

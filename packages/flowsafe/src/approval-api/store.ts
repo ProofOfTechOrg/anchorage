@@ -48,6 +48,7 @@ export interface ApprovalPatch {
   claimedBy?: string;
   decidedBy?: string;
   decision?: ApprovalRecord['decision'];
+  superseded?: ApprovalRecord['superseded'];
   comment?: string;
   answers?: ApprovalRecord['answers'];
   delegatedTo?: string;
@@ -107,45 +108,38 @@ export interface ApprovalStore {
   purgeExpired(cutoffIso: string, limit: number): Promise<number>;
 }
 
-/**
- * Drain the COMPLETE approved history of one run by explicit after-cursor
- * paging — the shared complete-internal-reader that BOTH grant derivation
- * (connectorGrantsForLeg, grants.ts) and the cross-gate SoD bar
- * (ApprovalService.decide) depend on, so the two can never drift. A single
- * default-bounded page is insufficient for either: a bare list() is capped at
- * MAX_APPROVAL_LIST_LIMIT, so a many-gate run's newest approvals sit past the
- * first page under FIFO 'created' order. Dropping them fails the grant closed
- * and the separation-of-duties check open. Both callers are fail-closed
- * complete readers, so this pages to exhaustion. The `workflowId`+`runId`
- * predicates are load-bearing and must never be "optimized away": grant
- * derivation must read only the named run even though the deployment store
- * contains every run in the organization. grants.test.ts pins them on every
- * page with a spy store.
- * 'created' FIFO is the ONLY after-cursor-compatible order (approvalListOrder
- * rejects 'reviewer' + after); in practice one run's approved records sit far
- * under the cap, so this is a single page.
- */
-export async function listAllApprovedForRun(
+// Under FIFO ordering, a decision relevant to the current gate can be
+// newer than the last record on the first page.
+export async function listAllForRunByStatus(
   store: ApprovalStore,
   workflowId: string,
   runId: string,
+  status: NonNullable<ApprovalListFilter['status']>,
 ): Promise<ApprovalRecord[]> {
-  const approved: ApprovalRecord[] = [];
+  const records: ApprovalRecord[] = [];
   let after: string | undefined;
   for (;;) {
     const page = await store.list({
       workflowId,
       runId,
-      status: 'approved',
+      status,
       limit: MAX_APPROVAL_LIST_LIMIT,
       after,
     });
-    approved.push(...page);
+    records.push(...page);
     const last = page.at(-1);
     if (page.length < MAX_APPROVAL_LIST_LIMIT || !last) break;
     after = approvalCursor(last);
   }
-  return approved;
+  return records;
+}
+
+export function listAllApprovedForRun(
+  store: ApprovalStore,
+  workflowId: string,
+  runId: string,
+): Promise<ApprovalRecord[]> {
+  return listAllForRunByStatus(store, workflowId, runId, 'approved');
 }
 
 /**
@@ -390,7 +384,7 @@ export class InMemoryApprovalStore implements ApprovalStore {
     if (!current || !from.includes(current.status)) return null;
     const updated: ApprovalRecord = { ...current };
     for (const [field, value] of Object.entries(patch)) {
-      if (value !== undefined) {
+      if (field !== 'onBehalfOf' && value !== undefined) {
         (updated as unknown as Record<string, unknown>)[field] =
           field === 'answers' ? structuredClone(value) : value;
       }
