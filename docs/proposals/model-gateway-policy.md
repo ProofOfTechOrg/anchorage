@@ -1,16 +1,16 @@
 # Proposal: model gateway policy
 
-> Status: partially implemented. `createGuardedAgent()` ships the guarded-agent boundary and `PolicyEngine` ships content inspection. See [Breakwater architecture](../breakwater-architecture.md) and [Policy engine](../policy-engine-design.md).
+> Status: partially implemented. `createGuardedAgent()` supports [construction-time provider and endpoint host allowlists](../../packages/breakwater/README.md#model-providers-and-endpoint-hosts). `PolicyEngine` ships content inspection. See [Breakwater architecture](../breakwater-architecture.md) and [Policy engine](../policy-engine-design.md).
 
 Mastra's `Agent` class handles model routing, provider normalization, and tool calling natively. This document covers the policy layer Anchorage adds on top of `Agent.generate()`.
 
-## Planned pre-gate policies
+## Model routing and planned budget checks
 
-| Policy | Description |
-|---|---|
-| Provider allowlist | Restrict which providers workflows can use |
-| Budget check | Per-workflow or per-team spend limits in D1 (extends Mastra's `CostGuardProcessor`, which caps cost per run/resource/thread) |
-| Network egress check | Verify target model endpoint is in allowlist |
+| Policy | Status | Description |
+|---|---|---|
+| Provider allowlist | Shipped | Restrict provider IDs in guarded-agent model configuration |
+| Endpoint host allowlist | Shipped | Restrict endpoint hostnames in guarded-agent model configuration |
+| Budget check | Planned | Per-workflow or per-team spend limits in D1 (extends Mastra's `CostGuardProcessor`, which caps cost per run/resource/thread) |
 
 ## Planned and partial post-gate policies
 
