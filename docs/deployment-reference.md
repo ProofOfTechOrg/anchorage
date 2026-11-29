@@ -184,9 +184,11 @@ Runtime, approval and signal proof gates compare the complete stored generation.
 
 `GET /admin/inventory?category=abandoned-start-reservations` lists expired and abandoned unbound reservations. Its class is `informational`, so those rows can remain during a drain proof. A bound reservation continues to count as work until it settles.
 
-Send `POST /admin/settle-unprogressable` with `MAINTENANCE_ADMIN_SECRET` as a bearer credential to run a settlement pass in `open` or `draining`. An optional JSON body accepts `{ olderThanMs?, key? }`. The age defaults to `300000` ms and must be a safe integer at least that large. The optional key limits unbound abandonment to that reservation.
+Send `POST /admin/settle-unprogressable` with `MAINTENANCE_ADMIN_SECRET` as a bearer credential to run a settlement pass in `open` or `draining`. An optional JSON body accepts `{ olderThanMs?, key? }`. The age defaults to `300000` ms and must be a safe integer at least that large. The optional `key` scopes unbound abandonment. Bound settlement scans the deployment’s configured D1 namespace, and remote step expiry uses the configured tick’s scope.
 
-The pass also settles bound claims in this deployment's D1 namespace when their runs are terminal or have no stored snapshot. This applies after 15 minutes or the requested age, whichever is greater. The response contains `{ abandoned, remoteSteps? }`. `abandoned` counts unbound reservations changed by the pass, and `remoteSteps` is the result of one pass of the configured `remoteStepExpiryTick`, when present. The route returns `503` with `EXECUTION_FENCED` in `migration-locked` or `proof-only`.
+Bound settlement checks claims in pages after 15 minutes or the requested age, whichever is greater. It settles claims with a terminal snapshot and claims for fenced workflow runs with an absent snapshot. An absent agent snapshot leaves its bound claim in the drain inventory because the Worker cannot verify snapshot persistence for the thread runtime.
+
+The response contains `{ abandoned, settledBound, remoteSteps? }`. The counts report committed unbound abandonments and bound settlements. `remoteSteps` contains the configured `remoteStepExpiryTick` result when that step completes. A fence refusal returns `503` if no reservations changed. If any reservations changed before the refusal, the route returns `200` with the committed counts and the fence refusal in `error` and `reason`.
 
 ### Configure the trusted caller epoch
 

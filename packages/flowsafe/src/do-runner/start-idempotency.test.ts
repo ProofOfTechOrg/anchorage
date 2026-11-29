@@ -23,6 +23,7 @@ import {
 } from './execution-admission.js';
 import { ExecutionFenceStore } from './execution-fence.js';
 import {
+  type BoundReservationSettlementCursor,
   beginIdempotentStart,
   decodeStartReservationAdmissionResult,
   IdempotentStartAbortedError,
@@ -2822,6 +2823,41 @@ describe('expired start reservations', () => {
     }
   });
 
+  it('keeps a retry pending while the abandoned start unwinds and refuses the original admission', async () => {
+    let clock = 1_000;
+    const { binding, store } = harness(() => clock);
+    const fence = new ExecutionFenceStore(binding);
+    await fence.seed('open');
+    const first = await beginIdempotentStart(
+      store,
+      workflowRequest('key', 'original-run'),
+      EMPTY_SURFACE,
+    );
+    clock = first.reservation.updatedAt + 300_000;
+    await expect(
+      store.abandonUnboundReservations({ olderThanMs: 300_000, fence }),
+    ).resolves.toBe(1);
+    await expect(
+      beginIdempotentStart(store, workflowRequest('key', 'retry-run'), {
+        ...EMPTY_SURFACE,
+        live: async () => true,
+      }),
+    ).rejects.toMatchObject({
+      status: 503,
+      reason: { code: 'IDEMPOTENT_START_PENDING' },
+    });
+    await expect(
+      store.bindPreparedStart(
+        first.reservation,
+        executionFor(first.reservation),
+      ),
+    ).rejects.toBeInstanceOf(RunAdmissionConflictError);
+    expect(await store.read('key')).toMatchObject({
+      runId: 'original-run',
+      abandoned: true,
+    });
+  });
+
   it('abandons aged unbound rows through a drain and leaves bound and fresh rows intact', async () => {
     let clock = 1_000;
     const { binding, store } = harness(() => clock);
@@ -2945,6 +2981,7 @@ describe('expired start reservations', () => {
     const keys = [
       'terminal',
       'absent',
+      'absent-agent',
       'live',
       'unreadable',
       'different-prefix',
@@ -2953,7 +2990,12 @@ describe('expired start reservations', () => {
     ] as const;
     for (const key of keys) {
       if (key === 'fresh') clock += 1;
-      const { reservation } = await store.reserve(workflowRequest(key, key));
+      const request = workflowRequest(key, key);
+      const { reservation } = await store.reserve(
+        key === 'absent-agent'
+          ? { ...request, targetKind: 'agent', threadId: 'thread' }
+          : request,
+      );
       const claim = await store.claimReservation(reservation);
       if (!claim) throw new Error('missing fixture claim');
       await store.bindPreparedStart(claim, {
@@ -2984,7 +3026,14 @@ describe('expired start reservations', () => {
     try {
       await expect(
         store.settleOrphanedBoundReservations(options),
-      ).resolves.toBe(2);
+      ).resolves.toBe(1);
+      expect(await store.read('absent')).toMatchObject({ state: 'started' });
+      await expect(
+        store.settleOrphanedBoundReservations({
+          ...options,
+          settleAbsentWorkflowRuns: true,
+        }),
+      ).resolves.toBe(1);
       await expect(
         store.settleOrphanedBoundReservations(options),
       ).resolves.toBe(0);
@@ -3001,6 +3050,7 @@ describe('expired start reservations', () => {
         ).resolves.toBe(0);
       }
       for (const key of [
+        'absent-agent',
         'live',
         'unreadable',
         'different-prefix',
@@ -3031,6 +3081,54 @@ describe('expired start reservations', () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it('settles past a page of live claims and resumes past the per-pass limit', async () => {
+    let clock = 1_000;
+    const { binding, sqlite, store } = harness(() => clock);
+    const fence = new ExecutionFenceStore(binding);
+    await fence.seed('open');
+    const first = await store.reserve(workflowRequest('r000', 'r000'));
+    const claim = await store.claimReservation(first.reservation);
+    if (!claim) throw new Error('missing fixture claim');
+    await store.bindPreparedStart(claim, executionFor(claim));
+    sqlite.exec(`CREATE TABLE mastra_workflow_snapshot (
+      workflow_name TEXT, run_id TEXT, snapshot TEXT, PRIMARY KEY(workflow_name, run_id)
+    );
+    WITH RECURSIVE runs(n) AS (
+      VALUES (1) UNION ALL SELECT n + 1 FROM runs WHERE n < 361
+    )
+    INSERT INTO ${START_IDEMPOTENCY_TABLE}
+      (key, owner_kind, owner_id, target_kind, target_id, run_id, state,
+       created_at, updated_at, start_token, start_table_prefix, start_workflow_id)
+    SELECT printf('r%03d', n), 'human', 'operator-1', 'workflow', 'payout',
+      printf('r%03d', n), 'started', 1000, 1001, 'generation', '', 'payout'
+    FROM runs;
+    INSERT INTO mastra_workflow_snapshot
+    SELECT 'payout', run_id, CASE WHEN run_id IN ('r091', 'r361')
+      THEN '{"status":"success"}' ELSE '{"status":"suspended"}' END
+    FROM ${START_IDEMPOTENCY_TABLE}`);
+    clock = 901_001;
+    let cursor: BoundReservationSettlementCursor | undefined;
+    const options = {
+      olderThanMs: 900_000,
+      fence,
+      onPage: (
+        _settled: number,
+        next: BoundReservationSettlementCursor | undefined,
+      ) => {
+        cursor = next;
+      },
+    };
+    await expect(store.settleOrphanedBoundReservations(options)).resolves.toBe(
+      1,
+    );
+    expect(await store.read('r091')).toMatchObject({ state: 'terminal' });
+    expect(await store.read('r361')).toMatchObject({ state: 'started' });
+    await expect(
+      store.settleOrphanedBoundReservations({ ...options, cursor }),
+    ).resolves.toBe(1);
+    expect(await store.read('r361')).toMatchObject({ state: 'terminal' });
   });
 });
 
@@ -3392,11 +3490,7 @@ describe('beginIdempotentStart admission against existing and new reservations',
       },
     ).catch((error) => error);
     expect(rows(h.sqlite)).toEqual(before);
-    expect(outcome).toBeInstanceOf(
-      state === 'terminal'
-        ? IdempotentStartAlreadySettledError
-        : IdempotentStartPendingError,
-    );
+    expect(outcome).toBeInstanceOf(IdempotentStartPendingError);
   });
 
   it('associates the same observed value after its snapshot disappears and preserves generic undefined results', async () => {
@@ -3655,7 +3749,7 @@ describe('beginIdempotentStart admission against existing and new reservations',
     expect(outcome.cause).toBe(failure);
   });
 
-  it('replays a matching bound terminal value and keeps an unbound terminal key spent', async () => {
+  it('replays a matching bound terminal value and keeps an abandoned key pending when a snapshot exists', async () => {
     const h = harness();
     const { reservation } = await h.store.reserve(
       workflowRequest('key', 'run'),
@@ -3681,6 +3775,7 @@ describe('beginIdempotentStart admission against existing and new reservations',
     );
     await expect(
       beginIdempotentStart(h.store, workflowRequest('key', 'other'), surface),
-    ).rejects.toBeInstanceOf(IdempotentStartAlreadySettledError);
+    ).rejects.toBeInstanceOf(IdempotentStartPendingError);
+    expect(await h.store.read('key')).toMatchObject({ abandoned: true });
   });
 });

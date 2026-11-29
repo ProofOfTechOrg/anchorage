@@ -3991,6 +3991,7 @@ describe('unprogressable settlement', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       abandoned: 1,
+      settledBound: 1,
       remoteSteps: { settled: 2 },
     });
     expect(await store.read('abandoned')).toMatchObject({
@@ -4012,6 +4013,35 @@ describe('unprogressable settlement', () => {
     });
     expect(await store.read('other')).toMatchObject({ state: 'started' });
     expect(tick).toHaveBeenCalledOnce();
+  });
+
+  it('reports committed abandonment when the bound settlement is fenced', async () => {
+    const { env, ctx, store, fence } = await settlementFixture();
+    await fence.transition({ expected: 'open', next: 'draining' });
+    const abandon = store.abandonUnboundReservations.bind(store);
+    vi.spyOn(store, 'abandonUnboundReservations').mockImplementationOnce(
+      async (options) => {
+        const count = await abandon(options);
+        await fence.transition({
+          expected: 'draining',
+          next: 'migration-locked',
+        });
+        return count;
+      },
+    );
+    const response = await makeWorker().fetch(
+      request({ key: 'abandoned' }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      abandoned: 1,
+      settledBound: 0,
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await store.read('abandoned')).toMatchObject({ abandoned: true });
+    expect(await store.read('bound')).toMatchObject({ state: 'started' });
   });
 
   it('settles in the purge duty and retains abandoned keys for the configured horizon', async () => {

@@ -187,7 +187,7 @@ Retries use these outcomes:
 
 - A matching nonpending generation returns its observed result without executing again
 - A modern-unbound `reserved` row with no snapshot can claim the same reserved run ID after the owning liveness probe confirms it is not live
-- A live `reserved` or `started` row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
+- A live `reserved`, `started`, or abandoned row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
 - A non-live, unbound claim with no snapshot can reclaim its original run ID after five minutes or after maintenance abandons it
 - A non-live `started` row with no snapshot that cannot be reclaimed returns `IDEMPOTENT_START_UNRESOLVABLE`
 - A spent bound or legacy `terminal` row whose snapshot expired returns `IDEMPOTENT_START_ALREADY_SETTLED`

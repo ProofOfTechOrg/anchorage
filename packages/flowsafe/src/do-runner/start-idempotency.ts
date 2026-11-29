@@ -384,6 +384,17 @@ export interface StartIdempotencyStatement {
 /** How a surface is wired to the reservation store, or the typed opt-out. */
 export type StartIdempotencyWiring = StartIdempotencyStore | 'none';
 
+const BOUND_SETTLEMENT_PAGE_SIZE = 90;
+const BOUND_SETTLEMENT_MAX_PAGES = 4;
+const BOUND_SETTLEMENT_CANDIDATE_SQL = `state = 'started' AND start_token <> ''
+  AND start_workflow_id IS NOT NULL`;
+
+/** @internal */
+export interface BoundReservationSettlementCursor {
+  readonly updatedAt: number;
+  readonly key: string;
+}
+
 /**
  * Rows affected by a write, read from D1's `{ meta: { changes } }` envelope.
  * Restated here for the same reason execution-fence.ts restates it: every
@@ -1073,15 +1084,25 @@ export class StartIdempotencyStore {
     tablePrefix,
     olderThanMs,
     fence,
+    settleAbsentWorkflowRuns = false,
+    cursor,
+    onPage,
   }: {
     tablePrefix?: string;
     olderThanMs: number;
     fence: ExecutionFenceStore;
+    settleAbsentWorkflowRuns?: boolean;
+    cursor?: BoundReservationSettlementCursor;
+    onPage?: (
+      settled: number,
+      next: BoundReservationSettlementCursor | undefined,
+    ) => void | Promise<void>;
   }): Promise<number> {
     assertSettlementAge(olderThanMs, BOUND_RESERVATION_SETTLEMENT_AGE_MS);
     const prefix = validateTablePrefix(tablePrefix)?.toLowerCase() ?? '';
     if ((await this.#schemaStage()) !== 3) return 0;
     const now = this.#reservationClock('settle-orphaned-bound');
+    const cutoff = now - olderThanMs;
     const snapshotTable = `${prefix}mastra_workflow_snapshot`;
     const tableExists =
       "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE";
@@ -1089,36 +1110,75 @@ export class StartIdempotencyStore {
       .prepare(tableExists)
       .bind(snapshotTable)
       .all();
+    if (!tables.length && !settleAbsentWorkflowRuns) return 0;
     const matchingRun = `SELECT 1 FROM "${snapshotTable}" AS s
       WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id`;
     const terminal = RUN_TERMINAL_SNAPSHOT_SQL.replace(
       /\bsnapshot\b/g,
       's.snapshot',
     );
+    const exists = `EXISTS (${matchingRun})`;
+    const hasRunOrAbsenceProof = settleAbsentWorkflowRuns
+      ? `(${exists} OR r.target_kind = 'workflow')`
+      : exists;
     const eligibleRun = tables.length
-      ? `NOT EXISTS (${matchingRun}
+      ? `${hasRunOrAbsenceProof} AND NOT EXISTS (${matchingRun}
         AND CASE WHEN json_valid(s.snapshot) THEN (${terminal}) IS NOT TRUE ELSE 1 END)`
-      : `NOT EXISTS (${tableExists})`;
-    return this.#settleExpiredReservations(fence, {
-      bindings: [
-        now,
-        now - olderThanMs,
-        prefix,
-        ...(tables.length ? RUN_TERMINAL_STATUSES : [snapshotTable]),
-      ],
-      eligibility: `state = 'started' AND start_token <> '' AND start_table_prefix IS ?3
-        AND start_workflow_id IS NOT NULL AND ${eligibleRun}`,
-      runState: tables.length
-        ? `CASE WHEN EXISTS (${matchingRun}) THEN 'terminal' ELSE 'absent' END`
-        : "'absent'",
-      audit: (row, observed) => ({
-        type: 'start-reservation-orphan-settled',
-        key: row.key,
-        runId: row.runId,
-        runState: observed.run_state,
-        ageMs: now - observed.updated_at,
-      }),
-    });
+      : `r.target_kind = 'workflow' AND NOT EXISTS (${tableExists})`;
+
+    let settled = 0;
+    for (let page = 0; page < BOUND_SETTLEMENT_MAX_PAGES; page += 1) {
+      const result = await this.#db
+        .prepare(`SELECT key, updated_at FROM ${START_IDEMPOTENCY_TABLE}
+          WHERE updated_at <= ?1 AND start_table_prefix IS ?2
+          AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
+          ${cursor ? 'AND (updated_at, key) > (?3, ?4)' : ''}
+          ORDER BY updated_at, key LIMIT ${BOUND_SETTLEMENT_PAGE_SIZE}`)
+        .bind(cutoff, prefix, ...(cursor ? [cursor.updatedAt, cursor.key] : []))
+        .all();
+      const candidates = reservationResultRows(result).map((row) => {
+        if (
+          !isPathSafeId(row.key) ||
+          typeof row.updated_at !== 'number' ||
+          !Number.isFinite(row.updated_at)
+        )
+          throw new Error('bound settlement candidate is malformed');
+        return { key: row.key, updatedAt: row.updated_at };
+      });
+      const last = candidates.at(-1);
+      if (last === undefined) {
+        if (cursor) await onPage?.(0, undefined);
+        break;
+      }
+      const count = await this.#settleExpiredReservations(fence, {
+        bindings: [
+          now,
+          cutoff,
+          prefix,
+          JSON.stringify(candidates.map(({ key }) => key)),
+          ...(tables.length ? RUN_TERMINAL_STATUSES : [snapshotTable]),
+        ],
+        candidateKeysParameter: '?4',
+        eligibility: `start_table_prefix IS ?3 AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
+          AND ${eligibleRun}`,
+        runState: tables.length
+          ? `CASE WHEN ${exists} THEN 'terminal' ELSE 'absent' END`
+          : "'absent'",
+        audit: (row, observed) => ({
+          type: 'start-reservation-orphan-settled',
+          key: row.key,
+          runId: row.runId,
+          runState: observed.run_state,
+          ageMs: now - observed.updated_at,
+        }),
+      });
+      settled += count;
+      cursor =
+        candidates.length === BOUND_SETTLEMENT_PAGE_SIZE ? last : undefined;
+      await onPage?.(count, cursor);
+      if (!cursor) break;
+    }
+    return settled;
   }
 
   async #settleExpiredReservations(
@@ -1126,11 +1186,13 @@ export class StartIdempotencyStore {
     {
       bindings,
       eligibility,
+      candidateKeysParameter,
       runState = 'NULL',
       audit,
     }: {
       bindings: readonly unknown[];
       eligibility: string;
+      candidateKeysParameter?: string;
       runState?: string;
       audit: (
         row: StartReservationReading,
@@ -1165,10 +1227,15 @@ export class StartIdempotencyStore {
       schema: bind(schema),
       statePredicate: "f.state IN ('open', 'draining')",
     });
+    // CROSS JOIN makes the bounded list drive the snapshot checks.
+    const candidates = candidateKeysParameter
+      ? `json_each(${candidateKeysParameter}) AS candidates
+          CROSS JOIN ${START_IDEMPOTENCY_TABLE} AS r ON r.key = candidates.value`
+      : `${START_IDEMPOTENCY_TABLE} AS r`;
     // Materialize the pre-write timestamps for the audit in the same statement as the CAS.
     const result = await this.#db
       .prepare(`WITH eligible AS MATERIALIZED (
-      SELECT key, updated_at, ${runState} AS run_state FROM ${START_IDEMPOTENCY_TABLE} AS r
+      SELECT r.key, r.updated_at, ${runState} AS run_state FROM ${candidates}
       WHERE updated_at <= ?2 AND ${eligibility} AND ${gate}
     )
     UPDATE ${START_IDEMPOTENCY_TABLE} SET state = 'terminal', updated_at = ?1
@@ -1633,6 +1700,8 @@ async function resolveExistingReservation<T>(
   const value = await surface.persisted(observed);
   if (value !== undefined) {
     const persisted = decodePersistedStart(value, observed);
+    if (isAbandonedReservation(observed))
+      throw new IdempotentStartPendingError(observed);
     if (
       observed.binding.kind === 'bound' &&
       !sameReservationExecution(observed, persisted.execution)
@@ -1648,8 +1717,6 @@ async function resolveExistingReservation<T>(
           reservation: observed,
           persisted: persisted.value,
         };
-      if (observed.state === 'terminal')
-        throw new IdempotentStartAlreadySettledError(observed);
       const reservation = await store.associateReservation(
         observed,
         persisted.execution,
@@ -1661,11 +1728,8 @@ async function resolveExistingReservation<T>(
       isAbandonedReservation(observed) ||
       store.isExpiredUnboundReservation(observed);
     if (revive || (mayClaim && observed.state === 'reserved')) {
-      if (await surface.live(observed)) {
-        if (observed.state === 'terminal')
-          throw new IdempotentStartAlreadySettledError(observed);
+      if (await surface.live(observed))
         throw new IdempotentStartPendingError(observed);
-      }
       throwIfStartAborted(signal);
       const candidate = revive
         ? await store.reviveUnboundReservation(observed)
