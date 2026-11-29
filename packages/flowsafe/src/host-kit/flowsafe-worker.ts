@@ -39,7 +39,11 @@ import {
   isDatabaseBinding,
 } from '../do-runner/deployment-identity.js';
 import { isRefusalStatus, refusalBody } from '../do-runner/do-status-error.js';
-import type { DurableObjectRunLifecycleHooks } from '../do-runner/durable-object.js';
+import type {
+  BeforeStartChild,
+  DurableObjectRunLifecycleHooks,
+  WorkflowVersion,
+} from '../do-runner/durable-object.js';
 import {
   assertMutationEpoch,
   InvalidMutationEpochError,
@@ -426,6 +430,8 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   authorizeAnswer?: (env: Env) => AuthorizeAnswer;
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;
+  beforeStartChild?: (env: Env) => BeforeStartChild;
+  workflowVersion?: (env: Env) => WorkflowVersion;
 }
 
 export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
@@ -748,6 +754,9 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
       : undefined,
   });
   return {
+    childRunTopology: topology,
+    beforeStartChild: config.beforeStartChild?.(env),
+    workflowVersion: config.workflowVersion?.(env),
     humanNotifications: config.humanNotifications !== undefined,
     authorizeAnswer: config.authorizeAnswer?.(env),
     audit: hostAuditSink({

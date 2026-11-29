@@ -236,6 +236,29 @@ An unbound reservation expires five minutes after its last update. Maintenance m
 
 The reservation remains valid for its retention horizon. Once a spent reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
 
+### Child runs
+
+A workflow step can use `childRuns().start()` from `@proofoftech/flowsafe/do-runner` to start another workflow in the same deployment. Use a stable key within the parent run. A retry with the same key and input returns the original child, including when Mastra runs the step again after a resume. Changing the input, workflow, or version for that key returns `CHILD_KEY_CONFLICT`. Include the iteration identifier in the key when a loop or `foreach` needs a separate child for each iteration.
+
+```typescript
+const children = childRuns();
+const { runId } = await children.start({
+  workflowId: 'verify-order',
+  version: 'v1',
+  key: `verify-${orderId}`,
+  inputData: { orderId },
+});
+const { status, result } = await children.result(`verify-${orderId}`);
+```
+
+`start()` returns the child run ID and whether the key already had a reservation. The default topology waits for the child's first execution leg to finish or suspend. `result(key)` reads the child's current run summary and can retrieve its full persisted result.
+
+Hosts using `createFlowsafeRunnerLifecycle()` get the Durable Object topology for the configured runner namespace. A custom runner can override `childRunTopology(env)`. Set `beforeStartChild` to return `false` for child starts the host disallows. The receiving object checks any supplied version pin against `workflowVersion` and refuses the start if the version is unavailable. Omitting the pin uses the registered workflow.
+
+Configure the default limits of four levels below the root and sixteen children per parent through `init()`'s `childRuns` option. If you supply a custom ownership store, implement `reservedOwner` so a parent can start children while its first leg still holds an ownership reservation.
+
+The child inherits the parent's registered owner and the root's stored `runRequester`, if present. The host's `requestContextForRun` builds the child context for its own run ID and receives the parent in the start leg's `parent` field. You can pass application values in `requestContext`. Flowsafe refuses reserved keys and keeps the parent's context out of the child. When the parent has a deadline, the child uses the earlier of that deadline and its requested deadline. If you omit the child's deadline, it inherits the parent's.
+
 ## Durable state
 
 ### D1 snapshot

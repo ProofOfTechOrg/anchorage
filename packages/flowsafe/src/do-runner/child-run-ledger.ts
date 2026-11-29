@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { missingTableReadsEmpty } from './cause-chain.js';
+import type { ChildRunRefusalCode } from './child-runs.js';
 import type { RunTerminalErrorEnvelope } from './run-lifecycle.js';
 import type { RunStatus } from './run-terminal-state.js';
 import {
@@ -46,6 +47,8 @@ interface NewChildRun extends ChildRunAddress {
   childRunId: string;
   versionPin?: string;
   inputDigest: string;
+  // An unresolved dispatch must retry with the request context and deadline the host approved.
+  dispatchDigest?: string;
   rootRunId: string;
   depth: number;
 }
@@ -83,6 +86,7 @@ export interface ChildRunLedgerEntry extends NewChildRun {
   state: ChildRunLedgerRow['state'];
   terminalStatus?: ChildRunTerminalStatus;
   outcome?: ChildRunOutcome;
+  refusalCode?: ChildRunRefusalCode;
   deliveredAt?: number;
   cancelRequestedAt?: number;
   createdAt: number;
@@ -107,7 +111,7 @@ function entryFromRow(row: ChildRunLedgerRow): ChildRunLedgerEntry {
     ...(row.terminal_status === null
       ? {}
       : { terminalStatus: row.terminal_status }),
-    ...(row.outcome === null ? {} : { outcome: JSON.parse(row.outcome) }),
+    ...ledgerOutcome(row),
     ...(row.delivered_at === null ? {} : { deliveredAt: row.delivered_at }),
     ...(row.cancel_requested_at === null
       ? {}
@@ -117,7 +121,21 @@ function entryFromRow(row: ChildRunLedgerRow): ChildRunLedgerEntry {
   };
 }
 
+function ledgerOutcome(row: ChildRunLedgerRow): {
+  dispatchDigest?: string;
+  refusalCode?: ChildRunRefusalCode;
+  outcome?: ChildRunOutcome;
+} {
+  if (row.outcome === null) return {};
+  const value = JSON.parse(row.outcome);
+  if (row.state === 'starting' || row.state === 'indeterminate')
+    return { dispatchDigest: value.dispatchDigest };
+  if (row.state === 'refused') return { refusalCode: value.refusalCode };
+  return { outcome: value };
+}
+
 const PARENT_MATCH = 'parent_workflow_id = ? AND parent_run_id = ?';
+const ACCEPTED_CHILD = "state <> 'refused'";
 
 export class ChildRunLedger {
   readonly #db: SnapshotDatabase;
@@ -142,15 +160,36 @@ export class ChildRunLedger {
   async reserve(
     child: NewChildRun,
     now = Date.now(),
+    options: {
+      maxChildrenPerRun?: number;
+      refusalCode?: ChildRunRefusalCode;
+    } = {},
   ): Promise<{ entry: ChildRunLedgerEntry; existing: boolean }> {
     await this.initialize();
     const { results } = await this.#db
       .prepare(
-        `INSERT INTO ${CHILD_RUNS_TABLE}
+        `WITH candidate(parent_workflow, parent_run, start_key, workflow, run, pin,
+            digest, dispatch_digest, root, depth, timestamp, denied, cap) AS (
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ), admission AS (
+          SELECT candidate.*, COALESCE(denied, CASE WHEN cap IS NOT NULL AND (
+            SELECT COUNT(*) FROM ${CHILD_RUNS_TABLE}
+            WHERE parent_workflow_id = candidate.parent_workflow
+              AND parent_run_id = candidate.parent_run AND ${ACCEPTED_CHILD}
+          ) >= cap THEN 'CHILD_LIMIT_EXCEEDED' END) AS refusal
+          FROM candidate
+        )
+        INSERT INTO ${CHILD_RUNS_TABLE}
           (parent_workflow_id, parent_run_id, child_key, child_workflow_id,
            child_run_id, version_pin, input_digest, root_run_id, depth, state,
-           created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)
+           outcome, created_at, updated_at)
+        SELECT parent_workflow, parent_run, start_key, workflow, run, pin, digest, root, depth,
+           CASE WHEN refusal IS NULL THEN 'starting' ELSE 'refused' END,
+           CASE WHEN refusal IS NOT NULL THEN json_object('refusalCode', refusal)
+             WHEN dispatch_digest IS NOT NULL THEN json_object('dispatchDigest', dispatch_digest)
+           END,
+           timestamp, timestamp
+        FROM admission WHERE 1
         ON CONFLICT (parent_workflow_id, parent_run_id, child_key) DO NOTHING
         RETURNING *`,
       )
@@ -162,10 +201,12 @@ export class ChildRunLedger {
         child.childRunId,
         child.versionPin ?? null,
         child.inputDigest,
+        child.dispatchDigest ?? null,
         child.rootRunId,
         child.depth,
         now,
-        now,
+        options.refusalCode ?? null,
+        options.maxChildrenPerRun ?? null,
       )
       .all<ChildRunLedgerRow>();
     const inserted = results[0];
@@ -200,6 +241,18 @@ export class ChildRunLedger {
     ]);
   }
 
+  async countAccepted(parent: ChildRunParentAddress): Promise<number> {
+    await this.initialize();
+    const { results } = await this.#db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM ${CHILD_RUNS_TABLE}
+         WHERE ${PARENT_MATCH} AND ${ACCEPTED_CHILD}`,
+      )
+      .bind(parent.parentWorkflowId, parent.parentRunId)
+      .all<{ count: number }>();
+    return results[0].count;
+  }
+
   async #select(
     where: string,
     values: unknown[],
@@ -219,17 +272,21 @@ export class ChildRunLedger {
   markStarted(childRunId: string, now = Date.now()): Promise<boolean> {
     return this.#update(
       childRunId,
-      "state = 'started', updated_at = ?",
+      "state = 'started', outcome = NULL, updated_at = ?",
       [now],
       "state = 'starting'",
     );
   }
 
-  markRefused(childRunId: string, now = Date.now()): Promise<boolean> {
+  markRefused(
+    childRunId: string,
+    now = Date.now(),
+    code?: ChildRunRefusalCode,
+  ): Promise<boolean> {
     return this.#update(
       childRunId,
-      "state = 'refused', updated_at = ?",
-      [now],
+      "state = 'refused', outcome = ?, updated_at = ?",
+      [code === undefined ? null : JSON.stringify({ refusalCode: code }), now],
       "state = 'starting'",
     );
   }

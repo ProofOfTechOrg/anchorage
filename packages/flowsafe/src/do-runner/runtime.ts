@@ -19,6 +19,7 @@
 // cross-instance serialization comes from routing one DO instance per run
 // (see durable-object.ts).
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Agent, ToolsInput } from '@mastra/core/agent';
 import type { IMastraLogger } from '@mastra/core/logger';
 import { Mastra } from '@mastra/core/mastra';
@@ -928,8 +929,22 @@ function summaryWithRequester(
  * tie-breaker: the runtime increments it on every resume, so no-payload
  * resumes cannot erase the first-vs-re-suspension distinction.
  */
+export interface ChildRunParent {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly rootRunId: string;
+  readonly depth: number;
+  readonly key: string;
+  readonly runRequester?: RunRequester;
+}
+
+export interface ChildRunLimits {
+  readonly maxDepth?: number;
+  readonly maxChildrenPerRun?: number;
+}
+
 export type RunLeg =
-  | { kind: 'start' }
+  | { kind: 'start'; parent?: ChildRunParent }
   | {
       kind: 'resume';
       step?: string[];
@@ -1010,6 +1025,7 @@ function orderedRequestContext(
 export interface RunnerRuntimeOptions {
   storage: MastraCompositeStore;
   logger?: IMastraLogger | false;
+  childRuns?: ChildRunLimits;
   /** Consulted on every start, resume and restart. See RequestContextProvider. */
   requestContextForRun?: RequestContextProvider;
   /**
@@ -1107,6 +1123,11 @@ export type StartRunOptions = {
   readonly mutationEpoch?: number;
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly startIdentity?: StartIdentity;
+  /** @internal Derived by the child object's admission from its parent and ledger. */
+  readonly child?: {
+    readonly lineage: RunLineage;
+    readonly parentDeadlineAt?: number;
+  };
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly agentStart?: { readonly threaded: boolean };
   /** @internal Captured infrastructure authority; never request-context data. */
@@ -1306,6 +1327,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     runRequester: rawRequester,
     mutationEpoch: rawEpoch,
     startIdentity: rawIdentity,
+    child: rawChild,
     agentStart: rawAgentStart,
     onPreparedStartIdentity,
     pendingTerminal,
@@ -1334,6 +1356,19 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   const mutationEpoch = normalizeMutationEpoch(rawEpoch);
   const startIdentity =
     rawIdentity === undefined ? undefined : normalizeStartIdentity(rawIdentity);
+  let child: StartRunOptions['child'];
+  if (rawChild !== undefined) {
+    const lineage = parseRunLineage(rawChild.lineage);
+    const { parentDeadlineAt } = rawChild;
+    if (
+      !lineage ||
+      (parentDeadlineAt !== undefined &&
+        (!Number.isSafeInteger(parentDeadlineAt) || parentDeadlineAt < 0))
+    ) {
+      throw new InvalidRunRequestError('child start authority is malformed');
+    }
+    child = Object.freeze({ lineage, parentDeadlineAt });
+  }
   const startReservation =
     rawReservation === undefined
       ? undefined
@@ -1461,6 +1496,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     idempotencyKey,
     mutationEpoch,
     startIdentity,
+    child,
     agentStart,
     onPreparedStartIdentity,
     pendingTerminal,
@@ -1478,7 +1514,12 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
 function lifecycleForStart(
   options: StartRunOptions,
 ): RunLifecycleState | undefined {
-  const deadlineAt = relativeDeadline(options.deadlineMs);
+  const requestedDeadlineAt = relativeDeadline(options.deadlineMs);
+  const parentDeadlineAt = options.child?.parentDeadlineAt;
+  const deadlineAt =
+    requestedDeadlineAt === undefined || parentDeadlineAt === undefined
+      ? (requestedDeadlineAt ?? parentDeadlineAt)
+      : Math.min(requestedDeadlineAt, parentDeadlineAt);
   const economicOperations = canonicalEconomicOperations(
     options.economicOperations,
   );
@@ -1609,6 +1650,17 @@ type ActiveRun = {
   pendingTerminal?: PendingStartTerminal | null;
 };
 
+const activeWorkflowLeg = new AsyncLocalStorage<{
+  workflowId: string;
+  runId: string;
+  isActive(): boolean;
+}>();
+
+/** @internal The engine leg whose step is executing in this async context. */
+export function currentWorkflowLeg() {
+  return activeWorkflowLeg.getStore();
+}
+
 type TerminalTransitionOptions = {
   cas?: RunLifecycleCas;
   replayPrincipals?: readonly RunLifecyclePrincipal[];
@@ -1686,6 +1738,7 @@ function assertClaimIdentity(
 }
 
 export class RunnerRuntime {
+  readonly #childRunLimits: Readonly<Required<ChildRunLimits>>;
   readonly #storage: MastraCompositeStore;
   readonly #logger: IMastraLogger | false;
   readonly #requestContextForRun?: RequestContextProvider;
@@ -1704,12 +1757,27 @@ export class RunnerRuntime {
   #mastra?: Mastra;
 
   constructor(options: RunnerRuntimeOptions) {
+    const { maxDepth = 4, maxChildrenPerRun = 16 } = options.childRuns ?? {};
+    if (
+      !Number.isSafeInteger(maxDepth) ||
+      maxDepth < 0 ||
+      !Number.isSafeInteger(maxChildrenPerRun) ||
+      maxChildrenPerRun < 0
+    ) {
+      throw new Error('child run limits must be nonnegative safe integers');
+    }
+    this.#childRunLimits = Object.freeze({ maxDepth, maxChildrenPerRun });
     this.#storage = options.storage;
     this.#logger = options.logger ?? false;
     this.#requestContextForRun = options.requestContextForRun;
     this.#pubsub = options.pubsub;
     this.#executionFence = options.executionFence;
     this.#startIdempotency = options.startIdempotency;
+  }
+
+  /** @internal Limits used by the run object when reserving children. */
+  get childRunLimits(): Readonly<Required<ChildRunLimits>> {
+    return this.#childRunLimits;
   }
 
   /**
@@ -2060,13 +2128,29 @@ export class RunnerRuntime {
           const lifecycle = lifecycleForStart(options);
           active.lifecycle = lifecycle;
           preflight = false;
+          const lineage = options.child?.lineage;
           const requestContext = await this.#requestContextFor(
             workflowId,
             runId,
-            { kind: 'start' },
+            lineage === undefined
+              ? { kind: 'start' }
+              : {
+                  kind: 'start',
+                  parent: Object.freeze({
+                    workflowId: lineage.parentWorkflowId,
+                    runId: lineage.parentRunId,
+                    rootRunId: lineage.rootRunId,
+                    depth: lineage.depth - 1,
+                    key: lineage.childKey,
+                    ...(options.runRequester === undefined
+                      ? {}
+                      : { runRequester: options.runRequester }),
+                  }),
+                },
             provenance,
             options.storedRequestContext,
             lifecycle,
+            lineage,
           );
           active.requestContext = requestContext;
           this.#enablePauseBoundary(active);
@@ -2180,11 +2264,14 @@ export class RunnerRuntime {
                 active.run = run;
                 engineEntered = true;
                 // Mastra's WorkflowResult omits the engine's 'canceled' status.
-                const startPromise: Promise<CoreRunResult> = run.start({
-                  inputData: options.inputData,
-                  initialState: options.initialState,
-                  requestContext,
-                });
+                const startPromise: Promise<CoreRunResult> =
+                  this.#inWorkflowLeg(workflowId, runId, active, () =>
+                    run.start({
+                      inputData: options.inputData,
+                      initialState: options.initialState,
+                      requestContext,
+                    }),
+                  );
                 if (pending && !hasDisputedSettlement(active.lifecycle)) {
                   this.#terminalAbortIntents.set(activeKey, pending.status);
                   // Run.cancel reads storage before aborting, while start
@@ -2567,14 +2654,19 @@ export class RunnerRuntime {
               }
               active.run = run;
               engineEntered = true;
-              const legPromise: Promise<CoreRunResult> =
-                restart === undefined
-                  ? run.resume({
-                      step: options.step,
-                      resumeData: options.resumeData,
-                      requestContext,
-                    })
-                  : run.restart({ requestContext });
+              const legPromise: Promise<CoreRunResult> = this.#inWorkflowLeg(
+                workflowId,
+                runId,
+                active,
+                () =>
+                  restart === undefined
+                    ? run.resume({
+                        step: options.step,
+                        resumeData: options.resumeData,
+                        requestContext,
+                      })
+                    : run.restart({ requestContext }),
+              );
               return { executionPromise: legPromise };
             },
           );
@@ -4083,6 +4175,27 @@ export class RunnerRuntime {
     return withStoredRun && storedRunScope
       ? withStoredRun(storedRunScope, operation)
       : operation();
+  }
+
+  #inWorkflowLeg<T>(
+    workflowId: string,
+    runId: string,
+    active: ActiveRun,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const key = this.#runKey(workflowId, runId);
+    return activeWorkflowLeg.run(
+      {
+        workflowId,
+        runId,
+        isActive: () =>
+          this.#activeRuns.get(key) === active &&
+          !this.#terminalAbortIntents.has(key) &&
+          !active.pendingTerminal &&
+          active.run?.abortController.signal.aborted === false,
+      },
+      operation,
+    );
   }
 
   /**
