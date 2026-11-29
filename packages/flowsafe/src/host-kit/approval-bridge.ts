@@ -27,6 +27,7 @@ import type {
   RunSummary,
 } from '../do-runner/index.js';
 import { isTerminalRunStatus } from '../do-runner/run-terminal-state.js';
+import { isSuspensionKind } from '../do-runner/suspension-kinds.js';
 
 function errorMessage(error: unknown): string {
   try {
@@ -126,15 +127,9 @@ function bookkeepingPrincipal(
 }
 
 /**
- * A suspension is an approval request unless its step is in
- * `summary.suspensionTimers`, which the run's Durable Object resumes itself.
- * Queue one record per other suspended step path (idempotently — the store's
- * partial unique open-step index collapses duplicates, so re-queuing an
- * already-queued gate is a no-op). EVERY such path files: `.parallel()`
- * branches can suspend together (`summary.suspended = [['a'], ['b']]`), and a
- * gate that never reaches the queue can never be decided — its connector then
- * denies on every resume (fail closed) with nothing telling a reviewer why the
- * run is stuck.
+ * Parallel branches can suspend together. A gate that never reaches the queue
+ * cannot be decided, so its connector denies every resume. The store's partial
+ * unique open-step index makes re-queuing safe.
  * Capturing each step's (suspendedAt, resumeCount) pair binds its approval to
  * THAT suspension exactly (clock-free grant minting), and each suspend
  * payload's `connectors` declares what a decision should mint.
@@ -179,9 +174,13 @@ async function fileApprovalsForSuspension(
   const timers = Array.isArray(summary.suspensionTimers)
     ? summary.suspensionTimers
     : [];
-  const suspended = (summary.suspended ?? []).filter(
-    (stepPath) => !timers.includes(stepPath.join('.')),
-  );
+  const kinds = summary.suspensionKinds;
+  const suspended = (summary.suspended ?? []).filter((stepPath) => {
+    const stepKey = stepKeyOf(stepPath);
+    const kind =
+      kinds && Object.hasOwn(kinds, stepKey) ? kinds[stepKey] : undefined;
+    return !timers.includes(stepKey) && !isSuspensionKind(kind);
+  });
   const records: ApprovalRecord[] = [];
   const failures: Array<{ stepKey: string; message: string }> = [];
   for (const stepPath of suspended) {
@@ -553,11 +552,15 @@ export interface ReconcileApprovalsOptions {
  *    double-filing over a decision that just landed; the next status() read
  *    re-evaluates against a fresh summary and a fresh list().
  *
- * With an authoritative reader, rechecks the filing against persisted state
- * and omits records it finds stale from the result. A suspended summary
- * without durable requester provenance cannot be filed: using
- * the system principal as a fallback would erase an unknown human initiator and
- * weaken separation of duties. Agent hosts may pass an explicit trusted value.
+ * Shares the filing path with queueApprovalForSuspension, so superseding stale
+ * records leaves run-object-owned suspensions without replacement approvals.
+ * The shared helper returns successful filings alongside errors so an
+ * authoritative reader can recheck them against persisted state even when
+ * another path fails. The result omits records found stale.
+ *
+ * Using the system principal as a fallback requester would erase an unknown
+ * human initiator and weaken separation of duties. Agent hosts may pass an
+ * explicit trusted requester.
  */
 export async function reconcileApprovalsForSummary(
   service: ApprovalService,

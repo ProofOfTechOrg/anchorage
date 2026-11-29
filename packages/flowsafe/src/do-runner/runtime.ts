@@ -371,6 +371,8 @@ export interface RunSummary {
    * bridges file no approval for it. Only `DurableObjectRunner` fills it.
    */
   suspensionTimers?: string[];
+  /** Suspensions resumed by the run object, keyed by dot-joined step path. */
+  suspensionKinds?: Record<string, 'timer' | 'question' | 'children'>;
   /** ISO 8601. Present on status() projections (read from the stored snapshot). */
   createdAt?: string;
   /** ISO 8601. Present on status() projections (read from the stored snapshot). */

@@ -161,7 +161,8 @@ assert.deepEqual(Object.keys(constants).sort(), [
   'APPROVAL_ANSWERS_RESUME_KEY', 'SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY',
   'isArmableSuspensionDeadlineMs', 'isSuspensionTimeoutResumeData',
   'MAX_SUSPENSION_DEADLINE_MS', 'MIN_SUSPENSION_DEADLINE_MS',
-  'SUSPENSION_DEADLINE_PAYLOAD_KEY', 'SUSPENSION_TIMEOUT_RESUME_KEY',
+  'SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY', 'SUSPENSION_DEADLINE_PAYLOAD_KEY',
+  'SUSPENSION_QUESTION_PAYLOAD_KEY', 'SUSPENSION_TIMEOUT_RESUME_KEY',
   'SUSPENSION_TIMER_PAYLOAD_KEY',
 ].sort());
 assert.deepEqual(Object.keys(testing), ['suspensionTimeoutResumeData']);
@@ -211,7 +212,13 @@ register('./graph-loader.mjs', import.meta.url);
     .filter((url) => url.startsWith(packedDistUrl));
   assert.deepEqual(
     [...new Set(deadlineModules)].sort(),
-    ['constants', 'testing', 'suspension-deadline', 'path-safe-id']
+    [
+      'constants',
+      'testing',
+      'suspension-deadline',
+      'suspension-kinds',
+      'path-safe-id',
+    ]
       .map((name) => `${packedDistUrl}do-runner/${name}.js`)
       .sort(),
   );
@@ -938,6 +945,7 @@ void [legacyContext, epochContext, legacyScope, epochScope, legacyInput, epochIn
     ].sort();
   assert.deepEqual(packedDeclarationSpecifiers('do-runner/constants.d.ts'), [
     './suspension-deadline.js',
+    './suspension-kinds.js',
   ]);
   assert.deepEqual(packedDeclarationSpecifiers('do-runner/testing.d.ts'), [
     './suspension-deadline.js',
