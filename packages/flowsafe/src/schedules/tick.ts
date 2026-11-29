@@ -35,7 +35,10 @@ import {
 
 import { ScheduleInputSchema } from '@mastra/core/schedules';
 import { computeNextFireAt } from '@mastra/core/workflows';
-import type { ResourceOwnershipStore } from '../approval-api/index.js';
+import type {
+  ApprovalRole,
+  ResourceOwnershipStore,
+} from '../approval-api/index.js';
 import {
   admitsWorkAuthoring,
   type ExecutionFenceWiring,
@@ -53,6 +56,10 @@ import {
   runInputDepthMessage,
 } from '../do-runner/run-input-depth.js';
 import { nonnegativeSafeInteger } from '../numeric-config.js';
+import type {
+  FlowsafeSchedule,
+  ScheduleOrigin,
+} from './schedule-extensions.js';
 import {
   parseScheduleAgentDispatchReceipt,
   type Schedule,
@@ -103,9 +110,10 @@ export function buildScheduledLegContext(
 
 /** The storage subset the tick reads/writes (a subset of D1SchedulesStorage). */
 export interface ScheduleTickStore {
-  listDueSchedules(now: number, limit?: number): Promise<Schedule[]>;
+  listDueSchedules(now: number, limit?: number): Promise<FlowsafeSchedule[]>;
   getSchedule(id: string): Promise<Schedule | null>;
   claimScheduleFire(claim: ScheduleFireClaim): Promise<boolean>;
+  /** Settle a trigger while preserving its claimed schedule origin. */
   recordTrigger(trigger: ScheduleTrigger): Promise<void>;
   /** Merge reconciliation metadata without replacing target-owned dispatch state. */
   touchDeferredTrigger(
@@ -134,6 +142,7 @@ export interface ScheduleTickStore {
 export interface ScheduleTickStartInput {
   mutationEpoch?: number;
   scheduleId: string;
+  readonly schedule: ScheduleOrigin;
   /** Prepared trigger that authorizes this one fire. */
   dispatchId: string;
   workflowId: string;
@@ -164,6 +173,7 @@ export interface ScheduleTickStartAgentInput {
   mutationEpoch?: number;
   /** The schedule whose owner must own all resources minted by this fire. */
   scheduleId: string;
+  readonly schedule: ScheduleOrigin;
   /** Prepared trigger that authorizes this one fire. */
   dispatchId: string;
   target: AgentScheduleTarget;
@@ -373,6 +383,8 @@ export interface ScheduleTickOptions {
   mutationEpoch?: number | (() => unknown);
   /** The schedules store (a D1SchedulesStorage) the tick claims + records over. */
   store: ScheduleTickStore;
+  /** Reads the committed resource owner for the fire's origin snapshot. */
+  ownership?: Pick<ResourceOwnershipStore, 'owner'>;
   /** The same catalog policy enforced at create/update, rechecked per fire. */
   targetPolicy: ScheduleTargetPolicy;
   /** A schedule-aware run-start adapter that preserves registered ownership. */
@@ -750,6 +762,24 @@ export interface ScheduleStartSource {
     dispatchId: string,
     runId: string,
   ): Promise<ScheduleStartSourceTarget | undefined>;
+  resolveScheduleOrigin?(
+    scheduleId: string,
+    dispatchId: string,
+    runId: string,
+  ): Promise<ScheduleOrigin | undefined>;
+}
+
+function storedScheduleOrigin(
+  trigger: ScheduleTrigger,
+): ScheduleOrigin | undefined {
+  const origin = contextObject(trigger.metadata?.scheduleOrigin);
+  if (
+    origin?.id === trigger.scheduleId &&
+    origin.scheduledFireAt === trigger.scheduledFireAt &&
+    (origin.timing === 'cron' || origin.timing === 'at')
+  ) {
+    return origin as unknown as ScheduleOrigin;
+  }
 }
 
 /**
@@ -758,36 +788,46 @@ export interface ScheduleStartSource {
  */
 export function createScheduleStartSource(
   store: ScheduleStartSourceStore,
-): ScheduleStartSource {
+): Required<ScheduleStartSource> {
+  const resolve = async (
+    scheduleId: string,
+    dispatchId: string,
+    runId: string,
+  ) => {
+    const trigger = await store.getClaimedScheduleDispatch(
+      scheduleId,
+      dispatchId,
+      runId,
+    );
+    const metadata = trigger?.metadata;
+    if (
+      trigger?.id !== dispatchId ||
+      trigger.scheduleId !== scheduleId ||
+      trigger.runId !== runId ||
+      trigger.outcome !== 'deferred' ||
+      !metadata ||
+      !['prepared', 'executing', 'settled'].includes(
+        String(metadata.dispatchState),
+      )
+    ) {
+      return undefined;
+    }
+    const ref = scheduleTickDispatchRef(metadata.dispatchRef);
+    if (
+      !ref ||
+      ref.scheduleId !== scheduleId ||
+      ref.dispatchId !== dispatchId ||
+      ref.runId !== runId
+    ) {
+      return undefined;
+    }
+    return { trigger, ref };
+  };
   return {
     async resolveScheduleTarget(scheduleId, dispatchId, runId) {
-      const trigger = await store.getClaimedScheduleDispatch(
-        scheduleId,
-        dispatchId,
-        runId,
-      );
-      const metadata = trigger?.metadata;
-      if (
-        trigger?.id !== dispatchId ||
-        trigger.scheduleId !== scheduleId ||
-        trigger.runId !== runId ||
-        trigger.outcome !== 'deferred' ||
-        !metadata ||
-        !['prepared', 'executing', 'settled'].includes(
-          String(metadata.dispatchState),
-        )
-      ) {
-        return undefined;
-      }
-      const ref = scheduleTickDispatchRef(metadata.dispatchRef);
-      if (
-        !ref ||
-        ref.scheduleId !== scheduleId ||
-        ref.dispatchId !== dispatchId ||
-        ref.runId !== runId
-      ) {
-        return undefined;
-      }
+      const resolved = await resolve(scheduleId, dispatchId, runId);
+      if (!resolved) return undefined;
+      const { ref } = resolved;
       return ref.target === 'workflow'
         ? ref.workflowTarget
         : {
@@ -797,6 +837,10 @@ export function createScheduleStartSource(
               ref.agentTarget,
             ),
           };
+    },
+    async resolveScheduleOrigin(scheduleId, dispatchId, runId) {
+      const resolved = await resolve(scheduleId, dispatchId, runId);
+      return resolved && storedScheduleOrigin(resolved.trigger);
     },
   };
 }
@@ -1184,6 +1228,12 @@ export function createScheduleTick(
             const receipt = await options.signalAgent({
               ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
               scheduleId: ref.scheduleId,
+              // Legacy deferred signals have a scheduled time and cron timing.
+              schedule: storedScheduleOrigin(trigger) ?? {
+                id: ref.scheduleId,
+                scheduledFireAt: trigger.scheduledFireAt,
+                timing: 'cron',
+              },
               target: ref.agentTarget,
               ...(options.deploymentTag !== undefined
                 ? { deploymentTag: options.deploymentTag }
@@ -1368,12 +1418,13 @@ export function createScheduleTick(
   };
 
   const fireOne = async (
-    schedule: Schedule,
+    schedule: FlowsafeSchedule,
     at: number,
     result: ScheduleTickResult,
     mutationEpoch: number | undefined,
   ): Promise<void> => {
     const targetType = auditTargetOfKind(schedule.target.type);
+    const oneOff = schedule.at !== undefined;
     // 1. Compute the next fire time. A corrupt cron cannot be advanced — the
     // facade validates cron at create, so this is a defense-in-depth edge. We do
     // NOT CAS-claim it (leaving nextFireAt would hot-loop, but a permanently
@@ -1385,12 +1436,14 @@ export function createScheduleTick(
     // to the CAS claim below, which the branch returns before reaching.
     let newNextFireAt: number;
     try {
-      newNextFireAt = computeNextFireAt(schedule.cron, {
-        ...(schedule.timezone !== undefined
-          ? { timezone: schedule.timezone }
-          : {}),
-        after: at,
-      });
+      newNextFireAt =
+        schedule.at ??
+        computeNextFireAt(schedule.cron, {
+          ...(schedule.timezone !== undefined
+            ? { timezone: schedule.timezone }
+            : {}),
+          after: at,
+        });
     } catch {
       result.failed += 1;
       await auditOrLog(
@@ -1404,6 +1457,33 @@ export function createScheduleTick(
       );
       return;
     }
+
+    let creatorRole: ApprovalRole | undefined;
+    try {
+      creatorRole = scheduleCreatorRole(schedule);
+    } catch {
+      // Legacy rows without a creator role can be claimed for audit.
+    }
+    const owner = await options.ownership?.owner('schedule', schedule.id);
+    const scheduleOrigin: ScheduleOrigin = {
+      id: schedule.id,
+      ...(owner === undefined
+        ? {}
+        : { owner: { id: owner.id, kind: owner.kind } }),
+      ...(creatorRole === undefined ? {} : { creatorRole }),
+      ...(schedule.ownerType === undefined
+        ? {}
+        : { ownerType: schedule.ownerType }),
+      ...(schedule.ownerId === undefined ? {} : { ownerId: schedule.ownerId }),
+      ...(schedule.metadata === undefined
+        ? {}
+        : { metadata: structuredClone(schedule.metadata) }),
+      scheduledFireAt: schedule.at ?? schedule.nextFireAt,
+      timing: oneOff ? 'at' : 'cron',
+    };
+    const fireMetadata = (
+      extra: Record<string, unknown>,
+    ): Record<string, unknown> => triggerMetadata({ ...extra, scheduleOrigin });
 
     // 2. Mint the provisional runId before the CAS so lastRunId identifies this
     // claim even when a cap later consumes it without dispatch.
@@ -1422,11 +1502,11 @@ export function createScheduleTick(
       id: mintPathSafeId('scheduleTrigger'),
       scheduleId: schedule.id,
       runId,
-      scheduledFireAt: schedule.nextFireAt,
+      scheduledFireAt: scheduleOrigin.scheduledFireAt,
       actualFireAt: at,
       outcome: 'deferred',
       error: 'dispatch has not reached an authoritative target state',
-      metadata: triggerMetadata({
+      metadata: fireMetadata({
         ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
         reason: 'dispatch-preparing',
         reconcileAttempts: 0,
@@ -1438,6 +1518,7 @@ export function createScheduleTick(
       scheduleId: schedule.id,
       expectedNextFireAt: schedule.nextFireAt,
       newNextFireAt,
+      ...(oneOff ? { complete: true } : {}),
       actualFireAt: at,
       runId,
       trigger: claimTrigger,
@@ -1477,7 +1558,7 @@ export function createScheduleTick(
             runId: null,
             outcome,
             error,
-            metadata: triggerMetadata({ reason }),
+            metadata: fireMetadata({ reason }),
           }),
         outcome,
         { scheduleId: schedule.id, target: auditTarget, outcome, reason },
@@ -1487,6 +1568,7 @@ export function createScheduleTick(
     const recordPublished = (
       auditTarget: ScheduleTickAuditEvent['target'],
       dispatchedRunId: string,
+      dispatch: ScheduleTickDispatchRef,
     ): Promise<boolean> =>
       settleTrigger(
         result,
@@ -1496,7 +1578,7 @@ export function createScheduleTick(
             runId: dispatchedRunId,
             outcome: 'published',
             error: undefined,
-            metadata: triggerMetadata(),
+            metadata: fireMetadata({ dispatchRef: dispatch }),
           }),
         'fired',
         {
@@ -1514,10 +1596,12 @@ export function createScheduleTick(
       | ReturnType<ScheduleTargetPolicy['authorize']>
       | undefined;
     try {
-      targetDecision = options.targetPolicy.authorize(
-        schedule.target,
-        scheduleCreatorRole(schedule),
-      );
+      if (creatorRole !== undefined) {
+        targetDecision = options.targetPolicy.authorize(
+          schedule.target,
+          creatorRole,
+        );
+      }
     } catch {
       // A legacy/corrupt row with no creator role is never dispatched.
     }
@@ -1584,6 +1668,7 @@ export function createScheduleTick(
           receipt = await options.signalAgent({
             ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
             scheduleId: schedule.id,
+            schedule: scheduleOrigin,
             target,
             ...(options.deploymentTag !== undefined
               ? { deploymentTag: options.deploymentTag }
@@ -1622,7 +1707,7 @@ export function createScheduleTick(
               runId: receipt.runId ?? null,
               outcome: receipt.outcome,
               error: undefined,
-              metadata: triggerMetadata({
+              metadata: fireMetadata({
                 action: receipt.action,
                 ...(receipt.signalId !== undefined
                   ? { signalId: receipt.signalId }
@@ -1670,6 +1755,7 @@ export function createScheduleTick(
         summary = await options.startAgent({
           ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
           scheduleId: schedule.id,
+          schedule: scheduleOrigin,
           dispatchId: claimTrigger.id,
           target,
           ...(options.deploymentTag !== undefined
@@ -1700,7 +1786,7 @@ export function createScheduleTick(
         );
         return;
       }
-      await recordPublished('agent', summary.runId ?? firedRunId);
+      await recordPublished('agent', summary.runId ?? firedRunId, dispatch);
       return;
     }
 
@@ -1743,6 +1829,7 @@ export function createScheduleTick(
       summary = await start({
         ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
         scheduleId: schedule.id,
+        schedule: scheduleOrigin,
         dispatchId: claimTrigger.id,
         workflowId: target.workflowId,
         runId: firedRunId,
@@ -1769,7 +1856,7 @@ export function createScheduleTick(
     // The run WAS dispatched. Record it as `published` (write-once at dispatch,
     // per core's ScheduleTriggerOutcome doc). Bookkeeping failures are logged
     // locally and do not reclassify the successful dispatch as a start failure.
-    await recordPublished('workflow', summary.runId ?? firedRunId);
+    await recordPublished('workflow', summary.runId ?? firedRunId, dispatch);
   };
 
   const idlePass = (): ScheduleTickResult => ({

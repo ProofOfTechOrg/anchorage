@@ -52,7 +52,6 @@ import type {
   ScheduleTarget,
   ScheduleTrigger,
   ScheduleTriggerListOptions,
-  ScheduleUpdate,
 } from '@mastra/core/storage';
 import { computeNextFireAt, validateCron } from '@mastra/core/workflows';
 import { captureActorContext } from '../approval-api/actor-context.js';
@@ -102,6 +101,11 @@ import {
   ScheduleMutationOutcomeUnknownError,
 } from './mutation-contract.js';
 import {
+  type FlowsafeSchedule,
+  type FlowsafeScheduleUpdate,
+  SCHEDULE_AT_MAX_HORIZON_MS,
+} from './schedule-extensions.js';
+import {
   type AuthorizedSchedule,
   type ScheduleTargetPolicy,
   scheduleCreatorRole,
@@ -116,18 +120,18 @@ import {
 export interface ScheduleFacadeStore {
   readonly [FENCED_SCHEDULE_STORAGE]?: FencedScheduleMutationCapability;
   createOwnedSchedule(
-    schedule: AuthorizedSchedule,
+    schedule: AuthorizedSchedule & FlowsafeSchedule,
     owner: ResourceOwner,
     maxSchedules: number,
     context?: MutationEpochContext,
-  ): Promise<Schedule | null>;
-  getSchedule(id: string): Promise<Schedule | null>;
-  listSchedules(filter?: ScheduleFilter): Promise<Schedule[]>;
+  ): Promise<FlowsafeSchedule | null>;
+  getSchedule(id: string): Promise<FlowsafeSchedule | null>;
+  listSchedules(filter?: ScheduleFilter): Promise<FlowsafeSchedule[]>;
   updateSchedule(
     id: string,
-    patch: ScheduleUpdate,
+    patch: FlowsafeScheduleUpdate,
     context?: MutationEpochContext,
-  ): Promise<Schedule>;
+  ): Promise<FlowsafeSchedule>;
   deleteOwnedSchedule(
     id: string,
     context?: MutationEpochContext,
@@ -277,11 +281,30 @@ interface Rejection {
   reason: string;
   message: string;
   status: number;
+  publicReason?: true;
 }
 type Validated<T> = { ok: true; value: T } | { ok: false; error: Rejection };
 
 function reject(reason: string, message: string, status = 400): Rejection {
   return { reason, message, status };
+}
+
+function timingReject(
+  reason: string,
+  message: string,
+  status = 400,
+): Rejection {
+  return { ...reject(reason, message, status), publicReason: true };
+}
+
+function rejectionResponse(error: Rejection): Response {
+  return json(
+    {
+      error: error.message,
+      ...(error.publicReason ? { reason: error.reason } : {}),
+    },
+    error.status,
+  );
 }
 
 /** The refusal of a target with a value nested past the run-input bound. */
@@ -391,16 +414,153 @@ function checkFireRate(
   return undefined;
 }
 
+function ambiguousTiming(): Rejection {
+  return timingReject(
+    'schedule-timing-ambiguous',
+    'specify exactly one of cron or at',
+  );
+}
+
+function completedSchedule(): Rejection {
+  return timingReject(
+    'schedule-completed',
+    'give the completed schedule new timing to reactivate it',
+    409,
+  );
+}
+
+function atInPast(): Rejection {
+  return timingReject('at-in-past', 'at must be in the future');
+}
+
+function oneOffOptionsRejection(
+  body: Record<string, unknown>,
+): Rejection | undefined {
+  if (body.timezone !== undefined) {
+    return timingReject(
+      'timezone-not-applicable',
+      'timezone requires a cron schedule',
+    );
+  }
+  if (body.overlapPolicy !== undefined && body.overlapPolicy !== 'allow') {
+    return timingReject(
+      'overlap-policy-not-applicable',
+      'one-off schedules only support the allow overlap policy',
+    );
+  }
+  if (body.catchUp !== undefined) {
+    return timingReject(
+      'catch-up-not-applicable',
+      'catchUp requires a cron schedule',
+    );
+  }
+  if (body.jitterMs !== undefined) {
+    return timingReject(
+      'jitter-not-applicable',
+      'jitterMs requires a cron schedule',
+    );
+  }
+}
+
+const ABSOLUTE_ISO_DATETIME =
+  /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function oneOffFireOrReject(
+  body: Record<string, unknown>,
+  now: number,
+  minFireIntervalMs: number,
+): Validated<{ at: number; cron: string; nextFireAt: number }> {
+  const value = body.at;
+  const at =
+    typeof value === 'string' && ABSOLUTE_ISO_DATETIME.test(value)
+      ? Date.parse(value)
+      : value;
+  if (typeof at !== 'number' || !Number.isSafeInteger(at)) {
+    return {
+      ok: false,
+      error: timingReject(
+        'at-offset-required',
+        'at must be epoch milliseconds or an ISO date-time with Z or a numeric offset',
+      ),
+    };
+  }
+  const options = oneOffOptionsRejection(body);
+  if (options) return { ok: false, error: options };
+  if (at <= now) return { ok: false, error: atInPast() };
+  if (at - now < minFireIntervalMs) {
+    return {
+      ok: false,
+      error: timingReject(
+        'at-too-soon',
+        'at is closer than the minimum fire interval',
+      ),
+    };
+  }
+  if (at - now > SCHEDULE_AT_MAX_HORIZON_MS) {
+    return {
+      ok: false,
+      error: timingReject('at-beyond-horizon', 'at must be within 366 days'),
+    };
+  }
+  return { ok: true, value: { at, cron: '', nextFireAt: at } };
+}
+
+function cronFireOrReject(
+  cron: unknown,
+  timezone: unknown,
+  now: number,
+  minFireIntervalMs: number,
+): Validated<{ cron: string; timezone?: string; nextFireAt: number }> {
+  if (!nonEmptyString(cron)) {
+    return {
+      ok: false,
+      error: reject('cron-invalid', 'cron must be a string'),
+    };
+  }
+  if (timezone !== undefined && typeof timezone !== 'string') {
+    return {
+      ok: false,
+      error: reject('timezone-invalid', 'timezone must be a string'),
+    };
+  }
+  try {
+    validateCron(cron, timezone);
+  } catch (error) {
+    return {
+      ok: false,
+      error: reject(
+        'cron-invalid',
+        error instanceof Error ? error.message : 'invalid cron',
+      ),
+    };
+  }
+  const fireRate = checkFireRate(cron, timezone, minFireIntervalMs, now);
+  if (fireRate) return { ok: false, error: fireRate };
+  const nextFire = nextFireOrReject(cron, timezone, now);
+  if (!nextFire.ok) return nextFire;
+  return {
+    ok: true,
+    value: {
+      cron,
+      ...(timezone !== undefined ? { timezone } : {}),
+      nextFireAt: nextFire.value,
+    },
+  };
+}
+
 // A body may only carry the keys of the kind it declares — an unknown key is a
 // 400 (defense-in-depth, the goals/signals allowlist posture). id/nextFireAt/
 // lastFireAt/lastRunId/createdAt/
 // updatedAt/ownerType/ownerId are server-owned.
-type WorkflowCreateField = Exclude<keyof CreateWorkflowScheduleInput, 'id'>;
-type AgentCreateField = Exclude<keyof CreateAgentScheduleInput, 'id'>;
+type WorkflowCreateField =
+  | Exclude<keyof CreateWorkflowScheduleInput, 'id'>
+  | 'at';
+type AgentCreateField = Exclude<keyof CreateAgentScheduleInput, 'id'> | 'at';
 
 const WORKFLOW_CREATE_FIELDS = new Set<WorkflowCreateField>([
   'workflowId',
   'cron',
+  'at',
   'timezone',
   'inputData',
   'initialState',
@@ -411,6 +571,7 @@ const WORKFLOW_CREATE_FIELDS = new Set<WorkflowCreateField>([
 const AGENT_CREATE_FIELDS = new Set<AgentCreateField>([
   'agentId',
   'cron',
+  'at',
   'prompt',
   'name',
   'timezone',
@@ -425,8 +586,11 @@ const AGENT_CREATE_FIELDS = new Set<AgentCreateField>([
   'metadata',
   'status',
 ]);
-const WORKFLOW_UPDATE_FIELDS = new Set<keyof UpdateWorkflowScheduleInput>([
+const WORKFLOW_UPDATE_FIELDS = new Set<
+  keyof UpdateWorkflowScheduleInput | 'at'
+>([
   'cron',
+  'at',
   'timezone',
   'status',
   'inputData',
@@ -434,8 +598,9 @@ const WORKFLOW_UPDATE_FIELDS = new Set<keyof UpdateWorkflowScheduleInput>([
   'requestContext',
   'metadata',
 ]);
-const AGENT_UPDATE_FIELDS = new Set<keyof UpdateAgentScheduleInput>([
+const AGENT_UPDATE_FIELDS = new Set<keyof UpdateAgentScheduleInput | 'at'>([
   'cron',
+  'at',
   'timezone',
   'status',
   'prompt',
@@ -452,8 +617,11 @@ const AGENT_UPDATE_FIELDS = new Set<keyof UpdateAgentScheduleInput>([
 function firstUnknownField(
   body: Record<string, unknown>,
   allowed: ReadonlySet<string>,
+  oneOff: boolean,
 ): string | undefined {
-  return Object.keys(body).find((key) => !allowed.has(key));
+  return Object.keys(body).find(
+    (key) => !allowed.has(key) && !(oneOff && key === 'overlapPolicy'),
+  );
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -567,7 +735,7 @@ function buildCreateRow(
   body: Record<string, unknown>,
   now: number,
   minFireIntervalMs: number,
-): Validated<Schedule> {
+): Validated<FlowsafeSchedule> {
   const hasWorkflow = 'workflowId' in body && body.workflowId !== undefined;
   const hasAgent = 'agentId' in body && body.agentId !== undefined;
   if (hasWorkflow === hasAgent) {
@@ -579,34 +747,14 @@ function buildCreateRow(
       ),
     };
   }
-  if (!nonEmptyString(body.cron)) {
-    return {
-      ok: false,
-      error: reject('cron-invalid', 'cron must be a string'),
-    };
+  const oneOff = body.at !== undefined;
+  if (oneOff === (body.cron !== undefined)) {
+    return { ok: false, error: ambiguousTiming() };
   }
-  const cron = body.cron;
-  const timezone =
-    body.timezone === undefined ? undefined : (body.timezone as string);
-  if (timezone !== undefined && typeof timezone !== 'string') {
-    return {
-      ok: false,
-      error: reject('timezone-invalid', 'timezone must be a string'),
-    };
-  }
-  try {
-    validateCron(cron, timezone);
-  } catch (error) {
-    return {
-      ok: false,
-      error: reject(
-        'cron-invalid',
-        error instanceof Error ? error.message : 'invalid cron',
-      ),
-    };
-  }
-  const fireRate = checkFireRate(cron, timezone, minFireIntervalMs, now);
-  if (fireRate) return { ok: false, error: fireRate };
+  const timing = oneOff
+    ? oneOffFireOrReject(body, now, minFireIntervalMs)
+    : cronFireOrReject(body.cron, body.timezone, now, minFireIntervalMs);
+  if (!timing.ok) return timing;
 
   const status =
     body.status === undefined ? 'active' : (body.status as Schedule['status']);
@@ -623,23 +771,16 @@ function buildCreateRow(
     if (!parsedMetadata.ok) return parsedMetadata;
     clientMetadata = parsedMetadata.value;
   }
-  // checkFireRate above already proved the cron has a future occurrence, so this
-  // cannot throw; nextFireOrReject keeps it defensive without a bare computeNextFireAt.
-  const nextFire = nextFireOrReject(cron, timezone, now);
-  if (!nextFire.ok) return { ok: false, error: nextFire.error };
-  const nextFireAt = nextFire.value;
   const common = {
-    cron,
-    ...(timezone !== undefined ? { timezone } : {}),
+    ...timing.value,
     status,
-    nextFireAt,
     createdAt: now,
     updatedAt: now,
     ...(body.metadata !== undefined ? { metadata: clientMetadata } : {}),
   };
 
   if (hasWorkflow) {
-    const unknown = firstUnknownField(body, WORKFLOW_CREATE_FIELDS);
+    const unknown = firstUnknownField(body, WORKFLOW_CREATE_FIELDS, oneOff);
     if (unknown !== undefined) {
       return {
         ok: false,
@@ -684,7 +825,7 @@ function buildCreateRow(
   }
 
   // Agent schedule.
-  const unknown = firstUnknownField(body, AGENT_CREATE_FIELDS);
+  const unknown = firstUnknownField(body, AGENT_CREATE_FIELDS, oneOff);
   if (unknown !== undefined) {
     return {
       ok: false,
@@ -967,7 +1108,7 @@ export function createScheduleRouter(
         const built = buildCreateRow(parsed, Date.now(), minFireIntervalMs);
         if (!built.ok) {
           await audit('rejected', built.error.reason);
-          return json({ error: built.error.message }, built.error.status);
+          return rejectionResponse(built.error);
         }
         const targetDecision = targetPolicy.authorize(
           built.value.target,
@@ -1035,7 +1176,7 @@ export function createScheduleRouter(
         // RETENTION_DAYS is opt-in/unset by default).
         const limit = clampLimit(url.searchParams.get('limit')) ?? 100;
         const triggers = await store.listTriggers(scheduleId, { limit });
-        return json({ triggers });
+        return json({ triggers: triggers.map(toTriggerView) });
       }
 
       if (operation === 'delete') {
@@ -1083,6 +1224,17 @@ export function createScheduleRouter(
       }
 
       if (operation === 'resume') {
+        const now = Date.now();
+        const refusal =
+          existing.completedAt !== undefined
+            ? completedSchedule()
+            : existing.at !== undefined && existing.at <= now
+              ? atInPast()
+              : undefined;
+        if (refusal) {
+          await audit('rejected', refusal.reason);
+          return rejectionResponse(refusal);
+        }
         if (existing.status === 'active') {
           await audit('accepted');
           return json({ schedule: toView(existing) });
@@ -1091,11 +1243,10 @@ export function createScheduleRouter(
         // Guarded: a legacy row with a calendrically-impossible cron would else
         // throw an unaudited 500 here (create now rejects such crons, so this is
         // defense-in-depth for pre-existing rows).
-        const nextFire = nextFireOrReject(
-          existing.cron,
-          existing.timezone,
-          Date.now(),
-        );
+        const nextFire =
+          existing.at === undefined
+            ? nextFireOrReject(existing.cron, existing.timezone, now)
+            : { ok: true as const, value: existing.at };
         if (!nextFire.ok) {
           await audit('rejected', nextFire.error.reason);
           return json({ error: nextFire.error.message }, nextFire.error.status);
@@ -1107,6 +1258,9 @@ export function createScheduleRouter(
               {
                 expectedCron: existing.cron,
                 expectedTimezone: existing.timezone,
+                ...(existing.at === undefined
+                  ? {}
+                  : { expectedAt: existing.at }),
                 nextFireAt,
               },
               mutation,
@@ -1136,7 +1290,7 @@ export function createScheduleRouter(
       );
       if (!patch.ok) {
         await audit('rejected', patch.error.reason);
-        return json({ error: patch.error.message }, patch.error.status);
+        return rejectionResponse(patch.error);
       }
       if (patch.value.target !== undefined) {
         const targetDecision = targetPolicy.authorize(
@@ -1166,8 +1320,19 @@ export function createScheduleRouter(
           options.validateThreadTarget,
         );
       }
+      const checksTiming =
+        patch.value.nextFireAt !== undefined || patch.value.status === 'active';
       const updated = mutations
-        ? await mutations.updateSchedule(scheduleId, patch.value, mutation)
+        ? await mutations.updateSchedule(
+            scheduleId,
+            patch.value,
+            mutation,
+            ...(checksTiming
+              ? ([
+                  { at: existing.at, completedAt: existing.completedAt },
+                ] as const)
+              : []),
+          )
         : await store.updateSchedule(scheduleId, patch.value);
       await audit('accepted');
       return json({ schedule: toView(updated) });
@@ -1253,16 +1418,28 @@ function resolveOperation(
 }
 
 function buildUpdatePatch(
-  existing: Schedule,
+  existing: FlowsafeSchedule,
   body: Record<string, unknown>,
   minFireIntervalMs: number,
   now: number,
-): Validated<ScheduleUpdate> {
+): Validated<FlowsafeScheduleUpdate> {
+  const hasAt = body.at !== undefined;
+  const hasCron = body.cron !== undefined;
+  if (hasAt && hasCron) return { ok: false, error: ambiguousTiming() };
+  const at = hasAt
+    ? oneOffFireOrReject(body, now, minFireIntervalMs)
+    : undefined;
+  if (at && !at.ok) return at;
+  const oneOff = hasAt || (!hasCron && existing.at !== undefined);
+  if (oneOff && !hasAt) {
+    const options = oneOffOptionsRejection(body);
+    if (options) return { ok: false, error: options };
+  }
   const allowed =
     existing.target.type === 'workflow'
       ? WORKFLOW_UPDATE_FIELDS
       : AGENT_UPDATE_FIELDS;
-  const unknown = firstUnknownField(body, allowed);
+  const unknown = firstUnknownField(body, allowed, oneOff);
   if (unknown !== undefined) {
     return {
       ok: false,
@@ -1273,52 +1450,27 @@ function buildUpdatePatch(
     };
   }
 
-  const patch: ScheduleUpdate = {};
-  const nextCron =
-    body.cron !== undefined ? (body.cron as string) : existing.cron;
-  const nextTimezone =
-    body.timezone !== undefined ? (body.timezone as string) : existing.timezone;
-  if (body.cron !== undefined || body.timezone !== undefined) {
-    if (body.cron !== undefined && !nonEmptyString(body.cron)) {
-      return {
-        ok: false,
-        error: reject('cron-invalid', 'cron must be a string'),
-      };
+  const patch: FlowsafeScheduleUpdate = at
+    ? { ...at.value, timezone: undefined }
+    : {};
+  if (at) {
+    if (existing.at === undefined) {
+      patch.overlapPolicy = null;
+      patch.catchUp = null;
+      patch.jitterMs = null;
     }
-    // The same non-string timezone guard create enforces — a number/boolean
-    // timezone else slips past validateCron (which does not throw on it) and
-    // persists into the timezone TEXT column.
-    if (body.timezone !== undefined && typeof body.timezone !== 'string') {
-      return {
-        ok: false,
-        error: reject('timezone-invalid', 'timezone must be a string'),
-      };
-    }
-    try {
-      validateCron(nextCron, nextTimezone);
-    } catch (error) {
-      return {
-        ok: false,
-        error: reject(
-          'cron-invalid',
-          error instanceof Error ? error.message : 'invalid cron',
-        ),
-      };
-    }
-    const fireRate = checkFireRate(
-      nextCron,
-      nextTimezone,
-      minFireIntervalMs,
+  } else if (hasCron || body.timezone !== undefined) {
+    const timing = cronFireOrReject(
+      hasCron ? body.cron : existing.cron,
+      body.timezone !== undefined ? body.timezone : existing.timezone,
       now,
+      minFireIntervalMs,
     );
-    if (fireRate) return { ok: false, error: fireRate };
-    patch.cron = nextCron;
-    if (body.timezone !== undefined) patch.timezone = nextTimezone;
-    // Recompute the next fire on a cron/timezone change (checkFireRate above
-    // already proved computability, so this cannot throw).
-    const nextFire = nextFireOrReject(nextCron, nextTimezone, now);
-    if (!nextFire.ok) return { ok: false, error: nextFire.error };
-    patch.nextFireAt = nextFire.value;
+    if (!timing.ok) return timing;
+    patch.cron = timing.value.cron;
+    if (body.timezone !== undefined) patch.timezone = timing.value.timezone;
+    if (hasCron) patch.at = null;
+    patch.nextFireAt = timing.value.nextFireAt;
   }
 
   if (body.status !== undefined) {
@@ -1329,6 +1481,24 @@ function buildUpdatePatch(
       };
     }
     patch.status = body.status;
+  }
+
+  if (existing.completedAt !== undefined) {
+    if (hasAt || hasCron) {
+      patch.completedAt = null;
+      patch.status = 'active';
+    } else if (patch.status === 'active') {
+      return { ok: false, error: completedSchedule() };
+    }
+  } else if (
+    !hasAt &&
+    !hasCron &&
+    patch.status === 'active' &&
+    existing.status === 'paused' &&
+    existing.at !== undefined &&
+    existing.at <= now
+  ) {
+    return { ok: false, error: atInPast() };
   }
 
   const reserved = reservedContextRejection(body, existing.target.type);
@@ -1435,15 +1605,28 @@ function patchTarget(
   return normalized.ok ? { ok: true, value: normalized.value } : normalized;
 }
 
-function toView(schedule: Schedule): AnySchedule {
-  // Core's projection — the response shape can never drift from mastra.schedules.
+function toView(
+  schedule: FlowsafeSchedule,
+): AnySchedule & Pick<FlowsafeSchedule, 'at' | 'completedAt'> {
   const view = toScheduleView(schedule);
   if (!view) {
     // Unreachable for a well-formed row; return a minimal fallback rather than
     // throw (a corrupt row must not 500 a whole list).
     return { id: schedule.id } as AnySchedule;
   }
-  return view;
+  return {
+    ...view,
+    ...(schedule.at === undefined ? {} : { at: schedule.at }),
+    ...(schedule.completedAt === undefined
+      ? {}
+      : { completedAt: schedule.completedAt }),
+  };
+}
+
+function toTriggerView(trigger: ScheduleTrigger): ScheduleTrigger {
+  if (trigger.metadata?.scheduleOrigin === undefined) return trigger;
+  const { scheduleOrigin: _origin, ...metadata } = trigger.metadata;
+  return { ...trigger, metadata };
 }
 
 function clampLimit(raw: string | null): number | undefined {

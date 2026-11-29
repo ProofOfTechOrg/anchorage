@@ -2370,6 +2370,64 @@ describe('schedule authoring capture and observations', () => {
     ).resolves.toMatchObject({ status: 'active', nextFireAt: NOW + 60_000 });
   });
 
+  it.each([
+    'retimed',
+    'completed',
+  ] as const)('refuses to resume a concurrently %s one-off', async (change) => {
+    const { store, hooks } = await mutationFixture();
+    const at = NOW + 60_000;
+    await store.updateSchedule('schedule_a', {
+      at,
+      cron: '',
+      nextFireAt: at,
+      status: change === 'retimed' ? 'paused' : 'active',
+    });
+    hooks.beforeBatch = async () => {
+      if (change === 'retimed') {
+        await store.updateSchedule('schedule_a', {
+          at: at + 60_000,
+          nextFireAt: at + 60_000,
+        });
+      } else {
+        const claim = deferredFire({
+          expectedNextFireAt: at,
+          actualFireAt: at,
+        });
+        expect(
+          await store.claimScheduleFire({
+            ...claim,
+            complete: true,
+            trigger: {
+              ...claim.trigger,
+              scheduledFireAt: at,
+              actualFireAt: at,
+            },
+          }),
+        ).toBe(true);
+      }
+    };
+
+    await expect(
+      store.resumeSchedule('schedule_a', {
+        expectedCron: '',
+        expectedTimezone: undefined,
+        expectedAt: at,
+        nextFireAt: at,
+      }),
+    ).rejects.toMatchObject({
+      reason: {
+        code: 'SCHEDULE_MUTATION_CONFLICT',
+        classification: 'schedule-changed',
+      },
+    });
+    expect(await store.getSchedule('schedule_a')).toMatchObject({
+      status: 'paused',
+      ...(change === 'retimed'
+        ? { at: at + 60_000, nextFireAt: at + 60_000 }
+        : { at, completedAt: at }),
+    });
+  });
+
   it('no-op observations preserve row timestamps and return current status', async () => {
     const f = await mutationFixture();
     const before = rawScheduleState(f);

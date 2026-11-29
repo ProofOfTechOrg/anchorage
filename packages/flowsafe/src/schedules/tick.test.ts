@@ -21,6 +21,10 @@ import {
   MAX_RUN_INPUT_DEPTH,
   runInputDepthMessage,
 } from '../do-runner/run-input-depth.js';
+import type {
+  FlowsafeSchedule,
+  ScheduleOrigin,
+} from './schedule-extensions.js';
 import {
   createScheduleAgentDispatchReceipt,
   D1SchedulesStorage,
@@ -81,14 +85,14 @@ function createScheduleTick(
 
 /** An in-memory ScheduleTickStore with a real CAS on nextFireAt. */
 class FakeStore implements ScheduleTickStore {
-  readonly schedules = new Map<string, Schedule>();
+  readonly schedules = new Map<string, FlowsafeSchedule>();
   readonly triggers: ScheduleTrigger[] = [];
 
-  seed(schedule: Schedule): void {
+  seed(schedule: FlowsafeSchedule): void {
     this.schedules.set(schedule.id, {
       creatorRole: 'operator',
       ...schedule,
-    } as Schedule);
+    } as FlowsafeSchedule);
   }
 
   async listDueSchedules(now: number, limit?: number): Promise<Schedule[]> {
@@ -129,6 +133,9 @@ class FakeStore implements ScheduleTickStore {
     this.schedules.set(claim.scheduleId, {
       ...schedule,
       nextFireAt: claim.newNextFireAt,
+      ...(claim.complete
+        ? { status: 'paused', completedAt: claim.actualFireAt }
+        : {}),
       lastFireAt: claim.actualFireAt,
       lastRunId: claim.runId,
     });
@@ -223,7 +230,9 @@ function forwardingStore(
   };
 }
 
-function workflowSchedule(overrides: Partial<Schedule> = {}): Schedule {
+function workflowSchedule(
+  overrides: Partial<FlowsafeSchedule> = {},
+): FlowsafeSchedule {
   return {
     id: 'schedule_a',
     target: { type: 'workflow', workflowId: 'wf', inputData: { topic: 'x' } },
@@ -515,6 +524,139 @@ describe('createScheduleStartSource', () => {
 });
 
 describe('createScheduleTick', () => {
+  it('fires an overdue one-off once and retains its published trigger', async () => {
+    const store = new D1SchedulesStorage(
+      sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
+    );
+    const at = NOW - 60_000;
+    const schedule = workflowSchedule({ cron: '', at, nextFireAt: at });
+    await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({ store, start, now: () => NOW });
+
+    expect(await tick()).toMatchObject({ due: 1, fired: 1 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      status: 'paused',
+      at,
+      nextFireAt: at,
+      completedAt: NOW,
+    });
+    expect(await tick()).toMatchObject({ due: 0, fired: 0 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'published',
+        scheduledFireAt: at,
+        actualFireAt: NOW,
+      },
+    ]);
+  });
+
+  it('claims a one-off once when two ticks receive the same due row', async () => {
+    const store = new FakeStore();
+    const schedule = workflowSchedule({ cron: '', at: NOW, nextFireAt: NOW });
+    store.seed(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const options = { store, start, now: () => NOW };
+    const results = await Promise.all([
+      createScheduleTick(options)(),
+      createScheduleTick(options)(),
+    ]);
+    expect(results).toMatchObject([{ due: 1 }, { due: 1 }]);
+    expect(results.map(({ lost }) => lost).sort()).toEqual([0, 1]);
+    expect(start).toHaveBeenCalledOnce();
+    expect(store.triggers).toMatchObject([{ outcome: 'published' }]);
+  });
+
+  it('reconciles an indeterminate one-off start without claiming again', async () => {
+    const store = new D1SchedulesStorage(
+      sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
+    );
+    const schedule = workflowSchedule({ cron: '', at: NOW, nextFireAt: NOW });
+    await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
+    const start = vi.fn(async () => {
+      throw new Error('start response lost');
+    });
+    const status = vi
+      .fn<ScheduleTickOptions['status']>()
+      .mockRejectedValueOnce(new Error('run status unavailable'))
+      .mockImplementation(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({ store, start, status, now: () => NOW });
+
+    expect(await tick()).toMatchObject({ due: 1, fired: 0, deferred: 1 });
+    const [pending] = await store.listTriggers(schedule.id);
+    expect(pending?.outcome).toBe('deferred');
+    expect(await tick()).toMatchObject({ due: 0, fired: 1, reconciled: 1 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { id: pending?.id, outcome: 'published' },
+    ]);
+  });
+
+  it('delivers the claimed origin to a workflow start and retains it on the run trigger', async () => {
+    const store = new D1SchedulesStorage(
+      sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
+    );
+    const schedule = workflowSchedule({ metadata: { tag: 'original' } });
+    await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
+    const owner = vi.fn(async () => ({
+      kind: 'human' as const,
+      id: 'human-1',
+    }));
+    const source = createScheduleStartSource(store);
+    const expected: ScheduleOrigin = {
+      id: 'schedule_a',
+      owner: { kind: 'human', id: 'human-1' },
+      creatorRole: 'operator',
+      metadata: { tag: 'original' },
+      scheduledFireAt: NOW - 1_000,
+      timing: 'cron',
+    };
+    const start = vi.fn<ScheduleTickOptions['start']>(async (input) => {
+      const { scheduleId, dispatchId, runId } = input;
+      expect(input.schedule).toEqual(expected);
+      await expect(
+        source.resolveScheduleOrigin(scheduleId, dispatchId, runId),
+      ).resolves.toEqual(expected);
+      await expect(
+        source.resolveScheduleOrigin(scheduleId, dispatchId, 'other-run'),
+      ).resolves.toBeUndefined();
+      return { runId };
+    });
+
+    const tick = createScheduleTick({
+      store,
+      start,
+      ownership: { owner },
+      now: () => NOW,
+    });
+    expect((await tick()).fired).toBe(1);
+    expect(owner).toHaveBeenCalledWith('schedule', 'schedule_a');
+    const input = start.mock.calls[0]?.[0];
+    if (!input) throw new Error('workflow did not start');
+    expect(
+      await store.getTrigger(input.scheduleId, input.dispatchId),
+    ).toMatchObject({
+      runId: input.runId,
+      outcome: 'published',
+      metadata: {
+        scheduleOrigin: expected,
+        dispatchRef: {
+          target: 'workflow',
+          workflowId: 'wf',
+          runId: input.runId,
+        },
+      },
+    });
+    await expect(
+      source.resolveScheduleOrigin(
+        input.scheduleId,
+        input.dispatchId,
+        input.runId,
+      ),
+    ).resolves.toBeUndefined();
+  });
+
   it('fires a due workflow target through the start seam with a fresh host-owned runId', async () => {
     // #given a due workflow schedule
     const store = new FakeStore();
@@ -552,7 +694,6 @@ describe('createScheduleTick', () => {
     expect(store.triggers[0]).toMatchObject({
       outcome: 'published',
       runId: dispatched?.runId,
-      metadata: {},
     });
     // the schedule advanced (nextFireAt moved off the original due time)
     expect(store.schedules.get('schedule_a')?.nextFireAt).toBeGreaterThan(NOW);
@@ -581,7 +722,7 @@ describe('createScheduleTick', () => {
     expect(store.triggers).toContainEqual(
       expect.objectContaining({
         outcome: 'failed',
-        metadata: { reason: 'target-role-forbidden' },
+        metadata: expect.objectContaining({ reason: 'target-role-forbidden' }),
       }),
     );
   });
@@ -602,7 +743,7 @@ describe('createScheduleTick', () => {
     expect(store.triggers).toContainEqual(
       expect.objectContaining({
         outcome: 'failed',
-        metadata: { reason: 'invalid-creator-role' },
+        metadata: expect.objectContaining({ reason: 'invalid-creator-role' }),
       }),
     );
   });
@@ -749,6 +890,15 @@ describe('createScheduleTick', () => {
     expect(signalAgent).toHaveBeenCalledWith(
       expect.objectContaining({
         scheduleId: 'agent_a',
+        schedule: {
+          id: 'agent_a',
+          creatorRole: 'operator',
+          ownerType: 'agent',
+          ownerId: 'a1',
+          metadata: {},
+          scheduledFireAt: NOW - 1_000,
+          timing: 'cron',
+        },
         runId: expect.stringMatching(/^[0-9a-f-]{36}$/),
         threaded: true,
         requestContext: { keep: 1 },
@@ -794,9 +944,23 @@ describe('createScheduleTick', () => {
     expect(startAgent).toHaveBeenCalledWith(
       expect.objectContaining({
         threaded: false,
+        schedule: {
+          id: 'agent_threadless',
+          creatorRole: 'operator',
+          ownerType: 'agent',
+          ownerId: 'a1',
+          metadata: {},
+          scheduledFireAt: NOW - 1_000,
+          timing: 'cron',
+        },
         topologyThreadId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       }),
     );
+    expect(store.triggers[0]?.metadata?.dispatchRef).toMatchObject({
+      target: 'agent',
+      mode: 'start',
+      agentId: 'a1',
+    });
   });
 
   it('records a confirmed agent start refusal as failed and advances the schedule', async () => {
@@ -1386,7 +1550,11 @@ describe('createScheduleTick', () => {
       failed: outcome === 'failed' ? 1 : 0,
     });
     expect(store.triggers).toEqual([
-      expect.objectContaining({ outcome, runId: null, metadata: { reason } }),
+      expect.objectContaining({
+        outcome,
+        runId: null,
+        metadata: expect.objectContaining({ reason }),
+      }),
     ]);
     expect(store.triggers[0]?.error).toEqual(
       outcome === 'failed' ? expect.any(String) : undefined,

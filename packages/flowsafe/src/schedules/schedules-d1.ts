@@ -530,7 +530,11 @@ function captureSchedulePatch(
   return {
     updatedAt: Date.now(),
     ...(cron !== undefined ? { cron } : {}),
-    ...(timezone !== undefined ? { timezone: timezone ?? null } : {}),
+    ...(typeof at === 'number'
+      ? { timezone: null }
+      : timezone !== undefined
+        ? { timezone: timezone ?? null }
+        : {}),
     ...(status !== undefined ? { status } : {}),
     ...(nextFireAt !== undefined ? { nextFireAt } : {}),
     ...(metadata !== undefined ? { metadata: jsonOrNull(metadata) } : {}),
@@ -1237,6 +1241,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     id: string,
     patch: FlowsafeScheduleUpdate,
     context?: MutationEpochContext,
+    expected?: Pick<FlowsafeSchedule, 'at' | 'completedAt'>,
   ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     return this.#updateSchedule(
@@ -1244,6 +1249,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
       captureSchedulePatch(patch),
       epoch,
       'update',
+      expected
+        ? { at: expected.at ?? null, completedAt: expected.completedAt ?? null }
+        : undefined,
     );
   }
 
@@ -1266,7 +1274,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     context?: MutationEpochContext,
   ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
-    const { expectedCron, expectedTimezone, nextFireAt } = mutation;
+    const { expectedCron, expectedTimezone, expectedAt, nextFireAt } = mutation;
     return this.#updateSchedule(
       id,
       {
@@ -1282,6 +1290,8 @@ export class D1SchedulesStorage extends SchedulesStorage {
       {
         cron: expectedCron,
         timezone: expectedTimezone ?? null,
+        at: expectedAt ?? null,
+        completedAt: null,
       },
     );
   }
@@ -1291,11 +1301,20 @@ export class D1SchedulesStorage extends SchedulesStorage {
     patch: Partial<ScheduleRow>,
     epoch: number | undefined,
     operation: 'update' | 'pause' | 'resume',
-    expected?: { cron: string; timezone: string | null },
+    expected?: Partial<
+      Pick<ScheduleRow, 'cron' | 'timezone' | 'at' | 'completedAt'>
+    >,
   ): Promise<FlowsafeSchedule> {
     const fields = Object.entries(patch);
     const prepared = await this.#prepareMutation(epoch, operation);
     const idParameter = fields.length + 13;
+    const expectedFields = Object.entries(expected ?? {});
+    const expectedGuard = expectedFields
+      .map(
+        ([key], index) =>
+          `AND ${key} COLLATE BINARY IS ?${idParameter + index + 1}`,
+      )
+      .join(' ');
     const firePolicyPatch = patch.firePolicy;
     // The prior-row projection verifies the merge against the same fenced batch.
     const priorPolicy =
@@ -1322,13 +1341,13 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(`UPDATE ${this.#schedules} SET ${sets.join(', ')}
         WHERE id COLLATE BINARY = ?${idParameter} AND deletionRequestedAt IS NULL
-          ${expected ? `AND cron COLLATE BINARY = ?${idParameter + 1} AND timezone COLLATE BINARY IS ?${idParameter + 2}` : ''}
+          ${expectedGuard}
           AND ${scheduleMutationGuard(prepared)} RETURNING *`)
           .bind(
             ...prepared.bindings,
             ...fields.map(([, value]) => value),
             id,
-            ...(expected ? [expected.cron, expected.timezone] : []),
+            ...expectedFields.map(([, value]) => value),
           ),
       ],
       [3],
