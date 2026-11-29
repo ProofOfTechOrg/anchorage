@@ -34,6 +34,12 @@ Environment quirks:
 - CI (`.github/workflows/ci.yml`, job `verify-core`, gated by job `verify`)
   also runs `pnpm --filter @proofoftech/flowsafe spike:verify`. No check in
   this plan needs a command CI does not run.
+- Workflow state: `CI` (`ci.yml`) and `Documentation links`
+  (`docs-links.yml`) were re-enabled on 2026-11-29 after being disabled since
+  2026-10-19. `Version` (`version.yml`), `Release` (`release.yml`) and `API
+  documentation` (`pages.yml`) are still disabled; each is enabled with
+  `gh workflow enable <file> -R ProofOfTechOrg/anchorage` at the release step
+  that needs it (Release section).
 - Every public source file carries an SPDX header
   (`// SPDX-License-Identifier: Apache-2.0`); `spdx.test.ts` in each package
   enforces it for new files.
@@ -332,6 +338,29 @@ Control flow on `dev` (re-confirm; Appendix F):
   `breakwater`, `flowsafe`, `showcase`, `agent-starter`); the consumer owns
   it and repins it.
 
+### Rollback from 0.32.0 to 0.31.0 (every R2 change)
+
+- **D-R5. Rollback analysis.** A deployment that ran 0.32.0 and is rolled
+  back to a 0.31.0 runner keeps every row 0.32.0 wrote. Per change:
+
+  | Change | What 0.31.0 sees | Consequence and how it clears |
+  | --- | --- | --- |
+  | CP-F1/CP-F2 settled remote steps (`failed`, `deadline-expired` or `terminal-not-success`, permit columns kept) | Decodes them (both literals are in 0.31.0's `validLifecycle`); its `remote-steps` predicate counts them as work (`settlement_outcome = 'deadline-expired'`, or `permit_consumed_at IS NOT NULL AND executor_quiescent_at IS NULL`) | The 0.31.0 drain blocks on them; the 0.32.0 classifier passes them from the v5 `settlement_outcome` detail (D-3.6), so a consumer drain using the classifier proceeds. A consumer not using it must roll forward to 0.32.0 to drain. A late `recordResult` on such a row fails on 0.31.0 with `409 remote step result conflicts`; no state changes. |
+  | CP-F1 `recordResult` / `consumePermit` early refusals | Code only | None. |
+  | CP-F1 informational class and categories | Gone with the code | A consumer that requests `expired-remote-steps` from 0.31.0 gets 400 (D-3.7). |
+  | CP-F1 `remoteStepExpiry` config, CP-F3 `{ signal }`, `AgentThreadStartInput.signal` | Host code compiled against 0.32.0 types | Host code that rolls its package back must drop the config keys and arguments to type-check; at runtime 0.31.0 ignores them. |
+  | CP-F3 abandoned rows (terminal, unbound) | Decodes as a terminal unbound reservation; not `start-reservations` work; 0.31.0 retention's orphan pass skips unbound rows (`row.binding.kind !== 'bound'`), so never purges them | A same-key start answers `IdempotentStartAlreadySettledError` (409) instead of being revived; the caller uses a new key. The rows stay until a later 0.32.0 runner's retention purges them. No drain impact. |
+  | CP-F3 revived rows | Ordinary `reserved` / `started` rows | None. |
+  | CP-F3/D-2.9 bound rows settled terminal | Ordinary terminal reservations | A same-key start is refused as settled, as for any terminal key. |
+  | CP-F3 admin route | 404 | None. |
+  | CP-F5 `reservedOwner`, typed 409, replay early 404 | Code only; no stored state | Terminate reverts to 0.31.0 behavior. |
+  | CP-F4 classifier | Runs in the consumer, not the runner | Unaffected; it is designed for a 0.31.0 inventory. |
+
+  No R2 change alters a schema, a column set, a CHECK constraint or a state
+  value, so 0.31.0 opens every table 0.32.0 touched. Rejected: a migration
+  that re-opens settled rows on rollback (no supported 0.31.0 path could run
+  it, and re-opened rows would block drains again).
+
 ### Ask 1 and ask 4 (settlement)
 
 - **D-1.1. One operation covers both asks.** `settleExpiredInvocation`
@@ -367,6 +396,49 @@ Control flow on `dev` (re-confirm; Appendix F):
   invocation is settled`) runs before the host verifier, so a settled row
   never reaches host verification code, and replaces the misleading
   `remote step result conflicts` a lost race would otherwise report.
+  `consumePermit`'s early `if (invocation.permitConsumedAt !== undefined)
+  return { kind: 'already-consumed' }` (`:1950-1951`) gains the same rule:
+  when `invocation.status === 'failed'` it throws `409 remote step invocation
+  is settled` instead; for every other status (including `result-retained`,
+  where a host retry expects `already-consumed`) it is unchanged. The
+  post-write branch returns `already-consumed` only when `after.status !==
+  'failed'`.
+- **D-1.4a. The expiry settlement fires only when a late result can no longer
+  be used (one rule for the single call, the sweep and the inventory).** A
+  remote-step invocation is *unusable* when its result, recorded now, could
+  never advance its run. That is true when any of these holds:
+  1. the run snapshot (`"<table_prefix>mastra_workflow_snapshot"`, matching
+     `workflow_name` and `run_id`) is terminal (`RUN_TERMINAL_SNAPSHOT_SQL`)
+     or absent (retention removes a snapshot only after the run is terminal);
+  2. the run's own deadline (`authoritativeStatus(...).deadlineAt`) is set
+     and `<= now`;
+  3. the target is `workflow`, the run has no deadline, and `deadline_at <=
+     now` (`claimWorkflowResume` then compares against the invocation
+     deadline and refuses).
+  `settleExpiredInvocation` and the sweep require `deadline_at <= now` **and**
+  unusable. Otherwise the single call answers `409 remote step run can still
+  use a result` and the sweep skips the row. Each condition is monotone
+  (terminal, absent and past-deadline never revert), so reading the run
+  before the conditional write is race-free; the write still re-checks
+  condition 1 in SQL for rows decided by it. This keeps D-1.4: a late result
+  on a live run with a later run deadline stays usable until that deadline,
+  when the run's deadline duty times the run out and CP-F2 settles the
+  invocation on close. Agent targets with a live run and no run deadline are
+  never settled by expiry (`claimResume` has no deadline check and
+  `settleAfterResume` can still apply a late result); only run close settles
+  them.
+  Stranded runs: under condition 3 the run stays `suspended` with no
+  deadline and no way to resume (a retained result would be refused at
+  claim). That was already true on 0.31.0; the settlement makes it visible
+  instead of hiding it. The sweep logs one `remote-step-expired-run-suspended`
+  line (workflow id, run id, invocation id) per such settlement and counts
+  them in its result as `suspendedRuns`; the run remains `runs` work in the
+  inventory, so a drain blocks on it and the operator terminates it. Rejected:
+  settling on `deadline_at <= now` alone (the review's finding: it cuts off
+  late results on live runs that D-1.4 keeps usable, and leaves those runs
+  suspended without notice); recording that cut-off as intended (changes the
+  workflow path's documented late-result behavior for every host to serve a
+  drain problem that only concerns terminal runs).
 - **D-1.5. Run close settles the run's open invocations best-effort after
   the run closes, with the maintenance duty as the guarantee.** The runner's
   terminal transition is a Mastra snapshot write; putting a
@@ -395,25 +467,35 @@ Control flow on `dev` (re-confirm; Appendix F):
   host-constructed. Rejected: a built-in duty that constructs its own journal
   (the Worker cannot build one: it needs the host's verifiers and allowed tool
   ids).
-- **D-1.7. The sweep selects by `deadline_at <= now` or a terminal run
-  snapshot, filtered to the journal's `deployment_id` and `table_prefix`,
-  with no new index.** Adding an index means a schema stage and changes the
+- **D-1.7. The sweep selects candidates by `deadline_at <= now`, filtered to
+  the journal's `deployment_id` and `table_prefix`, then applies D-1.4a per
+  row, with no new index.** Adding an index means a schema stage and changes the
   strict `validV5` schema check (`remote-step-journal.ts:1103-...`); the
   table holds one row per remote-step invocation and the duty reads at most
   `limit` ids per pass. Rejected: a partial index on open rows (schema stage
   for a bounded scan).
-- **D-1.8. Inventory: settled result-less rows and expired open result-less
-  rows leave `remote-steps` and appear in a new informational category
-  `expired-remote-steps`.** A row with `result_json IS NULL` and either
-  `status = 'failed' AND settlement_outcome IN ('deadline-expired',
-  'terminal-not-success')` or `status IN ('pending', 'dispatched') AND
-  deadline_at <= ?now` cannot be applied by this runner after the
-  settlement ships (open expired rows are settled by the duty; a late
-  `recordResult` on an open expired workflow row is still possible until the
-  duty runs, which is why the expired-open case is informational and not
-  silently dropped). Rows with a retained result keep today's predicate,
-  including `deadline-expired` and `advanced-without-proof` rows with a
-  result. Rejected: reusing class `standing` (it means configuration a
+- **D-1.8. Inventory: immovable `failed` rows and unusable open rows leave
+  `remote-steps` and appear in a new informational category
+  `expired-remote-steps`.** Two shapes, both with `operation_state IS NULL`:
+  - `status = 'failed' AND settlement_outcome IN ('deadline-expired',
+    'terminal-not-success')`, with or without a result. No statement in
+    0.31.0 or 0.32.0 moves a `failed` row (`issuePermit` refuses `failed`;
+    `consumePermit`, `recordResult`, the claim and settle paths all require
+    another status; notification recovery selects `result-retained` and
+    `resuming`), so it can never be drain work. This also covers rows the
+    0.31.0 resume path already settled as `deadline-expired` with a result,
+    which today block every drain permanently; it is the same defect as the
+    ask, and including them keeps the 0.32.0 inventory consistent with the
+    classifier's rollback rule (D-3.6). `advanced-without-proof` stays work
+    (an effect that may have applied without proof needs an operator).
+  - `status IN ('pending', 'dispatched') AND result_json IS NULL AND
+    deadline_at <= ?now` **and** the run snapshot under the inventory's own
+    prefix is terminal or absent (D-1.4a condition 1, expressed in SQL with
+    `table_prefix = ?ownPrefix`). Rows of another prefix, and rows decided
+    only by conditions 2 or 3, stay work until the sweep settles them, since
+    the inventory cannot read the run deadline in SQL.
+  Rows with a retained result and any other status keep today's predicate.
+  Rejected: reusing class `standing` (it means configuration a
   migration carries, which an operator reconciles on the far side; expired
   residue is not configuration); reporting only a `totals` count (the brief
   asks that an operator can still see the rows).
@@ -491,7 +573,12 @@ Control flow on `dev` (re-confirm; Appendix F):
   (`maintenance` for the duty, the admin surface name for the route).
   Idempotent: a repeat finds no matching row. Audit is a structured log line
   because no audit table exists for reservations (anchor above); the brief's
-  "audit event" is met by that line.
+  "audit event" is met by that line. Missing or old tables: it reads the
+  schema stage first, the way `settleExecution` does (`:916-920`); an absent
+  table (stage `undefined`) returns 0 and a table below stage 3 (no binding
+  columns) returns 0 without issuing the `UPDATE`, so a deployment that has
+  never reserved records no `maintenance-error`. The bound settlement in
+  D-2.9 follows the same rule.
 - **D-2.5. Where abandonment runs.** Inside `runPurgeMaintenance` as its own
   try/catch step `start-reservation-abandon` before the retention purges
   (no new duty or config: the store is built from `env.DB` through
@@ -524,7 +611,62 @@ Control flow on `dev` (re-confirm; Appendix F):
   `created_at`. On a table below stage 3 (no `start_token` column) both fall
   back to today's predicate and an empty informational category, detected
   with `pragma_table_xinfo` as `#remoteStepQuery` does. A bound non-terminal
-  row always stays work.
+  row stays work until D-2.9 settles it.
+- **D-2.9. Maintenance also settles a bound `started` reservation whose run is
+  terminal or absent, after the margin.** This closes the acceptance gap the
+  review found: the classifier (D-3.2) passes an old `started` row whose run
+  is not live without knowing whether it is bound, so 0.32.0's first pass must
+  settle both shapes or the first drain on the new runner blocks on the rows
+  the classifier let through. New store method
+  `settleOrphanedBoundReservations({ tablePrefix, olderThanMs, fence })`, run
+  in the same `start-reservation-abandon` maintenance step and from the admin
+  route (D-2.6):
+  ```sql
+  UPDATE flowsafe_start_idempotency AS r SET state = 'terminal', updated_at = ?now
+  WHERE r.state = 'started' AND r.start_token <> '' AND r.start_token IS NOT NULL
+    AND r.start_table_prefix IS ?ownPrefix AND r.start_workflow_id IS NOT NULL
+    AND r.updated_at <= ?cutoff
+    AND (NOT EXISTS (SELECT 1 FROM "<ownPrefix>mastra_workflow_snapshot" s
+                     WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id)
+         OR EXISTS (SELECT 1 FROM "<ownPrefix>mastra_workflow_snapshot" s
+                    WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id
+                      AND (<RUN_TERMINAL_SNAPSHOT_SQL on s.snapshot>)))
+    AND <fence predicate, state IN ('open','draining')>
+  RETURNING *
+  ```
+  `olderThanMs >= LEGACY_DRAIN_EXPIRY_MARGIN_MS['start-reservations']`
+  (900 000), one `start-reservation-orphan-settled` log line per row
+  (key, run id, run state `terminal` or `absent`, age). Only rows bound to
+  the deployment's own storage prefix are touched (`start_table_prefix IS
+  ?ownPrefix`, with `NULL` for an unprefixed deployment, matching how
+  `bindPreparedStart` stores it); rows of another prefix are that prefix's
+  runner's to settle.
+  Why it is safe:
+  - Terminal run: this is the write the start path itself makes at finish
+    (`settleStartExecution`) and retention makes in the run's snapshot
+    group; doing it earlier changes only when the key reads as spent.
+    `settleExecution`'s own guard `state <> 'terminal'` makes a later
+    settlement by the start path or retention a no-op.
+  - Absent run: binding (`bindPreparedStart`, or the fenced admission) runs
+    before `#createRun` and `run.start`, so a bound row with no snapshot row
+    is a start whose engine never wrote a row. The only actor left is the
+    Durable Object's run-owner recovery (`#recoverRunOwner`,
+    `durable-object.ts:2058-2156`), which runs on a 60-second alarm. After
+    15 minutes it has either recovered the start (which writes the snapshot,
+    so the row is no longer absent and this statement skips it) or keeps
+    re-arming as `run start recovery is unresolved`. Confidence moderate:
+    I did not read `runtime.recoverStartAttempt`. The writer must read it and
+    confirm that, for a bound reservation already `terminal`, a later
+    recovery neither creates a run under that reservation nor fails on the
+    terminal state. If it can still create a run, the writer drops the
+    `NOT EXISTS` branch (terminal runs only) and CP-F4's classifier returns
+    `blocking` for a `start-reservations` row unless the caller also supplies
+    the run as terminal (see D-3.2), and records the change in the pull
+    request; the writer does not improvise anything else.
+  Rejected: leaving bound rows to retention (settles them only when the run
+  is purged, 30 days by default, so the classified rows block the first
+  drain on 0.32.0); making the classifier call every old `started` row
+  `blocking` (fails ask 3's own evidence, whose row is unbound).
 
 ### Ask 3 (classifier)
 
@@ -543,18 +685,36 @@ Control flow on `dev` (re-confirm; Appendix F):
   deployed runner, which is 0.31.0. The 0.31.0 details prove the remote-step
   case (anchor above). They do **not** prove the start-reservation case: the
   detail has no `start_token`, prefix or workflow id, so "unbound" is not
-  visible. The classifier therefore takes one more input, `liveRunIds`, the
-  set of `run_id` values from the same sweep's complete `runs` category
-  (every page). A `start-reservations` row is `expired-unprogressable` only
-  when `state === 'started'`, `updated_at <= now - margin`, and its `run_id`
-  is not in `liveRunIds`. Such a row is either unbound (no run was ever
-  created) or bound to a run that is no longer live (its settlement is
-  bookkeeping that retention completes); neither is execution a drain must
-  wait for. A start still preparing its first snapshot row is covered by the
-  margin, which is fifteen times the 60-second Durable Object journal window
-  `INVENTORY_DRAIN_PROOF` names. Without `liveRunIds` every
-  `start-reservations` row is `blocking`. This is a weaker proof than the
-  brief asked for, and the consumer must know it (summary, owner item).
+  visible. The classifier therefore takes one more input, `liveRuns: {
+  runIds: ReadonlySet<string>; coversEveryPrefix: true }`: the `run_id`
+  values from complete `runs` sweeps (every page) of **every** deployment
+  whose storage prefix shares the D1 database, taken in the same drain
+  sweep. A `start-reservations` row is `expired-unprogressable` only when
+  `state === 'started'`, `updated_at <= now - margin`, and its `run_id` is
+  not in `liveRuns.runIds`. Such a row is either unbound (no run was ever
+  created) or bound to a run that is terminal or absent; 0.32.0's first
+  maintenance pass settles both (D-2.4, D-2.9). A start still preparing its
+  first snapshot row is covered by the margin, which is fifteen times the
+  60-second Durable Object journal window `INVENTORY_DRAIN_PROOF` names.
+  Without `liveRuns`, or with `coversEveryPrefix` not `true`, every
+  `start-reservations` row is `blocking`.
+  Multiple prefixes: `flowsafe_start_idempotency` is unprefixed and lists
+  reservations of every prefix, while `/admin/inventory` reads `runs` from
+  its own prefix only, and the 0.31.0 reservation detail does not carry
+  `start_table_prefix`. A suspended run under another prefix would otherwise
+  look not live. The classifier cannot check coverage itself, so the
+  `coversEveryPrefix: true` literal is the consumer's explicit statement, and
+  the drain documentation (D-3.7) says how to build it. Rejected: an optional
+  plain `liveRunIds` set (a single-prefix assumption a consumer would make
+  without noticing).
+  The same `liveRuns` input is required for open `remote-steps` rows (D-3.6),
+  for the same reason and so the classifier agrees with D-1.4a.
+  **Requester's acceptance:** this is a weaker proof than ask 3 asked for
+  (it does not prove an empty start token). The requesting session accepted
+  it on 2026-11-29, together with the all-prefix precondition and D-2.9's
+  settlement. The acceptance is reversible: if the requester withdraws it,
+  CP-F4 returns `blocking` for every `start-reservations` row and D-2.9 is
+  dropped, with no other change.
 - **D-3.3. Margins.** `LEGACY_DRAIN_EXPIRY_MARGIN_MS` is a frozen record:
   `remote-steps: 900_000` (15 minutes past `deadline_at`) and
   `start-reservations: 900_000` (15 minutes since `updated_at`). The margin covers clock skew between the
@@ -575,8 +735,43 @@ Control flow on `dev` (re-confirm; Appendix F):
   is a fixed string per branch (never a value from the row).
 - **D-3.5. "Settle on the new runner's first maintenance pass" is delivered by
   the new duties, not by classifier code.** After promotion the new runner's
-  `remoteStepExpiry` duty (D-1.6) and the start-reservation abandon duty
-  (ask 2) settle the classified rows; the integration test proves it.
+  `remoteStepExpiry` duty (D-1.6, D-1.4a) and the
+  `start-reservation-abandon` step (D-2.4 unbound, D-2.9 bound) settle every
+  row the classifier passes; the integration test seeds every passing shape
+  and proves it.
+- **D-3.6. Exact `remote-steps` rule, including rows 0.32.0 settled (rollback
+  case).** On a 0.31.0 inventory row (`detail` per the anchor above):
+  - `status` in `pending | dispatched`, no `operation_state`, `deadline_at <=
+    now - margin`, and `run_id` not in `liveRuns.runIds` →
+    `expired-unprogressable`. The live-run condition is D-1.4a condition 1
+    as the classifier can see it: a run in `runs` is live and may still use
+    a late result, so its open row is `blocking`; when the run's own
+    deadline passes, 0.31.0's deadline duty times it out and the next sweep
+    passes the row.
+  - `status === 'failed'`, `settlement_outcome` in `deadline-expired |
+    terminal-not-success`, no `operation_state` → `expired-unprogressable`,
+    whatever the run. This is how a 0.31.0 runner shows rows that 0.32.0
+    settled, after a rollback, and also rows 0.31.0's own resume path
+    settled as `deadline-expired`. Proof: no 0.31.0 statement moves a
+    `failed` row (D-1.8). The evidence is `settlement_outcome`, which the
+    `detail` carries only on the v5 remote-step schema (`#remoteStepQuery`).
+    A v4 table has no `settlement_outcome` in `detail`, so such a row is
+    `blocking`; 0.32.0 always migrates the journal to v5 on `initialize()`,
+    so a v4 table after a rollback means the journal was never initialized by
+    0.32.0 and holds no 0.32.0 settlements.
+  - Everything else, including `advanced-without-proof`, any
+    `operation_state`, `result-retained`, `resuming`, `settled`, a missing
+    `status` or `deadline_at`, and unknown categories → `blocking`.
+- **D-3.7. Drain documentation for consumers.** The "Draining a 0.31.0
+  runner" section (CP-F4) states: take categories and their classes from the
+  **deployed** runner's `GET /admin/inventory` index response, never from the
+  0.32.0 package's `INVENTORY_CATEGORIES` (a 0.31.0 runner answers `400
+  unknown inventory category` for `expired-remote-steps` and
+  `abandoned-start-reservations`); only `class === 'work'` must reach empty
+  and `informational` never blocks (a proof written as `class !==
+  'standing'` would block on it); build `liveRuns` from the `runs` category
+  of every deployment sharing the database; classify every sweep, including
+  the post-`migration-locked` re-sweep.
 
 ### Ask 5 (Breakwater)
 
@@ -639,15 +834,67 @@ Control flow on `dev` (re-confirm; Appendix F):
 - **D-6.2. Router: a reserved owner's terminate is a live terminate.** In the
   ownership block (`run-router.ts:603-633`), when `requireResourceAccess`
   answers 404 for a terminate, call `context.canAccessReservedResource?.('run',
-  runId, 'write')`; true → `replayOnly = false` (dispatch `terminate`);
-  false or absent → `replayOnly = true` as today. Everyone other than the
-  exact reserved owner keeps the opaque 404 path.
-- **D-6.3. DO: the live terminate already works once it is dispatched.** With
-  `preflightOwner` undefined it cancels with replay principals `[principal,
-  principal]` outside the lock; the leg ends cancelled; the start's
-  `#finishRunOwner` runs terminal effects; the queued
-  `terminateAsPrincipal` takes the `lifecycle.terminal` branch and returns
-  the summary. No change in that branch.
+  runId, 'write')`; true → `replayOnly = false` (dispatch `terminate`).
+  When it is false or absent, re-read `context.canAccessResource('run',
+  runId, 'write')` once: a first leg can commit its owner between the
+  committed read and the reserved read, which makes both empty; the re-read
+  then sees the committed owner and dispatches `terminate`, so that caller
+  gets the typed 409 (D-6.4) instead of a replay 404. Only when both re-reads
+  fail is `replayOnly = true`, as today. Everyone other than the run's owner
+  (reserved or committed) keeps the opaque 404 path. Rejected: one combined
+  "owner regardless of reservation" read (it would need a third store method
+  and change the `ActorContext` contract for every resource kind to fix one
+  route's race).
+- **D-6.3. DO and runtime: the live terminate works once dispatched, except
+  before the run row exists, which this plan closes.** With `preflightOwner`
+  undefined the DO cancels with replay principals `[principal, principal]`
+  outside the lock; the leg ends cancelled; the start's `#finishRunOwner`
+  runs terminal effects; the queued `terminateAsPrincipal` takes the
+  `lifecycle.terminal` branch and returns the summary.
+  Pre-row window (review finding): `cancelActiveExecution` begins with
+  `#readForTransition`, which throws `UnknownRunError` when no snapshot row
+  exists. That window runs from `#reserveRunOwner` through `#withLeg`'s
+  marker write, `runtime.start`'s leg registration, the fenced admission or
+  `#createRun`, and, for an unfenced start, the engine's first persist,
+  which can land after the lifecycle-locked engine entry. A terminate inside
+  it would still answer 404 and the run would complete. Fix, in two places
+  (B/A-7):
+  1. Runtime: in `cancelActiveExecution`, when `#readForTransition` throws
+     `UnknownRunError` and `#activeRuns` holds the run (its leg is
+     registered in this runtime), record `active.pendingTerminal = {
+     status: intendedStatus, principals }` and
+     `#terminalAbortIntents.set(key, intendedStatus)`; if `active.run` is
+     set, call `run.cancel()` and abort `legAbort` as the normal path does;
+     return `true`. `runtime.start`, inside the `#withLifecycleLock` section
+     that creates the run and calls `run.start(...)`, checks
+     `active.pendingTerminal` (and the start option `pendingTerminal()`,
+     below) immediately after `run.start(...)` returns its promise and, if
+     set, calls `run.cancel()` and `legAbort.abort(terminalLegAbortReason(status))`
+     before releasing the lock. Because `cancelActiveExecution` holds the
+     same lifecycle lock for its read, the check-and-set cannot interleave:
+     a cancel either lands before engine entry (the start applies it) or
+     after (`active.run` is set and the cancel applies directly). The engine
+     records `canceled`; the existing `currentStatus === 'canceled' &&
+     abortIntent === status` branch of `#transitionTerminalLocked` then
+     accepts the queued `terminateAsPrincipal` and projects the terminal
+     lifecycle with `[principal, owner]`.
+  2. DO: before the leg is registered in the runtime (`#withLeg`'s marker
+     write) the runtime cannot see the run. In the `terminate` branch, when
+     `cancelActiveExecution` throws `UnknownRunError` and
+     `this.#startsInFlight.get(key)` holds a frame, set
+     `frame.pendingTerminal = 'cancelled'` instead of failing, and pass
+     `pendingTerminal: () => frame.pendingTerminal` into `runtime.start`
+     (a new optional start option consulted at the point in 1). The
+     request then proceeds into the lock as usual.
+  The second gap the review names (row present, `active.run` not yet set) does
+  not exist: the fenced admission write, `#createRun`, `active.run = run`
+  and `run.start` all run inside one `#withLifecycleLock` section
+  (`runtime.ts:1795-1968`), and `cancelActiveExecution` reads under that lock.
+  Rejected: waiting in the DO for the start's admission before cancelling (it
+  needs a new promise plumbed from the runtime's storage scope and still
+  races the unfenced engine's first persist); skipping engine entry when a
+  cancel is pending (no row would ever exist, so the queued terminate would
+  answer 404, which is the failure being fixed).
 - **D-6.4. A run that ended before the cancel applied answers a typed 409.**
   `RunTerminalConflictError` gains `readonly reason = { code:
   'RUN_TERMINAL_CONFLICT', conflict, runStatus }` (still a plain `Error`, per
@@ -693,7 +940,11 @@ async settleExpiredInvocation(invocationId: string): Promise<
    settled` → `remote step result is retained`; any other `failed` row →
    `remote step invocation is settled`; `deadline_at > now` → `remote step
    deadline has not elapsed`; row's `deployment_id`/`table_prefix` differ
-   from the journal's → `404 invocation not found`.
+   from the journal's → `404 invocation not found`; the run can still use a
+   result (D-1.4a: snapshot present and non-terminal, and neither condition
+   2 nor 3 holds; read the snapshot row and, when present,
+   `this.#runtime.authoritativeStatus(workflowId, runId)`) → `remote step run
+   can still use a result`.
 4. One conditional write (bindings numbered after the fence predicate's, as
    `#admission` does with `priorBindings`):
 
@@ -706,6 +957,10 @@ WHERE invocation_id = ? AND status IN ('pending', 'dispatched') AND result_json 
   AND deployment_id = ? AND table_prefix = ?
   AND start_token = ? AND principal_json = ? AND permit_generation = ? AND permit_epoch IS ?
   AND write_revision = ? AND write_generation = ?
+  -- only when step 3 decided by D-1.4a condition 1:
+  AND NOT EXISTS (SELECT 1 FROM "<table_prefix>mastra_workflow_snapshot" s
+                  WHERE s.workflow_name = ? AND s.run_id = ?
+                    AND NOT (<RUN_TERMINAL_SNAPSHOT_SQL on s.snapshot>))
   AND <fence predicate, state IN ('open','draining')>
 RETURNING *
 ```
@@ -720,11 +975,13 @@ RETURNING *
 
 Race outcomes (each is a test): `issuePermit` after settlement refuses (its
 early `status === 'failed'` check, and its SQL `status IN (...)`);
-`consumePermit` after settlement refuses (`status = 'dispatched'` fails;
-`already-consumed` is not returned because the generation check passes but
-`after.permitConsumedAt` may be set: the writer must make `consumePermit`
-return `already-consumed` only when `after.status === 'dispatched'`, else
-throw `409 remote step permit is unavailable`); `recordResult` after
+`consumePermit` after settlement refuses with `409 remote step invocation is
+settled` on both paths: the early return at `:1950-1951` (`permitConsumedAt
+!== undefined`, which settled consumed rows keep under D-1.2) throws when
+`invocation.status === 'failed'`, and the post-write branch returns
+`already-consumed` only when `after.status !== 'failed'` (D-1.4). A replayed
+`consumePermit` on a `result-retained` row still returns `already-consumed`
+(regression test). `recordResult` after
 settlement refuses with the new early `409 remote step invocation is
 settled`; settlement after `recordResult` refuses with `409 remote step
 result is retained`.
@@ -796,11 +1053,23 @@ OR (permit_consumed_at IS NOT NULL AND executor_quiescent_at IS NULL)
 After: `(<before>) AND NOT (<expired-unprogressable>)`, where
 
 ```sql
--- expired-unprogressable
-result_json IS NULL AND operation_state IS NULL AND (
+-- expired-unprogressable (D-1.8)
+operation_state IS NULL AND (
   (status = 'failed' AND settlement_outcome IN ('deadline-expired', 'terminal-not-success'))
-  OR (status IN ('pending', 'dispatched') AND deadline_at <= ?now))
+  OR (status IN ('pending', 'dispatched') AND result_json IS NULL AND deadline_at <= ?now
+      AND table_prefix = ?ownPrefix
+      AND NOT EXISTS (SELECT 1 FROM "<ownPrefix>mastra_workflow_snapshot" s
+                      WHERE s.workflow_name = workflow_id AND s.run_id = run_id
+                        AND NOT (<RUN_TERMINAL_SNAPSHOT_SQL on s.snapshot>))))
 ```
+
+`?ownPrefix` is the inventory's `tablePrefix` (empty string when
+unprefixed, matching how the journal stores `table_prefix`; the writer
+confirms against `validateTablePrefix` and the journal's insert). When the
+prefixed snapshot table does not exist, the `NOT EXISTS` subquery would fail;
+`#remoteStepQuery` checks for the table once (`sqlite_schema`) and, when it is
+absent, uses `NOT EXISTS`-free text (every run is absent, so the open-row
+branch reduces to the prefix and deadline terms).
 
 On a v4 table (no `operation_state` column, `#remoteStepQuery` returns the
 base query) the `operation_state IS NULL` term is omitted. `?now` is
@@ -885,9 +1154,46 @@ After:
 ```ts
 } catch (error) {
   if (!isTerminate || !(error instanceof RunRouteError) || error.status !== 404) throw error;
-  replayOnly = !(await context.canAccessReservedResource?.('run', runId, 'write'));
+  replayOnly =
+    !(await context.canAccessReservedResource?.('run', runId, 'write')) &&
+    !(await context.canAccessResource('run', runId, 'write')); // owner committed between the two reads (D-6.2)
 }
 ```
+
+Runtime before (`runtime.ts:2210-2322`): `cancelActiveExecution` throws
+`UnknownRunError` from `#readForTransition` when the run row does not exist
+yet, even while the run's leg is registered in `#activeRuns`.
+
+After (D-6.3):
+
+```ts
+// cancelActiveExecution, inside the existing #withLifecycleLock callback
+let read;
+try { read = await this.#readForTransition(source, workflowId, runId); }
+catch (error) {
+  const active = this.#activeRuns.get(key);
+  if (!(error instanceof UnknownRunError) || !active) throw error;
+  active.pendingTerminal = { status: intendedStatus, principals: canonicalReplayPrincipals(replayPrincipals) };
+  this.#terminalAbortIntents.set(key, intendedStatus);
+  return active.run ? { run: active.run, legAbort: active.legAbort, key } : PENDING_START; // PENDING_START → return true without cancelling
+}
+
+// runtime.start, inside the #withLifecycleLock section, right after run.start(...) is invoked
+const pending = active.pendingTerminal?.status ?? options.pendingTerminal?.();
+if (pending) {
+  this.#terminalAbortIntents.set(activeKey, pending);
+  await run.cancel();
+  active.legAbort?.abort(terminalLegAbortReason(pending));
+}
+```
+
+DO (`durable-object.ts`, `terminate` branch): wrap the
+`cancelActiveExecution` call; on `UnknownRunError` with
+`this.#startsInFlight.get(this.#inFlightKey(workflowId, runId))` present, set
+that frame's `pendingTerminal = 'cancelled'` and continue into the lock;
+otherwise rethrow. The start handler passes `pendingTerminal: () =>
+frame.pendingTerminal` into `runtime.start`. `RunStartFrame` gains
+`pendingTerminal?: RunTerminalStatus`.
 
 DO before (`durable-object.ts:3134-3167`): `terminate-replay` queues on the
 operation lock, then throws `UnknownRunError` unless the run is
@@ -939,7 +1245,8 @@ asserts a body without a reason.
   resume and `settleAfterResume` paths.
 - **Agent-target invocations on run close.** Agent runs close through the
   thread Durable Object, which this plan does not touch; the maintenance duty
-  settles their expired rows. Agent rows with an `operation_state` (a
+  settles their rows once D-1.4a holds (run terminal or absent, or run
+  deadline passed). Agent rows with an `operation_state` (a
   notification operation) are excluded from every new write.
 - **Clearing rows on deployments still running 0.31.0.** This release cannot
   run code there. The classifier lets the consumer's drain pass over them;
@@ -972,9 +1279,10 @@ Risk lane (independent risk review before merge, beyond CI): CP-B1
 (secrets), CP-F1 (settlement and terminal state changes), CP-F2 (run-close
 settlement on terminate and deadline), CP-F3 (moves reservations to a
 terminal state and purges them: data loss if the bound/unbound guard is
-wrong), CP-F5 (terminate/cancel). CP-F4 (pure classifier and its integration
-test) is not in the risk lane, but its classifier decides what a consumer's
-drain may ignore, so its reviewer reads D-3.3.
+wrong; D-2.9 settles bound rows), CP-F4 (the classifier decides which rows
+a consumer's migration drain may ignore; a wrong `expired-unprogressable`
+lets the fence lock and the copy proceed over live work), CP-F5
+(terminate/cancel and authorization).
 
 ### Acceptance → test map
 
@@ -987,23 +1295,26 @@ under `packages/<pkg>/src/` unless stated.
 | Refuses before deadline; retained, resuming, settled; unconsumed is settled (ask 1) | same file → 409 `deadline has not elapsed`; 409 `result is retained` for `result-retained`/`resuming`/`settled` |
 | Idempotent replay | same file → second call returns `replay` with the same row and does not bump `write_revision` |
 | Races: `recordResult` after settlement refuses; settlement after `recordResult` refuses | same file → 409 `invocation is settled` without calling the verifier (spy asserts zero calls); 409 `result is retained` |
-| `issuePermit` / `consumePermit` after settlement refuse | same file → both 409 |
+| `issuePermit` / `consumePermit` after settlement refuse | same file → both 409; `consumePermit` replayed with the original permit on a settled consumed row hits the early-return path and answers 409 `invocation is settled`; on a `result-retained` row it still answers `already-consumed` |
+| Expiry does not cut off a live run's late result (D-1.4a) | same file → workflow run suspended with a run deadline later than the invocation's: past the invocation deadline, `settleExpiredInvocation` answers 409 `run can still use a result`, the sweep skips it, a late `recordResult` and `claimWorkflowResume` still succeed; after the run deadline passes the sweep settles it; agent target with a live run and no run deadline is never settled by the sweep; workflow run with no run deadline is settled and logged as `remote-step-expired-run-suspended` with `suspendedRuns: 1` |
 | Fence: refuses under `migration-locked` and `proof-only` | same file → 503 `execution is fenced`, row unchanged |
 | Works after the run's rows are purged | same file → delete the run snapshot and start rows, settlement still succeeds |
 | Run terminate and run deadline settle the run's open invocations | `flowsafe: do-runner/durable-object.test.ts` → a reader with `settleClosedRunInvocations` spy and a real journal fixture: after `/terminate` the open invocation is `failed` / `terminal-not-success`; after `/deadline` it is `failed` / `deadline-expired`; a throwing reader still returns the route's normal response |
 | Maintenance duty settles leftovers | `flowsafe: host-kit/flowsafe-worker.test.ts` (`createFlowsafeWorker maintenance duties`) → `remoteStepExpiry` runs only when configured, records health fields, idles under `migration-locked` |
-| Inventory: after settlement `remote-steps` is empty and the rows show as informational; fence draining → migration-locked proof completes | `flowsafe: do-runner/inventory.test.ts` → seeded expired rows: work category empty, `expired-remote-steps` lists them; a result-retained row stays work; plus a two-sweep proof over the seeded database then a fence CAS to `migration-locked` |
+| Inventory: after settlement `remote-steps` is empty and the rows show as informational; fence draining → migration-locked proof completes | `flowsafe: do-runner/inventory.test.ts` → seeded expired rows: work category empty, `expired-remote-steps` lists them; a result-retained row stays work; a `failed`/`deadline-expired` row with a result is informational; an `advanced-without-proof` row stays work; an open expired row whose run is live stays work; an open expired row of another prefix stays work; a database without the prefixed snapshot table reads without error; plus a two-sweep proof over the seeded database then a fence CAS to `migration-locked` |
 | Census accounts for informational categories | `flowsafe: do-runner/mastra-schema-guard.test.ts` → claimed categories (primary plus informational) equal `INVENTORY_CATEGORIES` |
 | Ask 2: signal fires during `reserve`, and between claim and return | `flowsafe: do-runner/start-idempotency.test.ts` (`beginIdempotentStart`) → typed `IdempotentStartAbortedError`; no unbound `started` row remains; the same key claims afterwards |
 | Expired unbound `started` row: same-key call revives and claims, with a log line; before expiry unchanged | same file → clock fixture past 300 000 ms; `console.error`/`console.log` spy sees `start-reservation-revived` |
 | `abandonUnboundReservations` over unbound reserved, unbound started, bound started | same file → only unbound rows become terminal; repeat is a no-op; refused under a locked fence; one `start-reservation-abandoned` line per row; `olderThanMs` below 300 000 throws |
 | Drain after an abandoned reservation | `flowsafe: do-runner/inventory.test.ts` → `start-reservations` non-empty before expiry, empty after; `abandoned-start-reservations` lists it; a bound `started` row in the same database still counts; then the fence leaves `draining` and a new start is admitted |
-| Legacy rows and pre-stage-3 tables | `start-idempotency.test.ts` and `inventory.test.ts` → `schemaHarness(2)`: reads without error, today's predicate |
+| Legacy rows and pre-stage-3 tables | `start-idempotency.test.ts` and `inventory.test.ts` → `schemaHarness(2)`: reads without error, today's predicate; `abandonUnboundReservations` and `settleOrphanedBoundReservations` return 0 on a missing table and on `schemaHarness(2)` without issuing an `UPDATE` (statement spy) |
+| Bound `started` reservation with a terminal or absent run is settled after the margin (D-2.9) | `start-idempotency.test.ts` → seeded bound rows: run terminal → `terminal`; run snapshot absent → `terminal`; run live → unchanged; younger than 900 000 ms → unchanged; bound to another prefix → unchanged; refused under a locked fence; one `start-reservation-orphan-settled` line per row; a later `settleExecution` for the same run is a no-op |
 | Retention purges abandoned rows on the terminal window | `flowsafe: do-runner/d1-storage.test.ts` → abandoned row kept before `keyCutoff`, deleted after; the existing orphan path skips it without throwing |
 | Admin route | `flowsafe: host-kit/flowsafe-worker.test.ts` → `/admin/settle-unprogressable` refuses without the admin credential (same shape as `/admin/inventory`), runs both settlements, 503 under a locked fence |
-| Ask 3: classify real 0.31.0 details | `flowsafe: do-runner/legacy-drain-classifier.test.ts` → details produced by today's `DeploymentInventory.read` over a seeded database (not hand-written) for an expired `pending` step, an expired consumed `dispatched` step, an old `started` reservation whose run is absent from `liveRunIds`: each `expired-unprogressable` after its margin |
-| Blocking cases | same file → step before margin; `result-retained` step; recent reservation; reservation whose run is in `liveRunIds`; `liveRunIds` omitted; unknown category; missing `status` or `deadline_at`; `sourceVersion` other than `'0.31.0'` |
-| First maintenance pass after promotion settles classified rows | `flowsafe: do-runner/legacy-drain-classifier.test.ts` (integration block) → seed the 0.31.0 shapes, run the `remoteStepExpiry` tick and the abandon step once, re-read: both rows in informational categories, work categories empty |
+| Ask 3: classify real 0.31.0 details | `flowsafe: do-runner/legacy-drain-classifier.test.ts` → details produced by today's (0.31.0) `DeploymentInventory.read` over a seeded database (not hand-written) for an expired `pending` step, an expired consumed `dispatched` step (runs terminal), an old unbound `started` reservation, and an old bound `started` reservation whose run is terminal and one whose run snapshot is absent, each run absent from `liveRuns.runIds` with `coversEveryPrefix: true`: each `expired-unprogressable` after its margin |
+| Rollback shapes (D-3.6) | same file → 0.31.0 detail of a v5 `failed` row with `settlement_outcome` `deadline-expired`, and one with `terminal-not-success`, both with a consumed permit (as 0.32.0 writes them): `expired-unprogressable`; the same `failed` row from a v4 table (no `settlement_outcome` in detail): `blocking`; `advanced-without-proof`: `blocking` |
+| Blocking cases | same file → step before margin; open expired step whose run is in `liveRuns.runIds`; `result-retained` step; any `operation_state`; recent reservation; reservation whose run is in `liveRuns.runIds`; `liveRuns` omitted; `coversEveryPrefix` not `true`; unknown category; missing `status` or `deadline_at`; `sourceVersion` other than `'0.31.0'` |
+| First maintenance pass after promotion settles classified rows | `flowsafe: do-runner/legacy-drain-classifier.test.ts` (integration block) → seed every shape the classifier passed above (remote steps of terminal runs, unbound and both bound reservation shapes), run the `remoteStepExpiry` tick and the `start-reservation-abandon` step once, re-read with the 0.32.0 inventory: every seeded row is in an informational category or `terminal`, and every `work` category is empty |
 | Ask 5: initial request carries both credentials; same-origin and allowed cross-origin redirects omit both (mixed case); later hop back to the origin still omits | `breakwater: connector-sdk/egress-fetch.test.ts` with an injected transport recording headers per hop, `credentialHeaders: ['X-API-Key', 'X-Registry-Token']` and placeholder values |
 | HTTPS→HTTP same effective port refused; same-host port change refused; transport saw only the first request | same file → `EgressDeniedError` with codes `EGRESS_REDIRECT_SCHEME_DOWNGRADE` / `EGRESS_REDIRECT_PORT_CHANGED`, `details.hop === 1`, error text contains no credential value; transport call count 1 |
 | Relative same-origin redirect works; explicit default port equals omitted; undeclared host still fails before the transport | same file; plus the `http:80` → `https:443` upgrade is followed |
@@ -1014,6 +1325,8 @@ under `packages/<pkg>/src/` unless stated.
 | Terminate held until the leg succeeds → typed 409, status readable by the same caller, run stays succeeded | `durable-object.test.ts` → body `reason.code === 'RUN_TERMINAL_CONFLICT'`; then `GET` status as the caller reads `success` |
 | Replay while a leg holds the lock answers before the gate opens; stranger and missing run get 404 | `durable-object.test.ts` and `run-router.test.ts` → response resolves while the gate is still held; a different principal with the same permissions and a missing run both get the opaque 404 and do not cancel |
 | Replay after owner cleanup | existing `:3298` test stays green; add a timed-out variant if absent |
+| Terminate before the first snapshot row (pre-row window, D-6.3) | `durable-object.test.ts` → a test runtime whose `onPreparedStartIdentity` (or fenced admission) is held on a `deferredSignal`; terminate as the reserved owner; release the gate: the run ends `cancelled`, the first step never completes, and the terminate response is the cancelled summary, not 404. A second case issues the terminate before `#withLeg`'s marker write (gate on the leg-marker put) and asserts the same. `runtime.test.ts` beside `:10155` → `cancelActiveExecution` on a registered leg with no row returns `true` and the start cancels the engine right after entry |
+| Owner committed between the router's two reads (D-6.2) | `run-router.test.ts` → a resource store stub whose committed read returns empty, then the reserved read returns empty, then the committed read returns the caller: dispatch is `terminate` with `replayOnly = false` |
 
 ## Checkpoints
 
@@ -1080,25 +1393,37 @@ rebasing its own branch and `git push --force-with-lease`).
   (inventory classes and categories), `docs/deployment-reference.md`
   (new maintenance config key), `packages/flowsafe/README.md` where the
   journal API is listed.
-- Implements: D-1.1 to D-1.4, D-1.6 to D-1.9, B/A-1, B/A-2, B/A-4.
+- Implements: D-1.1 to D-1.4a, D-1.6 to D-1.9, B/A-1, B/A-2, B/A-4.
   `settleExpiredInvocations({ limit })`: `limit` 1-100 (same bound as
   `nextNotificationRecoveryBatch`); selects ids with `deployment_id = ? AND
   table_prefix = ? AND status IN ('pending','dispatched') AND result_json IS
   NULL AND operation_state IS NULL AND deadline_at <= ?now ORDER BY
   deadline_at, invocation_id LIMIT ?`, settles each with
-  `settleExpiredInvocation`, counts `settled`, `replayed`, `refused`
-  (409/503 refusals are counted, not thrown; any other error is rethrown
-  after the loop, as `createRemoteStepNotificationRecoveryTick` does).
+  `settleExpiredInvocation`, counts `settled`, `replayed`, `skippedLiveRun`
+  (the D-1.4a refusal), `suspendedRuns`, `refused` (other 409/503 refusals
+  are counted, not thrown; any other error is rethrown after the loop, as
+  `createRemoteStepNotificationRecoveryTick` does). A skipped row (live run,
+  D-1.4a) stays a candidate on later passes, so skipped rows must not hide
+  later ones: within one pass the select pages by the keyset
+  `(deadline_at, invocation_id) > (?lastDeadline, ?lastId)` and stops after
+  `limit` settlements or 10 pages, whichever comes first. The run-state
+  checks stay per row, because conditions 2 and 3 need the run deadline,
+  which SQL cannot read.
 - Changeset `.changeset/flowsafe-remote-step-expiry.md`:
   `"@proofoftech/flowsafe": minor` — "Add `RemoteStepJournal.settleExpiredInvocation` and
   `settleExpiredInvocations`, which settle a `pending` or `dispatched`
-  remote-step invocation with no retained result, after its deadline, to
-  `failed` / `deadline-expired`, and the `remoteStepExpiry` maintenance duty
-  (`remoteStepExpiryTick`, `maintenance.remoteStepExpiryIntervalMs`,
-  `createRemoteStepExpirySweep`). `recordResult` refuses a settled
-  invocation before calling the host verifier. The drain inventory adds the
-  `informational` class and the `expired-remote-steps` category; such rows no
-  longer count as `remote-steps` work. Code that switches over
+  remote-step invocation with no retained result to `failed` /
+  `deadline-expired` once its deadline has passed and its run can no longer
+  use a result (the run is terminal or gone, or the run's own deadline has
+  passed, or a workflow run has no deadline of its own), and the
+  `remoteStepExpiry` maintenance duty (`remoteStepExpiryTick`,
+  `maintenance.remoteStepExpiryIntervalMs`, `createRemoteStepExpirySweep`).
+  A late result on a live run with a later run deadline stays usable.
+  `recordResult` and `consumePermit` refuse a settled invocation before
+  calling the host verifier. The drain inventory adds the `informational`
+  class and the `expired-remote-steps` category; settled and unusable
+  remote steps, including `failed` / `deadline-expired` rows with a retained
+  result, no longer count as `remote-steps` work. Code that switches over
   `InventoryCategoryClass` or `InventoryCategory` must handle the new members."
 - PR: `feat(flowsafe): settle expired remote-step invocations and report them outside drain work`.
 
@@ -1136,7 +1461,9 @@ rebasing its own branch and `git push --force-with-lease`).
   `d1-storage.test.ts`, `mastra-schema-guard.test.ts`, `host-kit/flowsafe-worker.test.ts`,
   `host-kit/run-router.test.ts`; docs `docs/do-runner-design.md`,
   `docs/deployment-reference.md` (admin route).
-- Implements: D-2.1 to D-2.8, B/A-6.
+- Implements: D-2.1 to D-2.9, B/A-6. Before writing D-2.9's absent-run
+  branch, read `runtime.recoverStartAttempt` and apply D-2.9's verification
+  rule.
 - Changeset `.changeset/flowsafe-abandoned-start-reservations.md`:
   `"@proofoftech/flowsafe": minor` — "`beginIdempotentStart` accepts
   `{ signal }` and writes no claim after the signal fires
@@ -1146,15 +1473,17 @@ rebasing its own branch and `git push --force-with-lease`).
   `terminal` row; `isAbandonedReservation`), retention purges abandoned rows on
   the terminal window, and the drain inventory reports expired and abandoned
   unbound rows in the informational `abandoned-start-reservations` category
-  instead of `start-reservations`. No schema change; older versions read the
-  rows this version writes."
+  instead of `start-reservations`. Maintenance also settles a `started`
+  reservation bound to a run that is terminal or has no stored row, fifteen
+  minutes after its last update. No schema change; older versions read the
+  rows this version writes, though they treat an abandoned key as settled."
 - PR: `feat(flowsafe): abandon unbound start reservations their caller gave up on`.
 
 ### CP-F4: Legacy drain classifier (R2)
 
-- Package: `@proofoftech/flowsafe`. Risk lane: no (pure function and tests;
-  reviewer reads D-3.3). Parallel-safe: no (integration test needs CP-F1 and
-  CP-F3).
+- Package: `@proofoftech/flowsafe`. Risk lane: yes (it decides which rows a
+  migration drain may ignore). Parallel-safe: no (integration test needs
+  CP-F1 and CP-F3).
 - Files: new `do-runner/legacy-drain-classifier.ts` (SPDX header; type-only
   imports), new `do-runner/legacy-drain-classifier.test.ts`,
   `do-runner/index.ts`, `host-kit/maintenance-capability.ts` (re-export; keep
@@ -1162,22 +1491,28 @@ rebasing its own branch and `git push --force-with-lease`).
   the `host-kit/maintenance-capability` exports if one exists (locate with
   `git grep maintenance-capability packages/flowsafe/scripts`), docs
   `docs/do-runner-design.md` (a "Draining a 0.31.0 runner" section stating
-  D-3.2 and D-3.3 in user language).
-- Implements: D-3.1 to D-3.5. Signature:
+  D-3.2, D-3.3, D-3.6 and D-3.7 in user language).
+- Implements: D-3.1 to D-3.7. Signature:
   `classifyLegacyDrainRow(input: { sourceVersion: string; category: string;
   entry: { key: readonly string[]; detail: Readonly<Record<string, unknown>> };
-  now: number; liveRunIds?: ReadonlySet<string> }): { classification:
+  now: number; liveRuns?: { runIds: ReadonlySet<string>; coversEveryPrefix:
+  true } }): { classification:
   'expired-unprogressable' | 'blocking'; reason: string; key?: readonly
   string[] }`, plus `LEGACY_DRAIN_EXPIRY_MARGIN_MS` and
   `LEGACY_DRAIN_CLASSIFIER_SOURCE_VERSIONS = ['0.31.0']`.
 - Changeset `.changeset/flowsafe-legacy-drain-classifier.md`:
   `"@proofoftech/flowsafe": minor` — "Add `classifyLegacyDrainRow`, a pure
   classifier for rows of a Flowsafe 0.31.0 `/admin/inventory` response. It
-  marks an expired `pending` or `dispatched` remote step with no result, and
-  an old `started` start reservation whose run is not live, as
-  `expired-unprogressable`, and every other row as `blocking`. A drain proof
-  must classify every sweep, including the re-sweep after `migration-locked`;
-  after promotion this version's maintenance settles those rows."
+  marks as `expired-unprogressable` an expired `pending` or `dispatched`
+  remote step whose run is not live, a `failed` remote step settled as
+  `deadline-expired` or `terminal-not-success` (including rows a later
+  version settled before a rollback), and an old `started` start reservation
+  whose run is not live; every other row is `blocking`. The caller supplies
+  the live run ids of every deployment sharing the database. A drain proof
+  takes categories and classes from the deployed runner's index, treats only
+  `work` as blocking, and classifies every sweep, including the re-sweep after
+  `migration-locked`; after promotion this version's maintenance settles the
+  classified rows."
 - PR: `feat(flowsafe): classify unprogressable rows in 0.31.0 drain inventories`.
 
 ### CP-F5: Terminate during the first leg (R2, or R3 under D-R2)
@@ -1188,9 +1523,12 @@ rebasing its own branch and `git push --force-with-lease`).
 - Files: `approval-api/resource-ownership.ts` (`reservedOwner` on both
   stores, optional on the interface), `approval-api/actor-context.ts`
   (`canAccessReservedResource`), `host-kit/run-router.ts`,
-  `do-runner/durable-object.ts` (replay early 404), `do-runner/runtime.ts`
-  (`RunTerminalConflictError.reason`), `do-runner/do-error-response.ts`,
-  tests `durable-object.test.ts`, `run-router.test.ts`,
+  `do-runner/durable-object.ts` (replay early 404, pre-row
+  `frame.pendingTerminal`), `do-runner/runtime.ts`
+  (`RunTerminalConflictError.reason`, pre-row `active.pendingTerminal` in
+  `cancelActiveExecution` and `start`, `pendingTerminal` start option),
+  `do-runner/do-error-response.ts`, tests `durable-object.test.ts`,
+  `runtime.test.ts`, `run-router.test.ts`,
   `approval-api/resource-ownership.test.ts` (locate the store tests with
   `git grep -l reserveAll packages/flowsafe/src/approval-api`); docs
   `docs/do-runner-design.md` or `docs/approval-system.md` where terminate is
@@ -1199,7 +1537,8 @@ rebasing its own branch and `git push --force-with-lease`).
 - Changeset `.changeset/flowsafe-first-leg-terminate.md`:
   `"@proofoftech/flowsafe": minor` — "`POST /runs/:workflowId/:runId/terminate`
   cancels a run during its first leg when the caller is the run's reserved
-  owner. A run that ends before the cancellation applies answers 409 with
+  owner, including before the run's first stored row exists. A run that
+  ends before the cancellation applies answers 409 with
   reason code `RUN_TERMINAL_CONFLICT`; every `RunTerminalConflictError`
   response now carries that reason. A terminate replay for a run whose start
   is still live answers 404 at once instead of waiting for the leg. Custom
@@ -1213,9 +1552,14 @@ Steps from `docs/maintainer-guide.md` § Release flow, per release.
 
 ### R1: Breakwater 0.18.0
 
-1. Merge CP-B1 (with its changeset) into `dev` after CI and the risk review.
-2. The version workflow (`.github/workflows/version.yml`) opens or updates the
-   `Version Packages` pull request against `dev`.
+1. Enable the version workflow **before** merging (`gh workflow enable
+   version.yml -R ProofOfTechOrg/anchorage`): it triggers only on `push` to
+   `dev` and has no `workflow_dispatch`, so a merge pushed while it is
+   disabled produces no `Version Packages` pull request until the next push
+   to `dev`. Then merge CP-B1 (with its changeset) into `dev` after CI and
+   the risk review.
+2. The version workflow opens or updates the `Version Packages` pull request
+   against `dev`.
 3. Review the generated version (0.18.0) and changelog; merge it into `dev`.
 4. CI runs the full gate on the versioned `dev` commit; it must be green.
 5. Open the promotion pull request `dev` → `main`.
@@ -1232,26 +1576,69 @@ Steps from `docs/maintainer-guide.md` § Release flow, per release.
    first with `npm view @proofoftech/breakwater@0.17.1
    _npmUser.trustedPublisher --json` (prints the publisher for an OIDC
    publish; nothing for an `NPM_TOKEN` fallback).
-8. Merge to `main` (repository owner or a maintainer with merge rights).
+8. Enable the release and API documentation workflows before the merge
+   (`gh workflow enable release.yml -R ProofOfTechOrg/anchorage` and
+   `gh workflow enable pages.yml -R ProofOfTechOrg/anchorage`); both run on
+   the push to `main`, so a disabled one silently skips the publish or the
+   docs. Then merge to `main` (repository owner or a maintainer with merge
+   rights).
 9. `release.yml` publishes with provenance, tags `@proofoftech/breakwater@0.18.0`
    and creates the GitHub release.
 10. Confirm the npm tarball, the packed-consumer export smoke, release notes,
-    Pages API docs and the production showcase; run the `npm view … 0.18.0
-    _npmUser.trustedPublisher --json` check.
+    Pages API docs (from `pages.yml`) and the production showcase; run the
+    `npm view … 0.18.0 _npmUser.trustedPublisher --json` check.
 
 ### R2: Flowsafe 0.32.0
 
-Same ten steps, after R1's step 8. Step 1 merges CP-F1, CP-F2, CP-F3, CP-F4
-and CP-F5 (or CP-F1 to CP-F4 under D-R2's cut line). Step 6 confirms no
-pending changeset. Step 7 checks `@proofoftech/flowsafe`'s trusted publisher
-(`npm view @proofoftech/flowsafe@0.31.0 _npmUser.trustedPublisher --json`).
-`PUBLISH_PREREQUISITES` in `scripts/publish-ordered.mjs` publishes Breakwater
-before Flowsafe; with Breakwater already at 0.18.0 nothing new publishes for
-it. Release notes must state, for consumers: the new schema column and
-staging (ask 2), the new `abandoned` reservation state (an exhaustive switch
-over `START_RESERVATION_STATES` must handle it), the new inventory class
-`informational` and its categories, the new maintenance duties and their
-config keys, and that the classifier applies only to 0.31.0 inventories.
+Same ten steps, after R1's step 8 (the three workflows stay enabled from
+R1). Step 1 merges CP-F1, CP-F2, CP-F3, CP-F4 and CP-F5 (or CP-F1 to CP-F4
+under D-R2's cut line).
+
+Step 2 hold: `version.yml` opens or updates the `Version Packages` pull
+request as soon as the first R2 changeset lands on `dev`. Leave that pull
+request unmerged (do not approve or merge it, and do not enable auto-merge)
+until CP-F1, CP-F2, CP-F3 and CP-F4 have all merged, plus CP-F5 unless D-R2's
+cut line was taken. Merging it after CP-F1 alone would publish 0.32.0 with the
+settlement but without the classifier and the reservation fix, against the
+requester's grouping. Before merging it, check that its changelog lists one
+entry per merged R2 changeset.
+
+Step 6 confirms no pending changeset. Step 7 checks `@proofoftech/flowsafe`'s
+trusted publisher (`npm view @proofoftech/flowsafe@0.31.0
+_npmUser.trustedPublisher --json`). `PUBLISH_PREREQUISITES` in
+`scripts/publish-ordered.mjs` publishes Breakwater before Flowsafe; with
+Breakwater already at 0.18.0 nothing new publishes for it.
+
+Release notes (the changesets carry them; step 3 checks they say all of
+this, from D-2.1, D-1.4a, D-1.8, D-3.7 and D-R5):
+- No schema change, no new column, no new reservation state value. A
+  terminal reservation with an empty start token and no bound workflow or
+  prefix now means *abandoned*; `StartReservationReading` gains `abandoned`
+  and the contract exports `isAbandonedReservation`.
+- An unbound reservation idle for five minutes is expired: a same-key start
+  revives and claims it instead of answering pending or unresolvable.
+  Maintenance abandons expired unbound reservations and settles `started`
+  reservations bound to a terminal or missing run after fifteen minutes.
+- `beginIdempotentStart` takes `{ signal }`; `IdempotentStartAbortedError`
+  joins the start-reservation refusals.
+- Remote-step expiry settlement and its unusable-run rule; `recordResult` and
+  `consumePermit` refuse settled invocations; the run-close settlement and
+  the optional reader member `settleClosedRunInvocations`.
+- Inventory: the `informational` class, categories `expired-remote-steps`
+  and `abandoned-start-reservations`; `failed` remote steps settled as
+  `deadline-expired` or `terminal-not-success` no longer count as work.
+  Consumers read categories and classes from the deployed runner's index,
+  and only `work` blocks.
+- New maintenance duty `remoteStepExpiry` (`remoteStepExpiryTick`,
+  `maintenance.remoteStepExpiryIntervalMs`, `createRemoteStepExpirySweep`)
+  and the admin route `POST /admin/settle-unprogressable`.
+- `classifyLegacyDrainRow` applies only to 0.31.0 inventories and requires
+  the live runs of every deployment sharing the database.
+- First-leg terminate, the `RUN_TERMINAL_CONFLICT` reason on every
+  `RunTerminalConflictError`, and the optional `reservedOwner` store method.
+- Rollback to 0.31.0 (D-R5): tables open unchanged; a 0.31.0 drain counts
+  remote steps this version settled as work unless the consumer classifies
+  with `classifyLegacyDrainRow`; abandoned keys read as settled on 0.31.0.
 
 ## Owner rulings
 
