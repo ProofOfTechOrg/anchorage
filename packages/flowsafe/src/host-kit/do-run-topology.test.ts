@@ -8,6 +8,7 @@ import {
   InvalidMutationEpochError,
   MUTATION_EPOCH_HEADER,
   MutationEpochMismatchError,
+  RUN_REQUESTER_HEADER,
   type StartIdempotencyDatabase,
   StartIdempotencyStore,
 } from '../do-runner/index.js';
@@ -252,6 +253,25 @@ describe('createDoRunTopology', () => {
       initialState: { checkpoint: true },
       requestContext: { 'app.attribution': 'ordinary', nested: { value: 1 } },
     });
+  });
+
+  it('sends a run requester in the trusted start header', async () => {
+    const { topology, requests } = harness();
+    const runRequester = { id: 'human-1-李', kind: 'human' } as const;
+
+    await topology.start({
+      workflowId: 'workflow-1',
+      runId: 'run-1',
+      inputData: {},
+      principal: { id: 'operator-1', kind: 'human', role: 'operator' },
+      runRequester,
+    });
+
+    const { headers, body } = requests[0]?.init ?? {};
+    expect(
+      JSON.parse(new Headers(headers).get(RUN_REQUESTER_HEADER) ?? ''),
+    ).toEqual(runRequester);
+    expect(JSON.parse(body ?? '')).not.toHaveProperty('runRequester');
   });
 
   it('sends only exact trigger addressing for scheduled starts', async () => {
@@ -562,6 +582,16 @@ describe('protected replay workflow transport', () => {
     ).resolves.toEqual({ kind: 'result', execution, value });
   });
 
+  it('replays the persisted run requester', async () => {
+    const runRequester = { id: 'human-1', kind: 'human' };
+    const result = { ...value, runRequester };
+    const { topology } = topologyFor({ kind: 'result', execution, value: result });
+
+    await expect(
+      topology.persistedStart('workflow-1', 'run-1'),
+    ).resolves.toEqual({ kind: 'result', execution, value: result });
+  });
+
   it('replays an interrupted run with its envelope', async () => {
     // #given the persisted result of a run whose leg stopped mid-step
     const interrupted = {
@@ -672,6 +702,22 @@ describe('protected replay workflow transport', () => {
         kind: 'result',
         execution,
         value: { ...value, requestedBy: 'actor-1' },
+      },
+    ],
+    [
+      'invalid run requester kind',
+      {
+        kind: 'result',
+        execution,
+        value: { ...value, runRequester: { id: 'human-1', kind: 'agent' } },
+      },
+    ],
+    [
+      'invalid run requester id',
+      {
+        kind: 'result',
+        execution,
+        value: { ...value, runRequester: { id: '', kind: 'human' } },
       },
     ],
     [

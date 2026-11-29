@@ -65,6 +65,7 @@ import {
   lifecycleFromRequestContext,
   terminalCleanupFor,
 } from './run-lifecycle.js';
+import { decodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
   isDurableRunStatus,
   isTerminalRunStatus,
@@ -2582,6 +2583,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
 
     if (request.method === 'POST' && segments.length === 1) {
       const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+      const encodedRequester = request.headers.get(RUN_REQUESTER_HEADER);
+      const runRequester =
+        encodedRequester === null
+          ? undefined
+          : decodeRunRequester(encodedRequester);
+      if (encodedRequester !== null && runRequester === undefined)
+        throw new InvalidRunRequestError('runRequester is malformed');
       const body = await readJson<StartBody>(request);
       return this.#withOperationLock(async () => {
         if (
@@ -2756,6 +2764,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                     : {}),
                   requestedBy: principal.id,
                   requestedByKind: principal.kind,
+                  ...(runRequester === undefined || scheduleId !== undefined
+                    ? {}
+                    : { runRequester }),
                   attemptToken: recovery.token,
                   ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
                   startIdentity,
