@@ -3,12 +3,6 @@
 export const APPROVAL_ANSWERS_RESUME_KEY = 'flowsafe.approvalAnswers';
 export const SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY = 'flowsafe.answersSchema';
 
-export {
-  isQuestionAnswerResumeData,
-  QUESTION_ANSWER_RESUME_KEY,
-  type QuestionAnswerResumeData,
-  questionSuspendPayload,
-} from './questions.js';
 export type {
   SuspensionTimeoutEnvelope,
   SuspensionTimeoutResumeData,
