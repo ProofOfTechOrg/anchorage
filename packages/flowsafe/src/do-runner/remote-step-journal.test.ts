@@ -343,6 +343,76 @@ describe('remote step journal dispatch admission', () => {
     };
   }
 
+  it('settles open invocations of a closed workflow together and preserves retained results', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { workflowId, runId } = h.address;
+    const retained = await h.retainWorkflowResult();
+    h.setSummary({
+      ...h.summary({ query: 'pending' }),
+      suspendedAt: { execute: 600 },
+    });
+    const pending = await journal.registerWorkflow(h.address, 3_000, PRINCIPAL);
+    h.setSummary({
+      ...h.summary({ query: 'dispatched' }),
+      suspendedAt: { execute: 700 },
+    });
+    const dispatched = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const permit = await journal.issuePermit(dispatched.invocationId, 500);
+    await journal.consumePermit(permit);
+    const other = { ...h.address, runId: 'other-run' };
+    h.sqlite
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(other.workflowId, other.runId, '{"status":"suspended"}');
+    h.setSummary({ ...h.summary({ query: 'other' }), runId: other.runId });
+    const otherInvocation = await journal.registerWorkflow(
+      other,
+      3_000,
+      PRINCIPAL,
+    );
+    const retainedResult = await journal.readRetainedResult(
+      retained.invocationId,
+    );
+    expect(retainedResult).toMatchObject({ resultJson: '{"answer":42}' });
+
+    h.sqlite
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE run_id = ?',
+      )
+      .run('{"status":"success"}', runId);
+    await h.fence.transition({ expected: 'open', next: 'draining' });
+    h.setWorkflowNow(2_000);
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 2 },
+    );
+    expect(await journal.getWorkflow(pending.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(await journal.getWorkflow(dispatched.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'deadline-expired',
+      permitGeneration: 1,
+      permitConsumedAt: 1_000,
+    });
+    expect(await journal.getWorkflow(retained.invocationId)).toMatchObject({
+      status: 'result-retained',
+    });
+    expect(await journal.readRetainedResult(retained.invocationId)).toEqual(
+      retainedResult,
+    );
+    expect(await journal.getWorkflow(otherInvocation.invocationId)).toEqual(
+      otherInvocation,
+    );
+    expect(await journal.settleClosedRunInvocations(workflowId, runId)).toEqual(
+      { settled: 0 },
+    );
+  });
+
   it.each([
     'pending',
     'unconsumed',

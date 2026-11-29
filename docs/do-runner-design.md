@@ -344,6 +344,8 @@ Ordinary `/resume` refuses the reserved envelope. A successful private resume re
 
 The resume lease permits one engine admission. If a process stops after admission without a matching persisted outcome witness, the invocation stays `resuming` and remains in drain inventory. Neither an expired lease, a fresh isolate nor an unchanged suspension authorizes replay. The private route returns an error for this unresolved state. General automatic Mastra continuation recovery is unsupported.
 
+When the Durable Object terminates a workflow run or times it out, it calls the reader’s optional `settleClosedRunInvocations` hook. The journal settles open invocations without a retained result as `deadline-expired` at or after their invocation deadline and `terminal-not-success` before it. If the hook fails, the run still closes and the `remoteStepExpiry` maintenance duty can settle the remaining invocations once their deadlines elapse.
+
 ### Snapshot provenance
 
 Flowsafe stores trusted run provenance under reserved request-context keys in the same authoritative snapshot as the workflow state. Provenance records the initiating actor, a per-leg attempt token, and a monotonic ordinal per run and step:

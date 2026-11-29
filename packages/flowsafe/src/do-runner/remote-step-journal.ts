@@ -375,7 +375,8 @@ export type WorkflowRemoteStepContinuationReader = Pick<
   | 'readRetainedResult'
   | 'claimWorkflowResume'
   | 'settleWorkflowAfterResume'
->;
+> &
+  Partial<Pick<RemoteStepJournal, 'settleClosedRunInvocations'>>;
 
 export interface RemoteStepNotificationOperation {
   invocationId: string;
@@ -1932,6 +1933,39 @@ export class RemoteStepJournal {
       statePredicate: "f.state IN ('open', 'draining')",
     });
     return { predicate, values, observed: observed.reading };
+  }
+
+  async settleClosedRunInvocations(
+    workflowId: string,
+    runId: string,
+  ): Promise<{ settled: number }> {
+    const now = this.#now();
+    const bindings = [
+      now,
+      this.#deploymentId,
+      this.#tablePrefix,
+      workflowId,
+      runId,
+      workflowId,
+      runId,
+      ...RUN_TERMINAL_STATUSES,
+    ];
+    const gate = await this.#settlementAdmission(bindings.length);
+    const { results } = await this.#db
+      .prepare(`UPDATE ${REMOTE_STEP_TABLE}
+        SET status = 'failed',
+            settlement_outcome = CASE WHEN deadline_at <= ?1 THEN 'deadline-expired' ELSE 'terminal-not-success' END,
+            settled_at = ?1, write_revision = write_revision + 1, write_generation = write_generation + 1
+        WHERE deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
+          AND status IN ('pending', 'dispatched') AND result_json IS NULL AND operation_state IS NULL
+          AND EXISTS (
+            SELECT 1 FROM "${this.#tablePrefix}mastra_workflow_snapshot"
+            WHERE workflow_name = ? AND run_id = ? AND (${TERMINAL_SNAPSHOT_SQL}))
+          AND ${gate.predicate}
+        RETURNING invocation_id, settlement_outcome`)
+      .bind(...bindings, ...gate.values)
+      .all();
+    return { settled: results.length };
   }
 
   async settleExpiredInvocation(

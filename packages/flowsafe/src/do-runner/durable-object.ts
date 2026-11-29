@@ -717,6 +717,26 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     );
   }
 
+  async #settleClosedRunInvocationsBestEffort(
+    workflowId: string,
+    runId: string,
+  ): Promise<void> {
+    try {
+      const reader =
+        this.#workflowRemoteReader ??
+        (await this.workflowRemoteSteps(this.env, this.#ensureRuntime()));
+      await reader?.settleClosedRunInvocations?.(workflowId, runId);
+    } catch {
+      console.error(
+        JSON.stringify({
+          type: 'remote-step-run-close-settlement-error',
+          workflowId,
+          runId,
+        }),
+      );
+    }
+  }
+
   async #completeTerminalEffects(
     runtime: RunnerRuntime,
     workflowId: string,
@@ -3179,6 +3199,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner ?? principal,
           result,
         );
+        await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
         await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,
@@ -3243,6 +3264,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           // already settled or CAS-stale, taken after #loadSnapshot succeeded
           // on the same store — so it is an ordinary re-derivation, not a
           // conclusion drawn from a read that might not have reached storage.
+          await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
           await this.#reconcileSuspensionDeadlinesBestEffort(
             workflowId,
             runId,
@@ -3257,6 +3279,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner ?? principal,
           result,
         );
+        await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
         await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,

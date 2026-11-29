@@ -68,6 +68,7 @@ import {
   WORKFLOW_REMOTE_STEP_MARKER,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
 } from './remote-step-journal.js';
+import { lifecycleFromRequestContext } from './run-lifecycle.js';
 import {
   type RequestContextProvider,
   type RunnerRuntime,
@@ -428,7 +429,13 @@ class TestRunner extends DurableObjectRunner<TestEnv> {
   }
 }
 
-async function workflowRemoteFixture() {
+async function workflowRemoteFixture({
+  retainResult = true,
+  deadlineMs,
+}: {
+  retainResult?: boolean;
+  deadlineMs?: number;
+} = {}) {
   const env = makeProductionEnv();
   const fence = env.fence;
   if (!fence) throw new Error('execution fence unavailable');
@@ -501,12 +508,19 @@ async function workflowRemoteFixture() {
         throw new Error('agent completion unavailable');
       },
       verifyWorkflowCompletion: async () => undefined,
+      now: () => Date.now(),
     });
+  const journal = buildJournal(app.runtime);
+  const settleClosedRunInvocations = vi.spyOn(
+    journal,
+    'settleClosedRunInvocations',
+  );
   class RemoteRunner extends TestRunner {
     protected async workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
-      const journal = buildJournal(runtime);
-      await journal.initialize();
-      return journal;
+      const reader = buildJournal(runtime);
+      await reader.initialize();
+      reader.settleClosedRunInvocations = settleClosedRunInvocations;
+      return reader;
     }
   }
   const storage = durableKeyValueStorageFixture().state.storage;
@@ -516,10 +530,14 @@ async function workflowRemoteFixture() {
   } as unknown as DurableObjectState;
   const runner = new RemoteRunner(state, env);
   const started = await runner.fetch(
-    post('/runs', { workflowId: 'remote', runId: 'remote-run', inputData: {} }),
+    post('/runs', {
+      workflowId: 'remote',
+      runId: 'remote-run',
+      inputData: {},
+      deadlineMs,
+    }),
   );
   expect(started.status).toBe(200);
-  const journal = buildJournal(app.runtime);
   await journal.initialize();
   const invocation = await journal.registerWorkflow(
     {
@@ -535,21 +553,143 @@ async function workflowRemoteFixture() {
   const permit = await journal.issuePermit(invocation.invocationId, 30_000);
   const consumed = await journal.consumePermit(permit);
   if (consumed.kind !== 'accepted') throw new Error('permit was not won');
-  await journal.recordResult(
-    invocation.invocationId,
-    consumed.rawPermit,
-    '{"answer":42}',
-    '{"complete":true}',
-  );
+  if (retainResult) {
+    await journal.recordResult(
+      invocation.invocationId,
+      consumed.rawPermit,
+      '{"answer":42}',
+      '{"complete":true}',
+    );
+  }
   return {
     runner,
     journal,
     invocation,
     env,
+    settleClosedRunInvocations,
     effects: () => effects,
     reopen: () => new RemoteRunner(state, env),
   };
 }
+
+async function workflowRemoteDeadline(
+  h: Awaited<ReturnType<typeof workflowRemoteFixture>>,
+) {
+  const state = await h.env.runtime?.authoritativeStartState(
+    'remote',
+    'remote-run',
+  );
+  const lifecycle = lifecycleFromRequestContext(state?.snapshot.requestContext);
+  if (lifecycle?.deadlineAt === undefined)
+    throw new Error('deadline lifecycle missing');
+  const { deadlineAt, revision } = lifecycle;
+  const request = (expectedRevision = revision) =>
+    post(
+      '/runs/remote/remote-run/deadline',
+      { expectedRevision, expectedDeadlineAt: deadlineAt },
+      {
+        kind: 'system',
+        id: 'maintenance',
+        purpose: 'run-deadline-maintenance',
+      },
+    );
+  return { deadlineAt, revision, request };
+}
+
+describe('workflow remote step settlement on run close', () => {
+  it('settles an open invocation when its run is terminated before the deadline', async () => {
+    const h = await workflowRemoteFixture({ retainResult: false });
+
+    const response = await h.runner.fetch(
+      post('/runs/remote/remote-run/terminate', {}),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'cancelled' });
+    expect(h.settleClosedRunInvocations).toHaveBeenCalledWith(
+      'remote',
+      'remote-run',
+    );
+    expect(
+      await h.journal.getWorkflow(h.invocation.invocationId),
+    ).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+  });
+
+  it('settles an expired invocation when the deadline closes its run', async () => {
+    const h = await workflowRemoteFixture({
+      retainResult: false,
+      deadlineMs: 30_000,
+    });
+    const deadline = await workflowRemoteDeadline(h);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(deadline.deadlineAt);
+    try {
+      const stale = await h.runner.fetch(
+        deadline.request(deadline.revision + 1),
+      );
+      expect(stale.status).toBe(200);
+      expect(await stale.json()).toMatchObject({ status: 'suspended' });
+      expect(
+        await h.journal.getWorkflow(h.invocation.invocationId),
+      ).toMatchObject({
+        status: 'dispatched',
+      });
+
+      const response = await h.runner.fetch(deadline.request());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: 'timed_out' });
+      expect(
+        await h.journal.getWorkflow(h.invocation.invocationId),
+      ).toMatchObject({
+        status: 'failed',
+        settlementOutcome: 'deadline-expired',
+      });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('returns success when settlement throws and retries it on a deadline replay', async () => {
+    const h = await workflowRemoteFixture({
+      retainResult: false,
+      deadlineMs: 30_000,
+    });
+    const deadline = await workflowRemoteDeadline(h);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(deadline.deadlineAt);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+    try {
+      const response = await h.runner.fetch(deadline.request());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ status: 'timed_out' });
+      expect(
+        await h.journal.getWorkflow(h.invocation.invocationId),
+      ).toMatchObject({
+        status: 'dispatched',
+      });
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('remote-step-run-close-settlement-error'),
+      );
+
+      const replay = await h.reopen().fetch(deadline.request());
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({ status: 'timed_out' });
+      expect(
+        await h.journal.getWorkflow(h.invocation.invocationId),
+      ).toMatchObject({
+        status: 'failed',
+        settlementOutcome: 'deadline-expired',
+      });
+    } finally {
+      log.mockRestore();
+      now.mockRestore();
+    }
+  });
+});
 
 describe('workflow remote result continuation', () => {
   it('applies retained bytes once and returns its receipt after terminal ownership cleanup', async () => {
