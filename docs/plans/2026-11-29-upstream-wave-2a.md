@@ -29,7 +29,8 @@ below repeats this rule.
 | --- | --- |
 | Integration branch | `dev` (feature and fix pull requests target it; `main` is the release branch) |
 | Base SHA | `58e3e500a3c2e3686c61300bf71326430ab6685e` (`origin/dev`, fetched 2026-11-29) |
-| Published versions the asks are against | `@proofoftech/flowsafe@0.31.0` (latest tag), `@proofoftech/breakwater@0.18.0`. Flowsafe 0.32.0 (wave 1) is in release: `Version Packages` pull request #147 is open against `dev`, and wave 1's classifier pull request #148 is open. `packages/flowsafe/package.json` on `dev` still reads `0.31.0`; `.changeset/` holds four pending wave 1 Flowsafe changesets. |
+| Published versions the asks are against | `@proofoftech/flowsafe@0.31.0` (latest tag), `@proofoftech/breakwater@0.18.0`. Flowsafe 0.32.0 (wave 1) is in release: `Version Packages` pull request #147 is open against `dev`. `packages/flowsafe/package.json` on `dev` still reads `0.31.0`. |
+| Refreshed after the design review | `origin/dev` is `a5b2f891fce626bee08a55090ec7108af58d1638`: wave 1's classifier pull request #148 has merged, and `.changeset/` holds five pending wave 1 Flowsafe changesets, all carried by #147. Since the base SHA only `do-runner/index.ts`, `inventory.ts`, `legacy-drain-classifier.ts`, `start-idempotency.ts`, `start-reservation-contract.ts` and `host-kit/maintenance-capability.ts` changed under `packages/flowsafe/src`; no schedule, run-router, approval-bridge, approval-service or runtime anchor of this plan moved. The `start-reservation-contract.ts:211-225` reference may have shifted by a few lines. Rollback statements are made against 0.31.0, the version the consumer runs (D-REV-9). |
 | Already on `dev` | Nothing for any ask. `git grep` on `origin/dev` finds no host-supplied requester, no `at`/one-off schedule, no admission hook, no overlap/catch-up/jitter/preview. Every ask is planned in full. |
 | Mastra | `@mastra/core` 1.73.0 (exact pin). `Schedule`, `ScheduleTrigger`, `ScheduleStatus` (`'active' \| 'paused'`), `ScheduleUpdate`, `toScheduleView` and `computeNextFireAt` are Mastra's; `computeNextFireAt` wraps `croner` 10.0.1 (`new Cron(cron, { timezone }).nextRun(after)`). |
 | Line numbers | As of the base SHA. Writers re-confirm each anchor in their worktree before editing. |
@@ -44,22 +45,25 @@ Environment quirks (unchanged from wave 1):
   `spdx.test.ts` enforces it.
 - The briefs quote `dist/*.js` line numbers from the 0.31.0 tarball; the
   source anchors below supersede them.
-- The briefs also ask for a matching release of a consumer-owned fleet
-  package. That package's source is not in this repository; its release is
-  the consumer's own step after repinning and is out of scope here.
 
 ## Releases
 
 | Release | Package and bump | Checkpoints | Why grouped this way |
 | --- | --- | --- | --- |
-| R1 | `@proofoftech/flowsafe` 0.32.0 → 0.33.0 | CP-R1a, CP-R1b | Ask 1 is an authorization fix in the run-start and approval path, touches no schedule file, and is two checkpoints of about two hours each. The consumer keeps a compensating check in its own run index until it ships, so it should not wait for the scheduler work. |
-| R2 | `@proofoftech/flowsafe` 0.33.0 → 0.34.0 | CP-S1 to CP-S6 | Asks 2 and 3 both change the fire path in `schedules/tick.ts`, the schedule row in `schedules/schedules-d1.ts` and the router in `schedules/router.ts`. Ask 2's brief requires that a fire pass "one ordered chain of checks" across both asks, so they are designed and released together: one schema extension, one chain (D-S1), one release note about new columns. |
+| R1 | `@proofoftech/flowsafe`, next minor at versioning time (D-REV-13) | CP-R1a, CP-R1c, CP-R1b | Ask 1 is an authorization fix in the run-start and approval path, touches no schedule file, and is three checkpoints of about two hours each (CP-R1c added by D-REV-1). The consumer keeps a compensating check in its own run index until it ships, so it should not wait for the scheduler work. |
+| R2 | `@proofoftech/flowsafe`, next minor at versioning time (D-REV-13) | CP-S1 to CP-S6 | Asks 2 and 3 both change the fire path in `schedules/tick.ts`, the schedule row in `schedules/schedules-d1.ts` and the router in `schedules/router.ts`. Ask 2's brief requires that a fire pass "one ordered chain of checks" across both asks, so they are designed and released together: one schema extension, one chain (D-S1), one release note about new columns. |
 
 Merge order. No wave 2a checkpoint merges into `dev` until the 0.32.0
 `Version Packages` pull request (#147) has merged, so no wave 2a changeset is
 folded into 0.32.0. If R1 and R2 are both ready at the same time they may be
 versioned together as 0.33.0 (decision D-R1); otherwise R1 is versioned and
 promoted first.
+
+Superseded by [D-REV-6](#design-review-revisions-binding) for merge order:
+no wave 2a pull request merges until 0.32.0 is promoted to `main` and
+published; R2 pull requests stay open and CI-green until R1 is promoted.
+Superseded in turn by D-REV-13: R1 waits for wave 3's first release to be
+promoted, R2 for R1, and W3-F5 merges into R2 after CP-S6.
 
 ## Evidence and edit anchors
 
@@ -229,6 +233,231 @@ and has no overlap, catch-up, jitter or preview policy.
 
 ## Decisions
 
+### Design review revisions (binding)
+
+A design review of this plan (2026-11-29) raised ten SHOULD and eleven
+COULD findings; the requesting session decided each. The decisions below
+are binding. Where they conflict with an earlier decision, before → after,
+test row or checkpoint text, these win, and the earlier text carries a
+"Superseded by D-REV-n" line. The test map, Public API and checkpoints are
+already rewritten to match.
+
+- **D-REV-1. The host requester is added to the approval, never substituted
+  (supersedes D-1.2, D-1.4 and B/A-2).** Approvals keep today's `requestedBy`
+  and `requestedByKind` exactly (the starter, or the decider who resumed the
+  run). A run started with a `runRequester` files every approval with a
+  second immutable field `onBehalfOf` (a human principal id; D1 column
+  `on_behalf_of TEXT`, added in `approval-api/d1-store.ts`'s existing
+  `ALTER TABLE … ADD COLUMN` loop at `:517`, and the same field in the
+  in-memory store, `ApprovalRecord` and the trusted create input). `decide`
+  refuses a human decider whose id equals `requestedBy` (today's check,
+  unchanged, kind `human` or absent) **or** equals `onBehalfOf`, with the
+  same separation-of-duties error and the same `allowSelfDecision`
+  exemption. `runRequester.kind` must be `human` (the only kind a decider
+  has), so a `service` or `agent` value can never appear and the
+  self-decision check can never turn off: the existing check on
+  `requestedBy` runs as before for every run. The HTTP create route refuses
+  `onBehalfOf` like the other attribution fields. Reasons: substitution let
+  an admin starter decide their own run (today refused, and pinned by
+  `deploy/worker.e2e.test.ts`), turned the check off for non-human kinds,
+  and dropped the decider attribution that bars a rejecting reviewer.
+- **D-REV-1a. The cross-gate check also counts rejections.** The check in
+  `service.ts:572-633` reads the run's complete approved history today; it
+  also reads the run's complete rejected history through the same
+  drain-all-pages helper, with the same causal anchor (`priorAt <= gateAt`)
+  and the same fail-closed `NaN` rule, and bars a decider who decided an
+  earlier gate either way. A system supersede rejection never matches,
+  because its `decidedBy` is never a human decider's id. Reason: the
+  session's decision; with D-REV-1 the rejecting reviewer is already refused
+  at a re-filed gate whose `requestedBy` is them, and this makes the bar hold
+  whatever the attribution path (a timeout resume between gates, for
+  example). This reverses the code comment's "approved-only" scope
+  (`service.ts:589-594`), so the writer rewrites that comment, and the
+  changeset states the behavior change for every run: a reviewer who
+  rejected an earlier gate of a run cannot decide a later gate of it without
+  the exemption.
+- **D-REV-1b. One attribution seam (COULD 11).** `queueApprovalForSuspension`
+  itself sets `onBehalfOf: summary.runRequester?.id` on every record it
+  files, so every path that reaches it inherits the field:
+  `run-router.ts:577-583` (first filing), `:559-561` (keyed replay), the
+  status-route reconcile at `run-router.ts:675`,
+  `reconcileApprovalsForSummaryAndEndedSuspension` (`approval-bridge.ts:414`),
+  `flowsafe-worker.ts:717`, `resumeRunWithRequeue`,
+  `reconcileApprovalsForSummary` and `reconcileApprovalsOnStatus`. No call
+  site passes it. The `approvalRequesterFor` helper of B/A-2 is dropped.
+- **D-REV-1c. Resolver errors (COULD 15; supersedes D-1.4's `400`).** A
+  resolver result that fails validation (kind other than `human`, invalid
+  id) is a host bug: the start answers `500` with reason
+  `run-requester-invalid` and logs `run-requester-invalid`; a resolver that
+  throws answers `503`. The docs state that the request body has already
+  been read when the resolver runs (it receives the parsed target, not the
+  stream) and that a resolver returning a requester for an actor outside
+  `runRequesterRoles` turns that actor's every start into `403`.
+- **D-REV-2. A held fire passes the target preflight and the admission hook
+  (supersedes the held-claim sentence of D-S7).** When a held fire's previous
+  run has ended, the tick runs chain steps 3 (preflight) and 6 (admission)
+  for it exactly as for a fresh fire before the held claim. A preflight
+  refusal keeps today's post-claim outcome (held claim, then `failed`). An
+  admission refusal of a held fire, deliberate or `admission-unavailable`,
+  is one `skipScheduleFire` write that clears `heldFireAt`
+  (`AND heldFireAt = ?` CAS) and records a `skipped` trigger for the held
+  scheduled time; `pause: true` also pauses the row; a hook-chosen `retryAt`
+  on a held fire is ignored (the held time is dropped, not retried), because
+  the row's own next occurrence is already armed.
+- **D-REV-3. One-off schedules ignore overlap (supersedes D-S4's "`overlapPolicy`
+  is allowed").** A row with `at` refuses a stored `overlapPolicy` other than
+  `allow` (`400` `overlap-policy-not-applicable`), and `defaultOverlapPolicy`
+  (D-REV-10) does not apply to it. A one-off therefore has no hold and no
+  overlap skip, and its single claim always carries `complete: true`; it can
+  never fire twice.
+- **D-REV-4. "Active" means defined and not terminal (supersedes D-S7's
+  allowlist).** A previous run is active when the status lookup returns a
+  summary and `!isTerminalRunStatus(summary.status)`
+  (`do-runner/run-terminal-state.ts:54`). A summary without a status, an
+  unknown status, a `deferred` previous trigger, a lookup that throws, and a
+  lookup that exceeds its deadline (D-REV-7) all count as active (fail
+  closed). `undefined` (no such run) is not active. Reason: Flowsafe's
+  `RunStatus` includes `waiting_callback`, `waiting_signal` and `retry_wait`,
+  which the allowlist counted as ended.
+- **D-REV-5. A failed hook is a refusal; only hook-chosen retries are bounded
+  (supersedes D-S6's unavailable path).** A hook that throws, exceeds its
+  deadline or returns a malformed value refuses the fire with reason
+  `admission-unavailable`, recorded the same way as a deliberate refusal (one
+  `skipped` trigger, one audit event, no start, no run cap). Effects: a cron
+  row advances to its successor and stays `active` (the occurrence is lost,
+  the schedule keeps running); `admissionRefusals` is untouched. A one-off
+  row stays `active` and due at the pass time plus 60 000 ms after each
+  unavailable result (in B/A-S1 and the test map, `at + 60000` means the
+  tick's pass time, not the row's `at`),
+  with no retry limit, so it fires once the hook answers and is retired only
+  by an admission or a deliberate refusal; each unavailable attempt writes
+  one `skipped` trigger, which the trigger TTL purge bounds. No outage pauses
+  any row. The retry limit (`SCHEDULE_ADMISSION_MAX_RETRIES`, 10 consecutive)
+  and its pause apply only to a hook-returned `retryAt`.
+- **D-REV-6. Release staging (supersedes the merge order under Releases, D-R1
+  and Release section R1 step 1).** No wave 2a pull request merges into `dev`
+  until 0.32.0 has been promoted to `main` and published, because release
+  flow step 6 refuses a promotion carrying a pending changeset. R1's three pull
+  requests then merge, R1 is versioned and promoted. R2's six pull requests
+  target `dev` and stay open and CI-green until R1's promotion has merged to
+  `main`; they are stacked (CP-S2's branch starts from CP-S1's branch, and so
+  on per the order below), each rebased on `dev` as its predecessor merges.
+  After R1 is promoted, the six merge back to back in checkpoint order, and
+  R2's `Version Packages` pull request is merged only after the sixth. An
+  integration branch was rejected because CI (`ci.yml`) runs only on pull
+  requests to `main` and `dev`, so integration-branch pull requests would get
+  no verification. (Superseded by D-REV-13: the joint version below is withdrawn and R1 waits for wave 3's first release.) D-R1's joint 0.33.0 applies only when all nine pull
+  requests are green before R1's `Version Packages` pull request is merged;
+  they then merge together and version together.
+- **D-REV-7. A pass has a deadline (supersedes D-S6's per-call bound as the
+  only bound).** New tick options: `passBudgetMs` (default 30 000) and
+  `statusTimeoutMs` (default 5 000) beside `admitTimeoutMs` (default 5 000).
+  Each hook call's deadline is `min(admitTimeoutMs, remaining pass budget)`;
+  each overlap status read has `statusTimeoutMs` (bounded the same way).
+  After the first `admission-unavailable` in a pass, later fires in that pass
+  are refused `admission-unavailable` without calling the hook. When the
+  budget is spent, the remaining due schedules are left untouched (they stay
+  due; nothing is claimed or recorded) and the pass logs
+  `schedule-tick-pass-budget-spent` with the count left. What binds the
+  number: one pass runs inside the host's maintenance alarm, which must end
+  well before the next alarm and the invocation's wall-time limit; 30 s
+  leaves room for the default 100-row page of claims and starts. Deferred
+  reconciliation runs before the due fires and is not cut short.
+- **D-REV-8. `at` is an absolute instant only (supersedes D-S4's local
+  form and the croner DST fallback in Remaining).** `at` is epoch
+  milliseconds (safe integer) or an ISO 8601 string that ends in `Z` or an
+  explicit numeric offset (`+hh:mm` / `-hh:mm`), parsed with `Date.parse`;
+  anything else, including a local date-time with or without `timezone`, is
+  refused `400` `at-offset-required`. `timezone` beside `at` is refused `400`
+  `timezone-not-applicable`. Flowsafe performs no time-zone conversion for
+  one-offs; a host resolves local times itself. Accepting a local time with
+  a zone name is out of scope, reserved to the repository owner's direction.
+  Cron schedules keep their existing zone handling unchanged.
+- **D-REV-9. Rollback facts (supersedes D-1.6 and the R2 rollback note).**
+  The 0.31.0 and 0.32.0 provenance decoders (`decodeProgressRunProvenance`,
+  `decodeInitialRunProvenance`, `runProvenance`) destructure known keys and
+  drop the rest, and the resume rebuild spreads the decoded object
+  (`runtime.ts:3726`). So after a downgrade, the first resume of a run
+  started with a requester erases `runRequester` permanently: later gates of
+  that run carry no `onBehalfOf`, even after re-upgrading, and fall back to
+  today's attribution. An older approval store ignores `on_behalf_of`, so an
+  older `decide` does not refuse the on-behalf human. Schedule rows: 0.31.0
+  reads rows with the new columns without error (`mutationScheduleRow` and
+  `rowToSchedule` ignore unknown columns); it drops held fires; a one-off
+  that already fired stays `paused`; an `active` one-off that has not fired
+  has `cron = ''`, fails `invalid-cron`, takes one `limit` slot and emits one
+  `failed` audit event every pass until it is deleted or re-timed. A held
+  fire left in `heldFireAt` across a downgrade and re-upgrade fires when the
+  re-upgraded tick next sees its previous run ended, possibly days late: no
+  catch-up window applies to a held fire. (COULD 18: stated, not expired; an
+  age limit on held fires would also drop the held fire of a legitimately
+  long previous run, which `queue_one` exists to keep.) All of this is
+  stated against 0.31.0, the version the consumer runs, in the changesets.
+- **D-REV-10. Host-level default overlap policy (amends D-S7).**
+  `ScheduleTickOptions.defaultOverlapPolicy` and
+  `ScheduleRouterOptions.defaultOverlapPolicy` (`'allow' | 'skip' |
+  'queue_one'`, absent means `allow`) apply to every cron schedule with a
+  workflow or threadless agent target and no stored `overlapPolicy`. The
+  router uses it for views and preview (the effective value); the tick uses
+  it for the fire. A host that sets it on both gets `skip` for its existing
+  schedules without changing other hosts; a host that sets neither keeps
+  today's behavior. The R2 release notes say so.
+- **D-REV-11. COULD dispositions.**
+  - 12 (taken): the docs and the `admit` TSDoc state that the hook runs
+    before the claim, may be called for a `dispatchId` that never exists (a
+    lost claim, two concurrent passes), and must be side-effect free or
+    idempotent per `(scheduleId, scheduledFireAt)`.
+  - 13 (taken; supersedes B/A-S4): `listDueSchedules` stays today's query
+    for due rows; held rows come from a second query `WHERE status =
+    'active' AND deletionRequestedAt IS NULL AND heldFireAt IS NOT NULL ORDER
+    BY heldFireAt ASC LIMIT ?` with the page's remaining slots, after the due
+    rows, over a new index `(status, heldFireAt)`. Held rows can no longer
+    take slots from due rows.
+  - 14 (taken): Public API now lists the breaking items with their callouts.
+  - 16 (taken; amends D-S3): only an `update` of a completed row (with
+    `completedAt`) that sets a new `at` or `cron` reactivates it; a timing
+    update of a user-paused row leaves it `paused`, as today.
+  - 17 (taken; amends B/A-S5): a one-off claim writes `nextFireAt = at`
+    (unchanged), `status = 'paused'`, `completedAt = actualFireAt`, so a
+    store that ignored `complete` would still leave no due row.
+  - 18 (taken): D-REV-9.
+  - 19 (taken; amends B/A-S2): invariant — no trigger write other than
+    `recordTrigger` names the `scheduleOrigin` key; the deferred-trigger
+    `json_patch` (`#updateDeferredTriggerStatement`) and the `json_set`
+    dispatch-state updates leave it untouched by construction. CP-S1 adds a
+    test that runs `touchDeferredTrigger`, `failDeferredTrigger` and
+    `beginAgentScheduleDispatch` over a claimed trigger and asserts
+    `scheduleOrigin` is unchanged.
+  - 20 (Remaining): the brief-parity differences go in the reply to the
+    requester.
+  - 21 (taken): fixture id `human-1`; the Baseline line about a consumer-side package is removed; the
+    Baseline is refreshed; CP-S3 and CP-S5 both edit `schedules/index.ts`
+    and expect a small rebase.
+
+- **D-REV-12. The public summary projection carries `runRequester`.** The
+  keyed-replay path reads the persisted start through `publicRunSummary`
+  (`host-kit/do-response.ts:232`), whose field allowlist drops unknown keys;
+  without `'runRequester'` in it, a replay's reconcile would file the
+  approval without `onBehalfOf`. CP-R1a adds and validates the field there;
+  `agent-host/thread-topology.ts`, the other caller, is safe as-is (thread
+  summaries carry no `runRequester`). Wave 2b's restart leg and child-run
+  start will carry `runRequester` to the runs they create; wave 2b's plan
+  owns that change.
+- **D-REV-13. Release train (session decision, binding on the three
+  Anchorage plans; supersedes the version numbers and merge gates in this
+  plan, including D-R1 and D-REV-6's first gate).** One `Version Packages`
+  pull request is open at a time: a release's pull requests merge into
+  `dev` only after the previous release has been promoted to `main`.
+  Writers work in parallel on branches kept CI-green and rebase when their
+  release opens. Order: Flowsafe 0.32.0 (now) → wave 3's first release
+  (Flowsafe fixes and Breakwater B1–B4, B6) → this plan's R1 (run requester)
+  → this plan's R2 (schedules; wave 3's W3-F5 rides it, merged after CP-S6)
+  → wave 2b R1 → R2 → R3. Each release takes the next minor version at
+  versioning time; this plan names no fixed version. R1's merge gate is wave
+  3's first release promoted to `main`, not only 0.32.0. D-R1's joint
+  version of R1 and R2 is withdrawn (it would hold two releases in one
+  `Version Packages` pull request out of train order).
+
 ### Releases
 
 - **D-R1.** Two releases (table above). If CP-R1a, CP-R1b and the R2 checkpoints are
@@ -237,6 +466,8 @@ and has no overlap, catch-up, jitter or preview policy.
   for the consumer, nothing lost. Rejected: one release for all three asks
   regardless of timing, because it would hold an authorization fix behind six
   scheduler checkpoints.
+
+Superseded by [D-REV-6](#design-review-revisions-binding) for when R1 and R2 merge, and by D-REV-13, which withdraws the joint version and the fixed version numbers.
 
 ### Ask 1 (run requester)
 
@@ -262,6 +493,7 @@ and has no overlap, catch-up, jitter or preview policy.
   to the decider who resumed the run) still applies to runs without
   `runRequester`. The run's own `requestedBy` still moves to the decider on
   resume as today; only approval attribution reads `runRequester`.
+  Superseded by [D-REV-1](#design-review-revisions-binding) and D-REV-1b: approvals keep `requestedBy` and gain `onBehalfOf`; the helper is dropped.
 - **D-1.3. Trust boundary: a router option, a refused body field, an internal
   header.** `createRunRouter` gains `resolveRunRequester?: (context:
   ActorContext, request: Request, target: { workflowId: string }) =>
@@ -285,6 +517,7 @@ and has no overlap, catch-up, jitter or preview policy.
   contract check, `run-requester-invalid`); `id` passes
   `isExecutionPrincipalId`. A host uses kind `human` and the same id its
   reviewers authenticate with, which is what the decider comparison reads.
+  Superseded by D-REV-1 (kind `human` only) and D-REV-1c (invalid result answers `500`).
 - **D-1.5. Replays and schedules.** An idempotent replay returns the original
   run's summary, so the original `runRequester` stands even if the replay
   resolves a different one (no refusal: replays are body-insensitive today).
@@ -298,6 +531,8 @@ and has no overlap, catch-up, jitter or preview policy.
   refuses unknown provenance keys, the changeset states that runs started
   with a requester are unreadable after a downgrade; otherwise it states that
   a downgrade ignores the field and files later approvals as the operator.
+  Superseded by D-REV-9 (settled: older decoders drop the field, and one
+  resume under them erases it permanently; stated against 0.31.0).
 
 ### Asks 2 and 3 (schedules)
 
@@ -325,6 +560,9 @@ and has no overlap, catch-up, jitter or preview policy.
   rule and saves a host call for a fire that would be skipped anyway.
   Rejected: moving target policy before the claim with a new outcome, because
   it changes the recorded outcome of existing refusals for no gain.
+  Amended by D-REV-7 (a pass budget gates step 2 for each row), D-REV-2 (a
+  held fire passes steps 3 and 6) and D-REV-10 (step 5 uses the host
+  default when the row has no policy); B/A-S1 shows the revised order.
 - **D-S2. Extend Mastra's types by intersection, not by fork.** Flowsafe
   exports `FlowsafeSchedule = Schedule & ScheduleExtensions` and
   `FlowsafeScheduleUpdate = ScheduleUpdate & …`, exactly as `creatorRole`
@@ -370,6 +608,7 @@ and has no overlap, catch-up, jitter or preview policy.
   `jitter-not-applicable`, `catch-up-not-applicable`); `overlapPolicy` is
   allowed. A one-off whose `at` passed during downtime fires once, late, on
   the next pass.
+  Superseded by D-REV-8 (absolute instants only; local forms and their DST rules are out of scope) and D-REV-3 (no overlap policy on `at` rows).
 - **D-S5. Schedule origin snapshot.** At claim time the tick builds
   `ScheduleOrigin = { id, owner?: { kind, id }, creatorRole?, metadata?,
   scheduledFireAt, timing: 'cron' | 'at' }`. `owner` is the schedule's
@@ -421,6 +660,7 @@ and has no overlap, catch-up, jitter or preview policy.
   instead of retiring it. An admitted claim resets `admissionRefusals` to 0.
   Rejected: running the hook after the claim (the brief's point: the claim
   consumes the fire); a refusal recorded as `failed` (it is deliberate).
+  Superseded by D-REV-5 (a failed hook is a refusal; no outage pauses a row; one-off retries every 60 s without limit) and D-REV-7 (pass budget, first-unavailable short circuit). D-REV-11 item 12 adds the side-effect rule for the hook.
 - **D-S7. Overlap policy.** `overlapPolicy: 'allow' | 'skip' | 'queue_one'`.
   **Absent means `allow`**, today's behavior. The brief says both "default
   `skip`" and "absent fields keep today's behavior exactly"; today the tick
@@ -448,6 +688,7 @@ and has no overlap, catch-up, jitter or preview policy.
   dispatches normally. A held fire is released (`heldFireAt = NULL`) by
   `pause`, `update` of timing, and delete. The previous run's status read is
   one lookup per due or held schedule per pass, bounded by `limit`.
+  Superseded by D-REV-2 (held fires pass preflight and admission), D-REV-3 (none on one-offs), D-REV-4 (active means not terminal), D-REV-10 (host default policy) and D-REV-11 item 13 (held rows queried after due rows).
 - **D-S8. Jitter.** `jitterMs` integer, `0 <= jitterMs <=
   SCHEDULE_JITTER_MAX_MS` (900 000) and strictly below the cron's sampled
   interval from `checkFireRate`, else `400` `jitter-out-of-range`. Offset =
@@ -526,25 +767,40 @@ existing derivation otherwise. `resumeRunWithRequeue` and
 `reconcileApprovalsForSummary` read the same helper ahead of their own
 fallbacks.
 
+Superseded by D-REV-1 and D-REV-1b: `queueApprovalForSuspension` keeps today's `requestedBy`/`requestedByKind` and adds `onBehalfOf: summary.runRequester?.id`; nothing else in the bridge changes.
+
 ### B/A-S1. `fireOne` order (`tick.ts:1370-1773`)
 
 Before: compute successor → mint ids → claim → target policy → depth →
 normalize → seam availability → `runCap()` → prepare → start.
 
-After:
+After (revised per D-REV-2, D-REV-3, D-REV-4, D-REV-5, D-REV-7, D-REV-10):
 
 ```
+if passBudgetSpent(): leave row untouched; return          // D-REV-7
+kind = row has heldFireAt and is not due ? 'held' : 'occurrence'
 plan = planScheduleFire(schedule, at)            // invalid cron: failed, return (as today)
 preflight = targetPreflight(schedule)            // pure; no write
-if plan.dropped: skipScheduleFire(catch-up-exceeded) → expected = plan.fire.nominal (or lost)
-origin = buildOrigin(schedule, plan.fire)        // reads ownership.owner when wired
+if kind == occurrence && plan.dropped:
+    skipScheduleFire(catch-up-exceeded) → expected = plan.fire.nominal (or lost)
+origin = buildOrigin(schedule, kind == held ? heldFireAt : plan.fire)
+policy = schedule.at ? 'allow' : (schedule.overlapPolicy ?? options.defaultOverlapPolicy ?? 'allow')
 if preflight.ok && policy != allow && unthreaded:
-    active = previousRunActive(schedule)
-    if active: skip → skipScheduleFire(overlap); queue_one → hold or skip; return
-if preflight.ok && options.admit:
-    decision = await withDeadline(admit(input), admitTimeoutMs)
-    if refused/unavailable: skipScheduleFire(admission-refused, …); return
-claim (one-off: status paused + completedAt; held: clear heldFireAt; reset admissionRefusals)
+    active = await withDeadline(previousRunActive(schedule), statusTimeoutMs)  // timeout or throw = active
+    if kind == held && active: return                       // keep holding
+    if kind == occurrence && active:
+        skip → skipScheduleFire(overlap)
+        queue_one → heldFireAt null ? holdScheduleFire : skipScheduleFire(overlap)
+        return
+if preflight.ok && options.admit:                           // fresh and held fires alike
+    decision = unavailableThisPass ? unavailable
+             : await withDeadline(admit(input), min(admitTimeoutMs, budgetLeft))
+    if refused or unavailable:
+        held       → skipScheduleFire clearing heldFireAt (pause applies; retryAt ignored)
+        cron       → advance to successor (retryAt and pause only when hook-chosen)
+        one-off    → deliberate: retire (or retryAt / pause); unavailable: due at at + 60000
+        return
+claim (one-off: nextFireAt = at, status paused, completedAt; held: clear heldFireAt; reset admissionRefusals)
 if !preflight.ok: record failed with preflight.reason (as today); return
 … seam availability, runCap(input), prepareDispatch, start({ …, schedule: origin })
 ```
@@ -580,6 +836,8 @@ After: `WHERE status = 'active' AND deletionRequestedAt IS NULL AND
 ?1 THEN nextFireAt ELSE heldFireAt END ASC`. The existing `(status,
 nextFireAt)` index still serves the common case; held rows are few.
 
+Superseded by D-REV-11 item 13: due rows use today's query unchanged; held rows come from a second query after them, over a `(status, heldFireAt)` index.
+
 ### B/A-S5. One-off claim (`claimScheduleFire`, `schedules-d1.ts:1213-1270`)
 
 Before: `SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt =
@@ -591,9 +849,19 @@ After: `ScheduleFireClaim` gains `complete?: true` and `held?: true`. With
 and the predicate is `heldFireAt = ?18` instead of `nextFireAt = ?18`. Every
 claim adds `admissionRefusals = 0`. The trigger insert is unchanged.
 
+Amended by D-REV-11 item 17: the one-off claim leaves `nextFireAt = at`. Amended by D-REV-2: a held claim runs only after preflight and admission admit it.
+
 ## Public API
 
-All additive; Flowsafe is pre-1.0, so each is a minor bump.
+Each release is a minor bump. Flowsafe is pre-1.0, and `docs/api-reference.md` allows a breaking change in a minor version when the changelog calls it out. The breaking items, each of which its changeset calls out (D-REV-11 item 14):
+
+- `ScheduleTickStartInput.schedule` and `ScheduleTickStartAgentInput.schedule` are required, so code that constructs those inputs (a test double or a custom tick) must supply them.
+- `ScheduleTickRunCap` takes an input argument; a zero-argument function stays assignable, but code that calls a run cap itself must pass one.
+- A `POST /runs` body naming `runRequester`, `requestedBy` or `requestedByKind` answers `400` instead of being ignored.
+- `ScheduleOperation` gains `'preview'`; an exhaustive `switch` over it must add the member.
+- The cross-gate check now also bars a reviewer who rejected an earlier gate of the run (D-REV-1a).
+
+Everything else is additive.
 
 Run requester (`@proofoftech/flowsafe/host-kit` and `/do-runner`, where
 their `index.ts` files export the neighbouring types):
@@ -601,7 +869,7 @@ their `index.ts` files export the neighbouring types):
 ```ts
 export interface RunRequester {
   readonly id: string;                                  // isExecutionPrincipalId
-  readonly kind: Exclude<ExecutionPrincipalKind, 'system'>;
+  readonly kind: 'human';                                // D-REV-1: human only
 }
 export type RunRequesterResolver = (
   context: ActorContext,
@@ -615,7 +883,12 @@ export type RunRequesterResolver = (
 // StartRunOptions gains: runRequester?: RunRequester;
 // RunSummary gains:      runRequester?: RunRequester;
 export const RUN_REQUESTER_HEADER = 'x-flowsafe-run-requester';
+// ApprovalRecord gains:          readonly onBehalfOf?: string;   // human principal id, immutable (D-REV-1)
+// trusted create input gains:    onBehalfOf?: string;            // refused on the HTTP create route
 ```
+
+A consumer that validates run summaries against a strict schema must accept
+the new optional `runRequester` field before it wires the resolver.
 
 Behavior change: a `POST /runs` body with `runRequester`, `requestedBy` or
 `requestedByKind` now answers `400` instead of being ignored (changeset
@@ -678,8 +951,10 @@ export const SCHEDULE_CATCH_UP_MAX_WINDOW_MS = 86_400_000;
 export const SCHEDULE_ADMISSION_MAX_RETRIES = 10;
 ```
 
-Changed members: `ScheduleTickOptions` gains `admit?`, `admitTimeoutMs?`,
-`ownership?`; `ScheduleTickStartInput` and `ScheduleTickStartAgentInput` gain
+Changed members: `ScheduleTickOptions` gains `admit?`, `admitTimeoutMs?`
+(default 5 000), `statusTimeoutMs?` (default 5 000), `passBudgetMs?` (default
+30 000), `defaultOverlapPolicy?` (absent means `allow`) and `ownership?`;
+`ScheduleRouterOptions` gains `defaultOverlapPolicy?`; `ScheduleTickStartInput` and `ScheduleTickStartAgentInput` gain
 `readonly schedule: ScheduleOrigin`; `ScheduleTickStore.listDueSchedules`
 returns `FlowsafeSchedule[]` and gains optional `skipScheduleFire`,
 `holdScheduleFire`, `latestDispatchedTrigger` (a store without them refuses a
@@ -712,12 +987,15 @@ the changeset). No type is removed; `ScheduleStatus` is unchanged.
 
 ## Out of scope
 
-- The consumer-owned fleet package release: its source is not in this repository.
+- A one-off `at` given as a local time with a zone name (D-REV-8): time-zone
+  handling for one-offs is reserved to the repository owner's direction; a
+  host resolves local times to an absolute instant itself.
+- An age limit on held fires (D-REV-9).
 - A `completed` member of `ScheduleStatus` (D-S3) and any `@mastra/core`
   change (D-S2).
 - Extending `RunScheduleDispatch` with the origin (D-S5 gives the read path).
 - `maxUnattendedRuns` and any deployment-wide active-run count (D-S12).
-- Converting local times in Flowsafe's own code (D-S4 delegates to croner).
+- Converting local times in Flowsafe's own code (D-REV-8).
 - Multiple replays per schedule in one pass (D-S10 replays one per pass).
 - Changing the outcome of today's post-claim refusals (D-S1 step 3).
 
@@ -731,10 +1009,11 @@ checks, packed surfaces, `spike:verify`) and the aggregate required job
 1; do not treat its failure as this wave's). Every test below runs inside
 `verify-core`'s `Test` step. No checkpoint needs a command CI does not run.
 
-Risk lane (independent risk review before merge): CP-R1a and CP-R1b (authorization:
+Risk lane (independent risk review before merge): CP-R1a, CP-R1b and CP-R1c (authorization:
 separation of duties and a new trust boundary on run start), CP-S3
 (authorization: a host refusal must never start a run, and a failing hook
-must fail closed). The other checkpoints change scheduling state but delete
+must fail closed), CP-S4 (a held fire must pass the admission hook,
+D-REV-2). The other checkpoints change scheduling state but delete
 nothing, settle nothing and touch no secret.
 
 ### Acceptance → test map
@@ -743,19 +1022,22 @@ File paths under `packages/flowsafe/src/`.
 
 | Brief item | Test (file → what it asserts) |
 | --- | --- |
-| Operator starts on behalf of a human; human refused; another eligible principal decides | `host-kit/run-router.test.ts` (`createRunRouter — POST /runs`, beside "the starting actor cannot decide the approval their own start queued") → resolver returns `{ id: 'member-1', kind: 'human' }` for an `operator` actor; the suspended start files an approval with `requestedBy: 'member-1'`, `requestedByKind: 'human'`; `member-1` (role `reviewer`) gets `403` with the separation-of-duties error; `reviewer-2` approves; the operator, not the member, owns the run (status read as the member answers `404`) |
-| Approvals filed after a resume | same file or `host-kit/approval-bridge.test.ts` → a two-gate workflow: gate B is filed with the same `runRequester`; `member-1` refused at B; gate A's decider refused at B by the cross-gate check; a third reviewer decides B |
+| Operator starts on behalf of a human; human refused; another eligible principal decides | `host-kit/run-router.test.ts` (`createRunRouter — POST /runs`, beside "the starting actor cannot decide the approval their own start queued") → resolver returns `{ id: 'human-1', kind: 'human' }` for an `operator` actor; the suspended start files an approval with `requestedBy` the operator (unchanged) and `onBehalfOf: 'human-1'`; `human-1` (role `reviewer`) gets `403` with the separation-of-duties error; the operator, if also a decider, gets `403` as today; `reviewer-2` approves; the operator, not the human, owns the run (status read as the human answers `404`) |
+| Approvals filed after a resume | same file or `host-kit/approval-bridge.test.ts` → a two-gate workflow: gate B has `requestedBy` = gate A's decider (today's attribution) and `onBehalfOf: 'human-1'`; `human-1` refused at B; gate A's approver refused at B (requester and cross-gate); a third reviewer decides B. Every filing path reaches `queueApprovalForSuspension`: a status-route reconcile (`run-router.ts:675`) and `reconcileApprovalsForSummaryAndEndedSuspension` each file with `onBehalfOf` |
+| Admin starter stays refused | `run-router.test.ts` → an `admin` starts with a resolver naming `human-1`; the admin deciding the approval gets `403` (requester check unchanged); `deploy/worker.e2e.test.ts`'s admin-starter refusal passes unchanged |
+| Cross-gate counts rejections (D-REV-1a) | `approval-api/service.test.ts` (`ApprovalService cross-gate separation of duties`) → reviewer rejects gate A, the run resumes by timeout and files gate B: that reviewer gets `403` at B; parallel gates filed before any decision are not barred; a system supersede rejection bars nobody; `allowSelfDecision` exempts as today |
+| `onBehalfOf` storage | `approval-api/store.test.ts` and the D1 store tests → the field round-trips, is immutable after decision, a legacy row without the column reads; the HTTP create route refuses `onBehalfOf` with `400` |
 | Timeout resume keeps it | `do-runner/durable-object.test.ts` beside `:4978` → after a suspension-deadline resume the summary still has `runRequester` |
 | Start without a requester | `run-router.test.ts` → no resolver, and a resolver returning `undefined`: approval `requestedBy` is the starting actor, as the existing test asserts |
-| Override without host authorization | `run-router.test.ts` → body `requestedBy`, `requestedByKind` or `runRequester`: `400`, nothing started; an inbound `x-flowsafe-run-requester` header: refused by the actor resolver (`approval-api/actor-context.test.ts`); a `builder` actor whose resolver returns a requester: `403` `run-requester-not-permitted`; resolver returning kind `system` or a 201-character id: `400` `run-requester-invalid`; resolver throwing: `503`, nothing started |
-| Idempotent replay | `run-router.test.ts` (`createRunRouter — idempotent start`) → second call with the same key and a different resolved requester returns the original run with the original `runRequester` |
+| Override without host authorization | `run-router.test.ts` → body `requestedBy`, `requestedByKind` or `runRequester`: `400`, nothing started; an inbound `x-flowsafe-run-requester` header: refused by the actor resolver (`approval-api/actor-context.test.ts`); a `builder` actor whose resolver returns a requester: `403` `run-requester-not-permitted`; resolver returning kind `service`, `agent` or `system`, or a 201-character id: `500` `run-requester-invalid`, nothing started; resolver throwing: `503`, nothing started |
+| Idempotent replay | `run-router.test.ts` (`createRunRouter — idempotent start`) → second call with the same key and a different resolved requester returns the original run with the original `runRequester`; when the first start's approval filing failed, the keyed replay's reconcile files the approval with `onBehalfOf: 'human-1'`, not without it (D-REV-12, CP-R1b) |
 | Schedule start unchanged | `durable-object.test.ts` beside `:2434` → a scheduled start has no `runRequester` |
-| Provenance and owner checks | `do-runner/runtime.test.ts` → start with `runRequester` different from `startIdentity.owner` succeeds; `requestedBy` still equals the owner; resume with a decider keeps `runRequester` and moves `requestedBy` (beside `:4108`); `do-runner/run-provenance.test.ts` → decoders accept the field and refuse a malformed one |
+| Provenance and owner checks | `do-runner/runtime.test.ts` → start with `runRequester` different from `startIdentity.owner` succeeds; `requestedBy` still equals the owner; resume with a decider keeps `runRequester` and moves `requestedBy` (beside `:4108`); `do-runner/run-provenance.test.ts` → decoders accept the field and refuse a malformed one (kind other than `human`, invalid id) |
 
 | Brief item | Test (file → what it asserts) |
 | --- | --- |
-| One-off create, workflow and agent | `schedules/router.test.ts` (`createScheduleRouter — create`) → `at` as epoch ms, ISO with offset, and local ISO + `timezone` accepted; view has `at`, `nextFireAt === at`, `cron === ''`; both/neither/past/too-soon/beyond-horizon refused `400` with `schedule-timing-ambiguous`, `at-in-past`, `at-too-soon`, `at-beyond-horizon`; local ISO without `timezone` refused |
-| One-off DST, two zones | same file, `now` fixed at `2027-01-01T00:00:00Z` → `America/New_York` `2027-03-14T02:30` and `Europe/Berlin` `2027-03-28T02:30` refused `at-nonexistent-local-time`; `America/New_York` `2027-11-07T01:30` resolves to `2027-11-07T05:30:00.000Z`, `Europe/Berlin` `2027-10-31T02:30` to `2027-10-31T00:30:00.000Z` (first occurrence) |
+| One-off create, workflow and agent | `schedules/router.test.ts` (`createScheduleRouter — create`) → `at` as epoch ms, ISO ending in `Z`, and ISO with `+04:00` / `-05:00` accepted; view has `at`, `nextFireAt === at`, `cron === ''`; both/neither/past/too-soon/beyond-horizon refused `400` with `schedule-timing-ambiguous`, `at-in-past`, `at-too-soon`, `at-beyond-horizon`; a local ISO date-time with or without `timezone` refused `at-offset-required`; `timezone` beside an absolute `at` refused `timezone-not-applicable`; `overlapPolicy: 'skip'` or `'queue_one'` with `at` refused `overlap-policy-not-applicable` (D-REV-3) |
+| One-off DST, two zones | Removed (D-REV-8): one-offs accept only absolute instants, so no local-time rule exists to pin. Cron DST behavior is pinned by the preview row |
 | One-off fires once, retires, keeps history | `schedules/schedules-d1.test.ts` and `schedules/tick.test.ts` → one start; row `status: 'paused'`, `completedAt` set; `listTriggers` returns the `published` trigger; second pass `due: 0` |
 | One-off duplicate delivery and crash | `tick.test.ts` → two ticks over one store claiming the same `at`: one claim, one trigger, one `start`; claim then `start` throwing an indeterminate error: trigger stays `deferred`, reconciled as for cron, no second claim |
 | One-off update and resume | `router.test.ts` (`mutations`) → completed row + `PATCH { at }` → `active`, fires once more; `POST resume` on completed → `409` `schedule-completed`; `PATCH { metadata }` keeps it completed |
@@ -765,11 +1047,14 @@ File paths under `packages/flowsafe/src/`.
 | Admission refusal on cron | `tick.test.ts` (new `describe('schedule admission')`) → one `skipped` trigger with `admissionReason` and `refusedAt`, one audit event `skipped` / `admission-refused:<reason>`, `start` and `runCap` spies not called, row `active` with `nextFireAt` advanced, next admitted pass starts normally |
 | `pause: true` | same → row `paused`, next pass does not list it |
 | `retryAt` and the retry limit | same → `nextFireAt === retryAt`, `admissionRefusals` increments; the eleventh consecutive refusal pauses the row with `retryExhausted: true`; an admitted claim resets the count |
-| Hook throws / times out | same with fake timers → `admission-unavailable`, `retryAt = at + 60000`, no start, the other due schedules in the pass still fire |
-| One-off refused | same → row retired (`completedAt`) with the refusal trigger; with `retryAt`, stays active and due at `retryAt` |
+| Hook throws / times out (D-REV-5) | same with fake timers → cron row: `skipped` / `admission-unavailable`, `nextFireAt` advanced to the successor, row stays `active`, `admissionRefusals` unchanged; one-off row: stays `active` and due at `at + 60000`, still `active` after 20 consecutive unavailable passes, fires once the hook admits; no start in either case; no row is paused by any number of unavailable results |
+| Pass budget (D-REV-7) | same → a hook that hangs: the first fire is refused `admission-unavailable` at `admitTimeoutMs`; the later fires of that pass are refused without a hook call (spy count 1); with `passBudgetMs` spent, the remaining due rows are untouched (no claim, no trigger) and a `schedule-tick-pass-budget-spent` line is logged; an overlap status read that hangs counts as active at `statusTimeoutMs` |
+| One-off refused | same → deliberate refusal: row retired (`completedAt`) with the refusal trigger; with hook-chosen `retryAt`: stays active and due at `retryAt`; the eleventh consecutive hook-chosen `retryAt` pauses it with `retryExhausted: true` |
 | Run cap interaction | same → refused fire: `runCap` not called; admitted fire with `runCap` returning false: `skipped` / `run-capped` as today; `runCap` receives `{ schedule, target, dispatchId }` |
 | Fence | `tick.test.ts` (`createScheduleTick and the deployment execution fence`) → fenced pass: `admit` and claim spies never called |
-| Overlap `skip` / `queue_one` / `allow` | `tick.test.ts` (new `describe('schedule overlap policy')`) with a `status` stub per run → previous run active, completed during hold, failed; `skip` records `overlap`; `queue_one` holds then fires the held time with `metadata.heldFrom`, and a further due occurrence while held is `skipped` / `overlap`; `allow` starts; duplicate pass over one scheduled time yields one start under each policy; threaded agent target with `skip` refused at create |
+| Overlap `skip` / `queue_one` / `allow` | `tick.test.ts` (new `describe('schedule overlap policy')`) with a `status` stub per run → previous run `running`, `waiting_callback`, `waiting_signal`, `retry_wait`, an unknown status and a summary without status all count as active (D-REV-4); `success` and `failed` and `undefined` do not; `skip` records `overlap`; `queue_one` holds then fires the held time with `metadata.heldFrom`, and a further due occurrence while held is `skipped` / `overlap`; `allow` starts; duplicate pass over one scheduled time yields one start under each policy; threaded agent target with `skip` refused at create |
+| Held fire passes preflight and admission (D-REV-2) | same → held fire whose previous run ended: `admit` is called once with the held `scheduledFireAt`; a refusal clears `heldFireAt`, records `skipped`, starts nothing, and a hook-chosen `retryAt` is ignored; a target-policy refusal records `failed` after the held claim; 50 held rows whose runs stay active do not delay a due row in the same page (D-REV-11 item 13) |
+| Host default overlap policy (D-REV-10) | `tick.test.ts` and `router.test.ts` → `defaultOverlapPolicy: 'skip'` applies to a cron row with no stored policy and shows in its view and preview; a stored `allow` overrides it; an `at` row and a threaded target ignore it; absent option keeps today's behavior |
 | Catch-up | `schedules/fire-plan.test.ts` and `tick.test.ts` → 15-minute cron, 3-hour outage (12 missed): `maxMissed` 0 fires the latest only and records one `catch-up-exceeded` row with `skippedCount: 11`; `maxMissed` 2 replays three distinct scheduled times over three passes; `maxMissed` 20 refused at create (bound 10); each replay has its own trigger id and run id; absent `catchUp` matches today's single fire with no skip row |
 | Jitter | `fire-plan.test.ts` → same id and time give the same offset across calls; offsets in `[0, jitterMs)`; 1 000 ids spread over at least 8 of 10 equal buckets; tick stores `nominalFireAt` and `scheduledFireAt` is nominal |
 | Preview and DST | `fire-plan.test.ts` and `router.test.ts` → next 10 fires of `30 2 * * *` in `America/New_York` and `Europe/Berlin` across the March 2027 change skip the gap day's 02:30; `30 1 * * *` in `America/New_York` on 2027-11-07 fires once at `05:30Z`; paused and completed return `fires: []`; `count` 0 and 51 refused |
@@ -785,11 +1070,15 @@ organizations, runs, intents, invocations, accounts, URLs, incident dates or
 secrets in code, comments, tests, changesets, commits or pull request text;
 say "a host" or "a consumer".**
 
-Order and parallelism: CP-R1a, then CP-R1b; both are independent of every
-schedule checkpoint and may run at the same time as them. CP-S1 first among the schedule checkpoints. CP-S2 after
-CP-S1. CP-S3 and CP-S5 after CP-S2, in parallel (CP-S3 touches `tick.ts`,
-CP-S5 touches `router.ts` and the new `fire-plan.ts`). CP-S4 after CP-S3.
-CP-S6 after CP-S4 and CP-S5. Docs: each checkpoint adds its own subsection
+Order and parallelism (writing): CP-R1a and CP-R1c in parallel (no shared
+file), then CP-R1b; all three are independent of every schedule checkpoint.
+CP-S1 first among the schedule checkpoints. CP-S2 after CP-S1. CP-S3 and
+CP-S5 after CP-S2, in parallel (CP-S3 touches `tick.ts`, CP-S5 touches
+`router.ts` and the new `fire-plan.ts`; both edit `schedules/index.ts`, so
+the second to merge rebases over a small conflict). CP-S4 after CP-S3.
+CP-S6 after CP-S4 and CP-S5. Merging follows D-REV-13: nothing merges before
+wave 3's first release is on `main`; R2's pull requests are stacked in this order and stay
+open, CI-green, until R1 is promoted, then merge back to back. Docs: each checkpoint adds its own subsection
 under `docs/durable-agents.md` "Add schedules"; a later checkpoint rebases
 over an earlier one's subsection (restack by rebasing its own branch and
 `git push --force-with-lease`).
@@ -806,22 +1095,62 @@ over an earlier one's subsection (restack by rebasing its own branch and
   the optional field), `do-runner/durable-object.ts` (read the header on
   `POST /runs` only after the principal header decodes; pass to
   `runtime.start`; never read it from the body), `host-kit/do-run-topology.ts`
-  (stamp the header from `RunStartInput.runRequester`), `host-kit/run-router.ts`
+  (stamp the header from `RunStartInput.runRequester`), `host-kit/do-response.ts`
+  (D-REV-12: add `'runRequester'` to `publicRunSummary`'s field allowlist at
+  `:233-249` and validate it beside the `requestedBy` pair check at
+  `:260-265`: absent, or an object whose `kind` is `'human'` and whose `id`
+  passes `isExecutionPrincipalId`, else `invalid()`), `host-kit/run-router.ts`
   (`RunStartInput.runRequester` type only), `approval-api/actor-context.ts`
   (refuse the header inbound), `do-runner/index.ts`, tests in
   `runtime.test.ts`, `run-provenance.test.ts`, `durable-object.test.ts`,
-  `actor-context.test.ts`.
-- Implements D-1.1, D-1.4, D-1.5 (schedule part), D-1.6, B/A-1.
+  `actor-context.test.ts`, and `host-kit/do-run-topology.test.ts` (a
+  persisted-start replay through `doPersistedStart` keeps `runRequester`;
+  a malformed one answers `503` `persisted start is not readable`).
+- Implements D-1.1, D-1.5 (schedule part), B/A-1, D-REV-1 (kind `human`
+  only), D-REV-9 (provenance part), D-REV-12.
 - Changeset `.changeset/flowsafe-run-requester-provenance.md`, `minor`:
-  "Runs record an optional `runRequester` (principal id and kind) supplied by
+  "Runs record an optional `runRequester` (a human principal id) supplied by
   the trusted host on start and carried unchanged across resumes; the run's
   owner and `requestedBy` stay the starting principal. `RunSummary` exposes
-  it." plus D-1.6's rollback sentence.
+  it. Rollback to 0.31.0 or 0.32.0: those versions drop the field, and one
+  resume under them erases it from the run permanently."
 - PR: `feat(flowsafe): record a host-supplied run requester in run provenance`.
+
+### CP-R1c: `onBehalfOf` on approvals and the widened separation-of-duties checks (R1)
+
+- Risk lane: **yes** (authorization). Parallel-safe: yes with CP-R1a and the
+  schedule checkpoints (only `approval-api/` files).
+- Files: `approval-api/types.ts` (`ApprovalRecord.onBehalfOf`, trusted
+  create input), `approval-api/service.ts` (`create`/`createAsPrincipal`
+  accept it from trusted callers; `decide` refuses a decider equal to
+  `onBehalfOf`; cross-gate check over approved and rejected history,
+  D-REV-1a, with the rewritten comment), `approval-api/store.ts` (in-memory),
+  `approval-api/d1-store.ts` (`on_behalf_of TEXT` in `CREATE TABLE` and the
+  `ADD COLUMN` loop at `:517`, row mapping with `isExecutionPrincipalId`
+  validation), `approval-api/router.ts` (HTTP create refuses `onBehalfOf`),
+  tests in `service.test.ts`, `store.test.ts` and the D1 store tests, docs
+  `docs/approval-system.md` § Enforce separation of duties.
+- Implements D-REV-1 (approval part), D-REV-1a.
+- Changeset `.changeset/flowsafe-approval-on-behalf-of.md`, `minor`:
+  "Approvals carry an optional immutable `onBehalfOf` (a human principal id)
+  set by trusted filing code, and `decide` refuses that human as decider as
+  it refuses the requester. The cross-gate separation-of-duties check now
+  also bars a reviewer who rejected an earlier gate of the run, not only one
+  who approved it (breaking for review flows that let the same reviewer
+  reject and then decide the next gate; `allowSelfDecision` still exempts).
+  Rollback to 0.31.0 or 0.32.0 ignores the column, so those versions do not
+  refuse the on-behalf human."
+- PR: `feat(flowsafe): refuse the on-behalf requester and prior rejecters as deciders`.
 
 ### CP-R1b: Router option and approval attribution (R1)
 
-- Risk lane: **yes** (authorization). Parallel-safe: no (after CP-R1a).
+Revised per D-REV-1b and D-REV-1c: the bridge keeps today's `requestedBy`
+and adds `onBehalfOf` inside `queueApprovalForSuspension`; the
+`approvalRequesterFor` helper and the per-call-site changes below are
+replaced by that one change; resolver validation failures answer `500`.
+
+- Risk lane: **yes** (authorization). Parallel-safe: no (after CP-R1a and
+  CP-R1c).
 - Files: `host-kit/run-router.ts` (`resolveRunRequester`,
   `runRequesterRoles`, the forbidden fields, passing `runRequester` into
   `start` on keyed and unkeyed paths, the approval filing call at
@@ -842,27 +1171,38 @@ over an earlier one's subsection (restack by rebasing its own branch and
   `durable-object.ts:1814-1830` deadline resume — safe-as-is (runtime carries
   the field, CP-R1a). The writer runs `git grep -n "requestedBy" -- packages/flowsafe/src`
   and classifies any other filing site the same way in the PR description.
-- Implements D-1.2, D-1.3, D-1.5 (replay), B/A-2.
+  Superseded by D-REV-1b for the enumeration's fixes: every listed path,
+  plus `run-router.ts:675`, `reconcileApprovalsForSummaryAndEndedSuspension`
+  (`approval-bridge.ts:414`) and `flowsafe-worker.ts:717`, reaches
+  `queueApprovalForSuspension`, which sets `onBehalfOf`; no call site
+  changes. A test pins each of the three added paths.
+- Implements D-1.3, D-1.5 (replay), D-REV-1b, D-REV-1c.
 - Changeset `.changeset/flowsafe-run-requester-router.md`, `minor`:
   "`createRunRouter` takes `resolveRunRequester` and `runRequesterRoles`
   (default admin and operator), so a host that starts runs with an operator
   credential can name the human who asked for the run. Approvals for that run
-  are filed with that requester on every gate, so the separation-of-duties
-  check refuses that human. A start body naming `runRequester`,
-  `requestedBy` or `requestedByKind` is now refused with `400`."
+  keep the starting or resuming principal as requester and add that human as
+  `onBehalfOf` on every gate, so the separation-of-duties check refuses both.
+  A resolver result that is not a valid human principal answers `500`; a
+  resolver that throws answers `503`. A start body naming `runRequester`,
+  `requestedBy` or `requestedByKind` is now refused with `400` (breaking for
+  a caller that sent them)."
 - PR: `feat(flowsafe): let a trusted host name the run requester for approvals`.
 
 ### CP-S1: Schedule storage extensions (R2)
 
 - Package `@proofoftech/flowsafe`. Risk lane: no. Parallel-safe: yes with
-  CP-R1a and CP-R1b; first schedule checkpoint.
+  CP-R1a, CP-R1b and CP-R1c; first schedule checkpoint.
 - Files: `schedules/schedules-d1.ts` (columns of D-S2 in `CREATE TABLE` and
   `#ensureScheduleColumns`; `ScheduleRow`, `SCHEDULE_COLUMNS`,
   `mutationScheduleRow` type lists, `captureSchedule`, `captureSchedulePatch`
   accepting `FlowsafeScheduleUpdate`, `rowToSchedule` surfacing the
   extensions, `firePolicy` JSON encode/decode with validation that drops a
   malformed value to absent and logs `schedule-fire-policy-malformed`;
-  B/A-S2, B/A-S4, B/A-S5; new `getTrigger`, `skipScheduleFire(skip)`,
+  B/A-S2, B/A-S5, and D-REV-11 item 13 in place of B/A-S4 (a separate held
+  query after the due rows, new index `idx_<schedules>_held` on `(status,
+  heldFireAt)`); the one-off claim writes `nextFireAt = at` unchanged
+  (D-REV-11 item 17); new `getTrigger`, `skipScheduleFire(skip)`,
   `holdScheduleFire(hold)`, `latestDispatchedTrigger(scheduleId)`; `pause`
   and timing `update` clear `heldFireAt`), `schedules/mutation-contract.ts`
   (`updateSchedule` takes `FlowsafeScheduleUpdate`), new
@@ -876,8 +1216,14 @@ over an earlier one's subsection (restack by rebasing its own branch and
   trigger `WHERE changes() = 1`. `holdScheduleFire({ mutationEpoch?,
   scheduleId, expectedNextFireAt, newNextFireAt, heldFireAt, nominalFireAt?
   }): Promise<boolean>` — CAS with `AND heldFireAt IS NULL`, no trigger.
-- Implements D-S2, D-S3 (storage part), D-S5 (storage part), B/A-S2, B/A-S4,
-  B/A-S5.
+  `skipScheduleFire` also takes `expectedHeldFireAt?` (D-REV-2): with it,
+  the CAS is on `heldFireAt` and the write clears it instead of moving
+  `nextFireAt`.
+- Invariant test (D-REV-11 item 19): `touchDeferredTrigger`,
+  `failDeferredTrigger` and `beginAgentScheduleDispatch` over a claimed
+  trigger leave `metadata.scheduleOrigin` unchanged.
+- Implements D-S2, D-S3 (storage part), D-S5 (storage part), B/A-S2,
+  B/A-S5, D-REV-11 items 13, 17 and 19.
 - Changeset `.changeset/flowsafe-schedule-extensions.md`, `minor`: "The D1
   schedules domain adds nullable columns for one-off timing, completion,
   admission retries, held fires, jittered fire times and a fire policy, added
@@ -892,7 +1238,11 @@ over an earlier one's subsection (restack by rebasing its own branch and
 - Risk lane: no. Parallel-safe: no (after CP-S1; touches `router.ts`,
   `tick.ts`).
 - Files: `schedules/router.ts` (`at` in create and update allowlists and
-  `buildCreateRow`/`buildUpdatePatch` per D-S4; resume of completed and of a
+  `buildCreateRow`/`buildUpdatePatch` per D-S4 as revised by D-REV-8
+  (absolute instants only: epoch ms or ISO ending in `Z` or a numeric
+  offset; `at-offset-required`, `timezone-not-applicable`) and D-REV-3
+  (non-`allow` `overlapPolicy` with `at` refused); reactivation only of a
+  completed row (D-REV-11 item 16); resume of completed and of a
   past `at`, which answers `400` `at-in-past`; `toView` appends `at` and
   `completedAt` after Mastra's projection), `schedules/tick.ts`
   (`ScheduleOrigin` build, `ownership?` option, `schedule` on the start
@@ -902,9 +1252,11 @@ over an earlier one's subsection (restack by rebasing its own branch and
   optional method, tests in `router.test.ts`, `tick.test.ts`,
   `schedules-d1.test.ts`; docs `docs/durable-agents.md` (one-off, origin,
   "run → trigger: `scheduleDispatch.dispatchId` is the trigger id").
-- Implements D-S3, D-S4, D-S5, B/A-S3.
+- Implements D-S3, D-S4 (as revised by D-REV-8), D-S5, B/A-S3, D-REV-3,
+  D-REV-11 item 16.
 - Changeset `.changeset/flowsafe-one-off-schedules.md`, `minor`: "Schedules
-  accept `at` instead of `cron` and fire once, then read `paused` with
+  accept `at` (an absolute instant: epoch milliseconds or an ISO 8601 time
+  with `Z` or a numeric offset) instead of `cron` and fire once, then read `paused` with
   `completedAt`; `resume` refuses a completed schedule and `update` with new
   timing reactivates it. Start inputs carry a read-only `schedule` origin
   (id, registered owner, creator role, metadata, scheduled time, timing),
@@ -915,31 +1267,47 @@ over an earlier one's subsection (restack by rebasing its own branch and
 
 - Risk lane: **yes** (authorization; fail-closed host refusal). Parallel-safe:
   with CP-S5 only.
-- Files: `schedules/tick.ts` (`admit`, `admitTimeoutMs`, B/A-S1 steps 3 and
-  6, `skipScheduleFire` use, reason validation, retry limit, the
-  preflight split), `schedules/index.ts`, tests in `tick.test.ts` (new
+- Files: `schedules/tick.ts` (`admit`, `admitTimeoutMs`, `passBudgetMs`,
+  B/A-S1 steps 3 and 6, `skipScheduleFire` use, reason validation, the
+  hook-chosen retry limit, D-REV-5's unavailable path for cron and one-off
+  rows, D-REV-7's pass budget and first-unavailable short circuit, the
+  preflight split; the `admit` TSDoc states D-REV-11 item 12's side-effect
+  rule), `schedules/index.ts`, tests in `tick.test.ts` (new
   `describe('schedule admission')`), docs `docs/durable-agents.md`.
-- Implements D-S1 (steps 3, 6, 7), D-S6.
+- Implements D-S1 (steps 3, 6, 7), D-S6 as revised by D-REV-5, D-REV-7
+  (admission and pass budget), D-REV-11 item 12.
 - Changeset `.changeset/flowsafe-schedule-admission.md`, `minor`: "The
   schedule tick takes an optional `admit` hook that runs before a due fire is
   claimed. A refusal records one `skipped` trigger and audit event without
   starting a run or consulting the run cap, and can pause the schedule or ask
-  for a bounded retry; a hook that throws or times out refuses with
-  `admission-unavailable` and retries."
+  for a bounded retry. A hook that throws or times out refuses with
+  `admission-unavailable`: a cron schedule advances and stays active, a
+  one-off retries every minute until the hook answers, and no schedule is
+  paused by an outage. A pass stops calling the hook after its first
+  unavailable answer and stops firing when `passBudgetMs` (default 30 s) is
+  spent. The hook may be called for a fire that is never claimed, so it must
+  be side-effect free or idempotent per scheduled fire."
 - PR: `feat(flowsafe): admit or refuse a schedule fire before its claim`.
 
 ### CP-S4: Overlap policy (R2)
 
-- Risk lane: no. Parallel-safe: no (after CP-S3; `tick.ts`).
-- Files: `schedules/tick.ts` (D-S7 check, hold and held-claim paths, held
-  release on lost CAS), tests in `tick.test.ts` (new `describe('schedule
+- Risk lane: **yes** (a held fire must pass the admission hook, D-REV-2).
+  Parallel-safe: no (after CP-S3; `tick.ts`).
+- Files: `schedules/tick.ts` (D-S7 check with D-REV-4's active test through
+  `isTerminalRunStatus` and `statusTimeoutMs`, `defaultOverlapPolicy`
+  (D-REV-10), hold and held-claim paths with preflight and admission
+  (D-REV-2), held release on lost CAS), tests in `tick.test.ts` (new `describe('schedule
   overlap policy')`; seed `overlapPolicy` through the store until CP-S5's
   router validation lands), docs.
-- Implements D-S7.
+- Implements D-S7 as revised by D-REV-2, D-REV-4, D-REV-10 (tick part),
+  D-REV-7 (status deadline).
 - Changeset `.changeset/flowsafe-schedule-overlap.md`, `minor`: "A schedule's
-  `overlapPolicy` (`allow`, the default and today's behavior, `skip` or
-  `queue_one`) decides a fire while the schedule's previous run is active,
-  read from the run authority. Published triggers keep their `dispatchRef`."
+  `overlapPolicy` (`allow`, `skip` or `queue_one`) decides a fire while the
+  schedule's previous run is not terminal, read from the run authority with
+  a deadline. A host sets `defaultOverlapPolicy` for schedules with no
+  stored policy; absent, it is `allow`, today's behavior. A held fire passes
+  the target checks and the admission hook before it starts. Published
+  triggers keep their `dispatchRef`."
 - PR: `feat(flowsafe): schedule overlap policy`.
 
 ### CP-S5: Fire planner, preview and policy validation (R2)
@@ -951,8 +1319,9 @@ over an earlier one's subsection (restack by rebasing its own branch and
   nominal: number, fireAt: number } | undefined }`, where `successor` is
   undefined for a one-off), new `schedules/fire-plan.test.ts`,
   `schedules/router.ts` (`overlapPolicy`, `catchUp`, `jitterMs` on create and
-  update with D-S7/D-S8/D-S10 validation; `preview` operation and route;
-  `toView` appends the effective policy), `router.test.ts`,
+  update with D-S7/D-S8/D-S10 validation; `defaultOverlapPolicy` router
+  option (D-REV-10); `preview` operation and route; `toView` appends the
+  effective policy), `router.test.ts`,
   `schedules/index.ts`, docs (preview, DST rule, jitter, catch-up).
 - Implements D-S8 (offset), D-S9, D-S10 (planning), D-S11, router validation
   of D-S7.
@@ -988,54 +1357,67 @@ before step 1 and enable any that is disabled. `release.yml` publishes
 through the `npm` environment's `NPM_TOKEN`; no owner step is needed to
 publish.
 
-### R1: Flowsafe 0.33.0
+### R1: Flowsafe, next minor at versioning time
 
-1. After #147 (0.32.0) has merged, merge CP-R1a and then CP-R1b into `dev`,
-   each after CI and its risk review. Hold the `Version Packages` pull
-   request until both have merged.
+1. After wave 3's first release has been promoted to `main` and published
+   (D-REV-13; it follows 0.32.0), rebase CP-R1a, CP-R1c and CP-R1b on `dev`
+   and merge
+   CP-R1a and CP-R1c, then CP-R1b, into `dev`, each after CI and its risk
+   review. Hold the `Version Packages` pull request until all three have
+   merged. No R2 pull request merges during R1's steps 1 to 8.
 2. The version workflow opens or updates `Version Packages` against `dev`.
-3. Review the version (0.33.0, or per D-R1) and changelog; merge it.
+3. Review the version (the next minor; D-REV-13) and changelog; merge it.
 4. CI runs the full gate on the versioned `dev` commit; it must be green.
 5. Open the promotion pull request `dev` → `main`.
 6. Confirm the promotion contains no pending `.changeset/*.md` file.
 7. Confirm publish credentials as in the guide.
 8. Merge to `main`.
 9. `release.yml` publishes with provenance, tags
-   `@proofoftech/flowsafe@0.33.0`, and creates the GitHub release.
+   `@proofoftech/flowsafe@<version>`, and creates the GitHub release.
 10. Confirm the tarball, packed-consumer smoke, release notes and Pages API
     docs.
 
-### R2: Flowsafe 0.34.0
+### R2: Flowsafe, next minor at versioning time
 
-Same ten steps. Step 1 merges CP-S1 to CP-S6. Step 2 hold: leave the
-`Version Packages` pull request unmerged until all six have merged, so no
+Same ten steps, started only after R1's step 8 (D-REV-13). Step 1 merges
+the stacked CP-S1 to CP-S6 back to back in order, each rebased on `dev` and
+green before it merges, then wave 3's W3-F5 (its plan owns the change).
+Wave 2b's R1 starts only after this release's step 8. Step 2 hold: leave the
+`Version Packages` pull request unmerged until all six and W3-F5 have merged, so no
 release carries half the fire chain. Release notes (the changesets carry
 them; step 3 checks they say all of this): new nullable columns on
 `mastra_schedules`, added on first `init()`, no migration file; a host whose
 migration copies schedule rows by column list must include them;
 `ScheduleStatus` is unchanged and a completed one-off reads `paused` with
-`completedAt`; overlap default is `allow`; `ScheduleOperation` gains
-`preview`; `ScheduleTickRunCap` takes an input argument; rollback to 0.33.0
-ignores the new columns (a one-off row then has `cron = ''` and is
-`paused`, so it does not fire; an `active` one-off that has not fired would
-fail `invalid-cron` every pass until removed — documented).
+`completedAt`; overlap default is `allow` unless the host sets
+`defaultOverlapPolicy` on the tick and router (D-REV-10), which is how a host
+gets `skip` for its existing schedules; `at` accepts only absolute instants
+(D-REV-8); a failed admission hook never pauses a schedule (D-REV-5); the
+pass budget options (D-REV-7); the admission hook must be side-effect free or
+idempotent per scheduled fire; `ScheduleOperation` gains `preview`;
+`ScheduleTickRunCap` takes an input argument; the start inputs' `schedule`
+field is required; rollback to 0.31.0 as D-REV-9 states it.
+
+Superseded by D-REV-9 for the rollback baseline (0.31.0, not the previous wave release).
 
 ## Remaining
 
 Items this plan could not settle by reading, each with the writer step that
 does:
 
-- croner's answer for a one-shot ISO local date-time in a DST gap and in a
-  repeated hour (confidence moderate, from its README). CP-S2's tests assert
-  D-S4's rule; if CI shows croner resolves a gap time to an instant instead
-  of refusing, CP-S2 detects the gap by comparing the resolved instant's
-  local wall time (from `Intl.DateTimeFormat` with the same `timezone`) with
-  the requested one, and refuses on a mismatch. That comparison reads a
-  formatted time; it converts nothing.
-- Whether the 0.32.0 provenance decoders refuse unknown keys (D-1.6). CP-R1a
-  reads them and writes the matching changeset sentence.
+- (Removed by D-REV-8: the croner DST fallback for local one-off times. A
+  local time with a zone name for `at` is out of scope, reserved to the
+  repository owner's direction.)
+- (Settled by D-REV-9: the provenance decoders drop unknown keys.)
 - Ask 1 line numbers come from a delegated research pass over the base SHA;
-  CP-R1a and CP-R1b re-confirm each before editing.
+  CP-R1a, CP-R1b and CP-R1c re-confirm each before editing.
+- Brief-parity differences for the reply to the requester (D-REV-11 item
+  20): the run cap receives the firing schedule but no active-run count;
+  reason strings and fields are `run-capped` (brief: `run_cap`),
+  `catch-up-exceeded` (brief: `catch_up_exceeded`) and `windowMs` (brief:
+  `window`); overlap defaults to `allow` unless the host sets
+  `defaultOverlapPolicy`; `at` takes absolute instants only; a one-off is
+  `paused` plus `completedAt` rather than a new status.
 
 ## Owner rulings
 
