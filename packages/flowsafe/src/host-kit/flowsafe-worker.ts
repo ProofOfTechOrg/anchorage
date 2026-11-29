@@ -418,7 +418,11 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   notify?: (env: Env) => ApprovalNotificationSink | undefined;
   /** Write and deliver durable human notification intents for approvals and questions. */
   humanNotifications?: { deliver: (env: Env) => HumanNotificationDeliver };
-  /** Required for a caller to answer a question through the runs router. */
+  /**
+   * Required for a caller to answer a question through the runs router.
+   * When `context.storedSubmission` is true, resolve the principal's current
+   * role before authorizing the retained answer.
+   */
   authorizeAnswer?: (env: Env) => AuthorizeAnswer;
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;

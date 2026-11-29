@@ -95,6 +95,7 @@ const RUN_TERMINAL_ERROR_CODES = [
   'TIMED_OUT',
   'INTERRUPTED',
   'RUN_STATE_NOT_STORABLE',
+  'QUESTION_RESUME_FAILED',
 ] as const;
 
 export interface RunTerminalErrorEnvelope {
@@ -213,6 +214,7 @@ export interface RunLifecycleState {
    * (RUN_SETTLING_MARKERS).
    */
   stateNotStorableAt?: number;
+  questionResumeFailedAt?: number;
   economicOperations?: RunEconomicOperation[];
   scheduleDispatch?: RunScheduleDispatch;
   pause?: {
@@ -253,6 +255,7 @@ export const RUN_SETTLING_MARKERS = [
   'interruptedAt',
   'startOutcomeUnknownAt',
   'stateNotStorableAt',
+  'questionResumeFailedAt',
 ] as const satisfies readonly (keyof RunLifecycleState)[];
 
 type SettlingTimeMarker = Exclude<
@@ -282,6 +285,13 @@ export const RUN_FAILURE_MARKERS = {
     envelope: {
       code: 'RUN_STATE_NOT_STORABLE',
       message: RUN_STATE_NOT_STORABLE_MESSAGE,
+    },
+  },
+  questionResumeFailedAt: {
+    errorName: 'QuestionResumeFailedError',
+    envelope: {
+      code: 'QUESTION_RESUME_FAILED',
+      message: 'The question could not resume after repeated attempts.',
     },
   },
 } as const satisfies Partial<

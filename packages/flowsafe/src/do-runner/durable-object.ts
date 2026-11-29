@@ -115,6 +115,7 @@ import {
   RunnerRuntime,
   RunStateUnreadableError,
   type RunSummary,
+  RunTerminalConflictError,
   SuspensionChangedError,
   UnknownRunError,
 } from './runtime.js';
@@ -180,9 +181,9 @@ export interface DurableObjectRunOwnershipStore {
 export interface DurableObjectRunLifecycleHooks {
   /** Write question notification intents when the host has a human notification drain. */
   humanNotifications?: boolean;
-  /** Recheck an early answer against its recorded question before applying it. */
+  /** Recheck a stored submission using the submitter's current role. */
   authorizeAnswer?: AuthorizeAnswer;
-  /** Receive denied early-answer events. */
+  /** Receive audit events for discarded early answers. */
   audit?: ApprovalAuditSink;
   abandonApprovals(
     workflowId: string,
@@ -284,6 +285,18 @@ type RunLegTrigger = 'start' | 'resume' | 'deadline';
 
 class QuestionResumeUnresolvedError extends DoStatusError {
   readonly status = 503;
+}
+
+interface QuestionResumeRetry extends QuestionFingerprint {
+  questionId: string;
+  attempts: number;
+  nextAttemptAt: number;
+}
+
+interface QuestionRecovery {
+  workflowId: string;
+  runId: string;
+  retries?: QuestionResumeRetry[];
 }
 
 interface RunLegMarker {
@@ -715,7 +728,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const storage = this.state?.storage;
     if (!storage) return;
     await this.#armNextAlarm(Date.now() + RUN_OWNER_RECOVERY_DELAY_MS);
-    await storage.put(QUESTION_RECOVERY_KEY, { workflowId, runId });
+    const previous = await storage.get<QuestionRecovery>(QUESTION_RECOVERY_KEY);
+    if (previous?.workflowId !== workflowId || previous.runId !== runId)
+      await storage.put<QuestionRecovery>(QUESTION_RECOVERY_KEY, {
+        workflowId,
+        runId,
+      });
   }
 
   async #applyEarlyAnswer(
@@ -730,11 +748,27 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     const { workflowId, runId, questionId } = question;
     await this.#ensureRuntime().assertExistingRunAllowed(workflowId, runId);
-    await this.#armQuestionRecovery(workflowId, runId);
     const hooks = this.runLifecycle(this.env);
-    const allowed = await hooks?.authorizeAnswer?.(question, early.principal);
+    let decision: ApprovalAuditEvent['decision'] = 'denied';
+    let reason = 'forbidden';
     let fieldIds: string[] = [];
-    if (allowed === true) {
+    let allowed = false;
+    if (early.state === 'invalid') {
+      decision = 'error';
+      reason = 'invalid stored submission';
+    } else {
+      try {
+        allowed =
+          (await hooks?.authorizeAnswer?.(question, early.principal, {
+            storedSubmission: true,
+          })) === true;
+      } catch {
+        decision = 'error';
+        reason = 'authorization failed';
+      }
+    }
+    if (early.state === 'ready' && allowed) {
+      await this.#armQuestionRecovery(workflowId, runId);
       try {
         await answerQuestion(
           db,
@@ -748,18 +782,19 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         if (!(error instanceof AnswersInvalidError)) throw error;
         fieldIds = error.fieldIds;
+        reason = 'invalid answers';
       }
     }
     await deleteEarlyAnswer(db, question);
     const event: ApprovalAuditEvent = {
       action: 'question.early-answer',
       actor:
-        early.principal.kind === 'human'
+        early.principal?.kind === 'human'
           ? { id: early.principal.id, role: early.principal.role }
           : null,
       resource: `question:${workflowId}:${runId}:${questionId}`,
-      decision: 'denied',
-      reason: allowed === true ? 'invalid answers' : 'forbidden',
+      decision,
+      reason,
       detail: { fieldIds },
     };
     try {
@@ -795,6 +830,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           return (
             existing !== null &&
             existing.state !== 'answered' &&
+            existing.state !== 'expired' &&
             (existing.state !== 'open' ||
               !(await readEarlyAnswer(db, question)))
           );
@@ -810,7 +846,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       if (!current) return summary;
       try {
-        return await this.#recoverQuestionAnswers(
+        return await this.#recoverQuestionResumes(
           runtime,
           workflowId,
           current,
@@ -823,7 +859,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     });
   }
 
-  async #recoverQuestionAnswers(
+  async #recoverQuestionResumes(
     runtime: RunnerRuntime,
     workflowId: string,
     summary: RunSummary,
@@ -831,6 +867,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   ): Promise<RunSummary> {
     await this.#reconcileQuestions(workflowId, summary);
     const db = this.#questionDatabase();
+    let pending = false;
     if (db) {
       for (const question of currentQuestions(workflowId, summary)) {
         const stored = await getQuestion(
@@ -840,15 +877,17 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           question.questionId,
           question,
         );
-        if (stored?.state !== 'answered') continue;
-        await this.#armQuestionRecovery(workflowId, summary.runId);
-        const resumed = await this.#resumeQuestion(
+        if (stored?.state !== 'answered' && stored?.state !== 'expired')
+          continue;
+        pending = true;
+        const resumed = await this.#resumeSettledQuestion(
           runtime,
           db,
           stored,
           summary,
           armed,
         );
+        if (resumed === null) continue;
         return (
           resumed ??
           (await runtime.authoritativeStatus(workflowId, summary.runId)) ??
@@ -856,7 +895,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         );
       }
     }
-    await this.#clearQuestionRecovery();
+    if (!pending) await this.#clearQuestionRecovery();
     return summary;
   }
 
@@ -864,6 +903,89 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const storage = this.state?.storage;
     if (storage && (await storage.get(QUESTION_RECOVERY_KEY)) !== undefined)
       await storage.delete(QUESTION_RECOVERY_KEY);
+  }
+
+  async #resumeSettledQuestion(
+    runtime: RunnerRuntime,
+    db: ApprovalDatabase,
+    question: QuestionRecord,
+    summary: RunSummary,
+    armed: boolean,
+  ): Promise<RunSummary | null | undefined> {
+    const { workflowId, runId, questionId, stepKey, suspendedAt, resumeCount } =
+      question;
+    const storage = this.state?.storage;
+    const recovery = await storage?.get<QuestionRecovery>(
+      QUESTION_RECOVERY_KEY,
+    );
+    const retries =
+      recovery?.workflowId === workflowId && recovery.runId === runId
+        ? (recovery.retries ?? [])
+        : [];
+    const retry = retries.find(
+      (entry) =>
+        entry.questionId === questionId &&
+        sameQuestionSuspension(entry, question),
+    );
+    if (retry && retry.nextAttemptAt > Date.now()) return null;
+    if (recovery?.workflowId !== workflowId || recovery.runId !== runId)
+      await this.#armQuestionRecovery(workflowId, runId);
+    const settle = async () => {
+      const failed = await runtime.failQuestionResume(
+        workflowId,
+        runId,
+        question,
+      );
+      if (failed) {
+        await this.#reconcileQuestions(workflowId, failed);
+        await this.#finishQuestionResume(workflowId, failed);
+      }
+      return failed;
+    };
+    if (retry?.attempts === MAX_SUSPENSION_DEADLINE_ATTEMPTS) return settle();
+    try {
+      return await this.#resumeQuestion(runtime, db, question, summary, armed);
+    } catch (error) {
+      if (
+        isExecutionFenceRefusal(error) ||
+        isRunStartPendingError(error) ||
+        error instanceof RunStateUnreadableError ||
+        error instanceof RunTerminalConflictError
+      )
+        throw error;
+
+      const attempts = (retry?.attempts ?? 0) + 1;
+      const exhausted = attempts >= MAX_SUSPENSION_DEADLINE_ATTEMPTS;
+      const current = currentQuestions(workflowId, summary);
+      const now = Date.now();
+      await storage?.put<QuestionRecovery>(QUESTION_RECOVERY_KEY, {
+        workflowId,
+        runId,
+        retries: [
+          ...retries.filter(
+            (entry) =>
+              entry !== retry &&
+              current.some(
+                (candidate) =>
+                  candidate.questionId === entry.questionId &&
+                  sameQuestionSuspension(candidate, entry),
+              ),
+          ),
+          {
+            questionId,
+            stepKey,
+            suspendedAt,
+            resumeCount,
+            attempts,
+            nextAttemptAt: exhausted
+              ? now
+              : now + SUSPENSION_DEADLINE_RETRY_MS * 2 ** (attempts - 1),
+          },
+        ],
+      });
+      if (exhausted) return settle();
+      throw error;
+    }
   }
 
   async #resumeQuestion(
@@ -935,22 +1057,31 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         'question resume outcome is unresolved',
       );
     }
+    await this.#finishQuestionResume(workflowId, resumed);
+    return resumed;
+  }
+
+  async #finishQuestionResume(
+    workflowId: string,
+    summary: RunSummary,
+  ): Promise<void> {
+    const { runId } = summary;
     try {
-      if (remaining.length === 0) await this.#clearQuestionRecovery();
+      if (currentQuestions(workflowId, summary).length === 0)
+        await this.#clearQuestionRecovery();
       if (
         await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,
-          resumed,
+          summary,
         )
       )
         await this.#armNextAlarm();
-      this.#broadcastRunSummary(resumed);
+      this.#broadcastRunSummary(summary);
     } catch (error) {
       console.error('question resume finalization failed', error);
     }
-    await this.#reconcileApprovalsBestEffort(workflowId, runId, resumed);
-    return resumed;
+    await this.#reconcileApprovalsBestEffort(workflowId, runId, summary);
   }
 
   async #answerQuestion(
@@ -1063,7 +1194,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       if (
         isCurrent &&
-        !(await this.#resumeQuestion(runtime, db, stored, summary, false))
+        (await this.#resumeSettledQuestion(
+          runtime,
+          db,
+          stored,
+          summary,
+          false,
+        )) === undefined
       )
         throw new SuspensionChangedError(workflowId, runId, question.stepKey);
       return json(stored);
@@ -2242,16 +2379,32 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       if (!question || !db)
         throw new Error('deadline has no valid question record');
       await runtime.assertExistingRunAllowed(workflowId, runId);
+      await this.#armQuestionRecovery(workflowId, runId);
       const settled = await expireQuestion(db, question);
       if (settled?.state !== 'expired' && settled?.state !== 'answered')
         throw new QuestionNotOpenError('question is not open');
-      if (!(await this.#resumeQuestion(runtime, db, settled, summary, true))) {
-        await this.#reconcileFromAuthoritativeStatus(stored);
+      // Once the question's outcome is durable, recovery owns its delivery.
+      await this.#writeSuspensionDeadlines(workflowId, runId, stored, [
+        ...entriesWithoutStep(stored.entries, entry.step),
+        tombstoned(entry),
+      ]);
+      try {
+        const resumed = await this.#resumeSettledQuestion(
+          runtime,
+          db,
+          settled,
+          summary,
+          true,
+        );
+        if (resumed === undefined)
+          await this.#reconcileFromAuthoritativeStatus();
+      } catch (error) {
+        console.error('question deadline resume failed', error);
       }
       return;
     }
     try {
-      const recovered = await this.#recoverQuestionAnswers(
+      const recovered = await this.#recoverQuestionResumes(
         runtime,
         workflowId,
         summary,
@@ -2398,10 +2551,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       workflowId = stored.workflowId;
       runId = stored.runId;
     } else {
-      const pending = await this.state?.storage?.get<{
-        workflowId: string;
-        runId: string;
-      }>(QUESTION_RECOVERY_KEY);
+      const pending = await this.state?.storage?.get<QuestionRecovery>(
+        QUESTION_RECOVERY_KEY,
+      );
       if (!isPathSafeId(pending?.workflowId) || !isPathSafeId(pending?.runId))
         return;
       ({ workflowId, runId } = pending);
@@ -2435,7 +2587,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       return;
     }
-    const recovered = await this.#recoverQuestionAnswers(
+    const recovered = await this.#recoverQuestionResumes(
       runtime,
       workflowId,
       summary,
@@ -3447,7 +3599,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         if (currentQuestions(workflowId, summary).length > 0) {
           const current = await runtime.authoritativeStatus(workflowId, runId);
           if (current)
-            summary = await this.#recoverQuestionAnswers(
+            summary = await this.#recoverQuestionResumes(
               runtime,
               workflowId,
               current,

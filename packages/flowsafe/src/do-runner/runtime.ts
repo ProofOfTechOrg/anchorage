@@ -40,6 +40,7 @@ import {
   isExecutionPrincipalId,
   isExecutionPrincipalKind,
 } from '../approval-api/principal.js';
+import type { QuestionRecord } from '../approval-api/types.js';
 
 import {
   BREAKWATER_ACTOR_KEY,
@@ -4167,6 +4168,73 @@ export class RunnerRuntime {
           ),
         };
       }),
+    );
+  }
+
+  /** @internal Fail a question resume after exhausting its retry budget. */
+  async failQuestionResume(
+    workflowId: string,
+    runId: string,
+    {
+      stepKey,
+      suspendedAt,
+      resumeCount,
+    }: Pick<QuestionRecord, 'stepKey' | 'suspendedAt' | 'resumeCount'>,
+  ): Promise<RunSummary | undefined> {
+    const proof = await this.#assertResumeFence(workflowId, runId);
+    return this.#withRunLock(workflowId, runId, () =>
+      this.#withLifecycleLock(workflowId, runId, () =>
+        this.#retryOnRowChange(workflowId, runId, async () => {
+          const source = await this.#captureWorkflowStorage(workflowId);
+          const { state, row } = await this.#readForTransition(
+            source,
+            workflowId,
+            runId,
+          );
+          const provenance = runProvenance(state);
+          if (
+            proof &&
+            (provenance?.version !== 2 ||
+              provenance.startToken !== proof.startToken ||
+              source.tablePrefix !== proof.tablePrefix)
+          )
+            throw new RunStateUnreadableError(workflowId, runId);
+          const lifecycle = lifecycleFromRequestContext(state.requestContext);
+          const result = state.context?.[stepKey];
+          const attempt: unknown = Array.isArray(result)
+            ? result.at(-1)
+            : result;
+          const counts = new Map(provenance?.resumeCounts);
+          if (
+            state.status !== 'suspended' ||
+            lifecycle?.terminal ||
+            lifecycle?.transitionIntent ||
+            !Object.hasOwn(state.suspendedPaths ?? {}, stepKey) ||
+            attempt === null ||
+            typeof attempt !== 'object' ||
+            !('suspendedAt' in attempt) ||
+            attempt.suspendedAt !== suspendedAt ||
+            (counts.get(stepKey) ?? 0) !== resumeCount
+          )
+            return undefined;
+          const now = Date.now();
+          await this.#persistLifecycle(
+            workflowId,
+            runId,
+            { ...state, ...failedByMarker('questionResumeFailedAt', now) },
+            advanceLifecycle(lifecycle, { questionResumeFailedAt: now }),
+            now,
+            source,
+            row,
+          );
+          return this.#summaryAfterPersist(
+            workflowId,
+            runId,
+            source,
+            provenance,
+          );
+        }),
+      ),
     );
   }
 
