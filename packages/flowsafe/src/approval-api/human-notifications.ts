@@ -24,7 +24,8 @@ export interface HumanNotificationIntent {
   attempts: number;
 }
 
-type HumanNotificationApproval = Pick<
+/** The approval fields a notification delivery receives. */
+export type HumanNotificationApproval = Pick<
   ApprovalRecord,
   | 'id'
   | 'workflowId'
