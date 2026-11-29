@@ -853,7 +853,7 @@ const MANIFEST_FIELDS =
 const CONFIG_FIELDS =
   'id, description, inputSchema, outputSchema, execute, dryRunExecute, permissions, policies';
 const POLICY_FIELDS =
-  'networkEgress, idempotencyKeyMigration, writePermissions, evaluators, idempotencyStore, rateLimitStore, audit, fetch, requireEgressEnforcement';
+  'networkEgress, idempotencyKeyMigration, writePermissions, evaluators, idempotencyStore, rateLimitStore, audit, fetch, credentialHeaders, requireEgressEnforcement';
 
 describe('connector unknown fields', () => {
   it.each<[string, string, unknown]>([
@@ -962,6 +962,7 @@ describe('connector unknown fields', () => {
       rateLimitStore: new InMemoryRateLimitStore(),
       audit: new AuditLogger(),
       fetch: async () => new Response(null),
+      credentialHeaders: ['X-API-Key'],
       requireEgressEnforcement: true,
     };
     const config: Required<ConnectorConfig> = {
@@ -1209,6 +1210,7 @@ const POLICY_READ_CASES: Record<
     policies: { networkEgress: { allowedDomains: ['api.salesforce.com'] } },
   },
   fetch: null,
+  credentialHeaders: { policies: { credentialHeaders: ['X-API-Key'] } },
   requireEgressEnforcement: null,
   evaluators: null,
   writePermissions: null,
@@ -5915,6 +5917,53 @@ describe('createConnector egress-fetch runtime', () => {
     expect(result).toEqual({ status: 200 });
     expect(vendor.calls).toHaveLength(1);
     expect(vendor.calls[0]?.url).toBe('https://api.vendor.com/v1');
+  });
+
+  it.each([
+    'direct',
+    'single-tenant',
+  ])('strips a credential declared by %s policies from runtime.fetch redirects', async (policyKind) => {
+    const receivedKeys: (string | null)[] = [];
+    const policies = {
+      credentialHeaders: ['X-API-Key'],
+      fetch: async (url: string, init?: RequestInit) => {
+        receivedKeys.push(new Headers(init?.headers).get('x-api-key'));
+        return url === 'https://api.example.com/start'
+          ? new Response(null, { status: 302, headers: { location: '/final' } })
+          : new Response(null, { status: 200 });
+      },
+    };
+    const tool = createConnectorBase({
+      id: 'vendor.read',
+      description: 'Reads from the vendor',
+      permissions: { sideEffect: 'read', egress: ['api.example.com'] },
+      policies:
+        policyKind === 'direct'
+          ? policies
+          : singleTenantConnectorPolicies({
+              ...policies,
+              egress: { allowedDomains: ['api.example.com'] },
+              audit: { mode: 'development', allowUnaudited: true },
+              permissions: { principalPermissions: 'not-configured' },
+            }),
+      execute: async (_input, _context, runtime) => {
+        const response = await runtime.fetch('https://api.example.com/start', {
+          headers: { 'x-api-key': 'dummy-key' },
+        });
+        return { status: response.status };
+      },
+    });
+
+    await expect(run(tool, input)).resolves.toEqual({ status: 200 });
+    expect(receivedKeys).toEqual(['dummy-key', null]);
+  });
+
+  it('refuses invalid credential header names in connector policies at construction', () => {
+    expect(() =>
+      createConnectorBase(
+        connectorConfig({ policies: { credentialHeaders: ['X API Key'] } }),
+      ),
+    ).toThrow(TypeError);
   });
 
   it('denies an undeclared host at the runtime fetch and audits once', async () => {

@@ -530,7 +530,11 @@ actual host through runtime.fetch
 - accepts an absolute HTTP(S) URL string or URL object, not a `Request`;
 - validates exact hosts and leading `*.` wildcards on DNS label boundaries;
 - follows redirects manually and validates every hop;
-- strips `authorization`, `cookie`, and `proxy-authorization` across origins;
+- strips `authorization`, `cookie`, `proxy-authorization`, and every header
+  in `policies.credentialHeaders` on each followed redirect, including
+  same-origin redirects;
+- refuses HTTPS-to-HTTP redirects and changes to the effective port between
+  hops, except HTTP port 80 upgrading to HTTPS port 443;
 - applies normal 301, 302, and 303 method rewriting;
 - preserves bodies for 307 and 308 only when they can be replayed;
 - refuses one-shot stream bodies on a 307 or 308 redirect;
@@ -538,10 +542,20 @@ actual host through runtime.fetch
   standalone `egressFetch()`.
 
 Standalone `egressFetch(allowedHosts, options)` accepts an injected base
-`fetch`, a denial-to-error mapper, and `maxRedirects`. The guarded fetch returns
-the base response object unchanged, so runtime-specific response members remain
-available on the underlying value even though the portable TypeScript surface
-models only common response methods.
+`fetch`, a denial-to-error mapper, `maxRedirects`, and `credentialHeaders`.
+The guarded fetch returns the base response object unchanged, so
+runtime-specific response members remain available on the underlying value
+even though the portable TypeScript surface models only common response methods.
+
+Declare every secret-bearing header name in `policies.credentialHeaders` or in
+`credentialHeaders` for standalone `egressFetch()`. The names must be valid
+HTTP tokens and match case-insensitively.
+
+Configure the final endpoint directly if it needs credentials. If an endpoint
+responds to a write with a redirect, call it with `redirect: 'manual'` and
+handle the redirect response in the connector.
+
+For redirects, an omitted port counts as 80 for HTTP or 443 for HTTPS.
 
 If `redirect` is `manual`, the caller receives the 3xx and any follow-up
 fetch must go through the guard again. If it is `error`, a redirect response

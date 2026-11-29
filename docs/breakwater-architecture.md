@@ -179,7 +179,7 @@ The manifest declaration and injected fetch are separate checks:
 - `networkEgress()` compares the connector's declared hosts with deployment policy before execution.
 - `runtime.fetch` checks the actual URL and every redirect hop against the connector declaration.
 
-Cross-origin redirect hops strip credential headers. A 307/308 redirect with a one-shot stream body is refused because replaying it safely is impossible.
+`runtime.fetch` removes built-in and declared credential headers before each followed hop, including same-origin hops. It refuses HTTPS-to-HTTP redirects and effective port changes, except HTTP port 80 upgrading to HTTPS port 443. It also refuses 307/308 redirects that would replay a one-shot stream body. Declare secret-bearing header names in [`credentialHeaders`](connector-interface.md#runtime-fetch).
 
 This is not socket interception. Code that calls global `fetch`, opens a socket, or uses an SDK with an independent HTTP stack bypasses runtime-fetch enforcement. Inject `runtime.fetch` into compatible SDKs and apply infrastructure egress controls around the process. A connector using an independent transport declares `egressEnforcement: 'declaration-only'`, readable through `connectorEgressPosture()` and recorded in connector audit events as `detail.egressEnforcement`.
 

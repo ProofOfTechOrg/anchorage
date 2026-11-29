@@ -47,6 +47,8 @@ export const CONNECTOR_DECISIONS = Object.freeze({
   EGRESS_REDIRECT_URL_INVALID: decision('egress-fetch', false),
   EGRESS_REDIRECT_SCHEME_NOT_ALLOWED: decision('egress-fetch', false),
   EGRESS_REDIRECT_HOST_DENIED: decision('egress-fetch', false),
+  EGRESS_REDIRECT_SCHEME_DOWNGRADE: decision('egress-fetch', false),
+  EGRESS_REDIRECT_PORT_CHANGED: decision('egress-fetch', false),
   EGRESS_REDIRECT_UNVERIFIABLE: decision('egress-fetch', false),
   EGRESS_REDIRECT_LIMIT_EXCEEDED: decision('egress-fetch', false),
   EGRESS_REDIRECT_BODY_UNREPLAYABLE: decision('egress-fetch', false),
@@ -112,6 +114,8 @@ export type ConnectorDenialCode =
   | 'EGRESS_REDIRECT_URL_INVALID'
   | 'EGRESS_REDIRECT_SCHEME_NOT_ALLOWED'
   | 'EGRESS_REDIRECT_HOST_DENIED'
+  | 'EGRESS_REDIRECT_SCHEME_DOWNGRADE'
+  | 'EGRESS_REDIRECT_PORT_CHANGED'
   | 'EGRESS_REDIRECT_UNVERIFIABLE'
   | 'EGRESS_REDIRECT_LIMIT_EXCEEDED'
   | 'EGRESS_REDIRECT_BODY_UNREPLAYABLE'
@@ -203,6 +207,8 @@ const denialDetails = {
   EGRESS_REDIRECT_URL_INVALID: egressDetails,
   EGRESS_REDIRECT_SCHEME_NOT_ALLOWED: egressDetails,
   EGRESS_REDIRECT_HOST_DENIED: egressDetails,
+  EGRESS_REDIRECT_SCHEME_DOWNGRADE: egressDetails,
+  EGRESS_REDIRECT_PORT_CHANGED: egressDetails,
   EGRESS_REDIRECT_UNVERIFIABLE: egressDetails,
   EGRESS_REDIRECT_LIMIT_EXCEEDED: egressDetails,
   EGRESS_REDIRECT_BODY_UNREPLAYABLE: egressDetails,

@@ -77,6 +77,8 @@ const catalogue = {
   EGRESS_REDIRECT_URL_INVALID: ['egress-fetch', false],
   EGRESS_REDIRECT_SCHEME_NOT_ALLOWED: ['egress-fetch', false],
   EGRESS_REDIRECT_HOST_DENIED: ['egress-fetch', false],
+  EGRESS_REDIRECT_SCHEME_DOWNGRADE: ['egress-fetch', false],
+  EGRESS_REDIRECT_PORT_CHANGED: ['egress-fetch', false],
   EGRESS_REDIRECT_UNVERIFIABLE: ['egress-fetch', false],
   EGRESS_REDIRECT_LIMIT_EXCEEDED: ['egress-fetch', false],
   EGRESS_REDIRECT_BODY_UNREPLAYABLE: ['egress-fetch', false],
@@ -145,6 +147,18 @@ describe('connector decision catalogue', () => {
 });
 
 describe('connector denial metadata', () => {
+  it.each([
+    'EGRESS_REDIRECT_SCHEME_DOWNGRADE',
+    'EGRESS_REDIRECT_PORT_CHANGED',
+  ] as const)('accepts host and hop details for %s', (code) => {
+    expect(
+      captureConnectorDenialMetadata({
+        code,
+        details: { host: 'api.example.com', hop: 1 },
+      }),
+    ).toEqual({ code, details: { host: 'api.example.com', hop: 1 } });
+  });
+
   it('preserves legacy policy labels and messages without inferring their code', () => {
     const error = new ConnectorPolicyError('publish', 'rate-limit', 'blocked');
     expect(error).toMatchObject({

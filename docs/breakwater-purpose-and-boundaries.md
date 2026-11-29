@@ -121,8 +121,11 @@ Egress has two layers:
    against the connector's declaration.
 
 The guarded fetch rejects non-HTTP(S) URLs, undeclared hosts, excessive
-redirects, and non-replayable 307/308 stream bodies. It removes credential
-headers on cross-origin redirects.
+redirects, and non-replayable 307/308 stream bodies. It refuses HTTPS-to-HTTP
+redirects and effective port changes, except HTTP port 80 upgrading to HTTPS
+port 443. It removes built-in and declared credential headers on every
+followed redirect, including same-origin redirects. Declare secret-bearing
+header names in [`credentialHeaders`](connector-interface.md#runtime-fetch).
 
 This is not a process firewall. Global `fetch`, raw sockets, vendor SDKs using
 their own transport, and child processes do not pass through

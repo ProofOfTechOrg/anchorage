@@ -150,7 +150,7 @@ The full path from install to first approval is in [`docs/getting-started.md`](d
 - Pluggable asynchronous classifier with fail-closed timeout behavior
 - Agent-boundary RBAC and workflow-scoped host authorization
 - Permission manifests for side effects, declared egress, approval, idempotency, dry-run, background eligibility, and fixed-window rate limits
-- Per-hop egress enforcement for calls made through the injected connector runtime, including redirect checks and cross-origin credential stripping
+- Per-hop egress enforcement for calls made through the injected connector runtime. The guard strips built-in and declared credential headers on every followed redirect, including same-origin redirects. It refuses HTTPS-to-HTTP redirects and effective port changes, except HTTP port 80 upgrading to HTTPS port 443. Declare secret-bearing header names in [`credentialHeaders`](docs/connector-interface.md#runtime-fetch).
 - In-memory and D1-backed idempotency and rate-limit stores
 - Workflow and opaque isolation-scope evaluators
 - Approval-gated Claude Code and Codex connectors with argv separation, bounded execution, dry-run previews, and safe diagnostics

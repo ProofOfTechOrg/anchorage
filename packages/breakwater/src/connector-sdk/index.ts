@@ -930,6 +930,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   // fetch are frozen at construction — so build it ONCE.
   const baseEgressGuard = egressFetch(egress, {
     fetch: policies.fetch,
+    credentialHeaders: policies.credentialHeaders,
   });
   const inputSchema = config.inputSchema;
   const toolInputSchema =
