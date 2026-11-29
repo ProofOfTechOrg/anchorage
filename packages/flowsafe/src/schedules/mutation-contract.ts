@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Schedule, ScheduleUpdate } from '@mastra/core/storage';
+import type { Schedule } from '@mastra/core/storage';
 import type { ResourceOwner } from '../approval-api/resource-ownership.js';
 import { DoStatusError } from '../do-runner/do-status-error.js';
 import type { MutationEpochContext } from '../do-runner/execution-admission.js';
 import type { SignalDatabase } from '../signals/d1-shared.js';
+import type { FlowsafeScheduleUpdate } from './schedule-extensions.js';
 import type { AuthorizedSchedule } from './target-policy.js';
 
 export const FENCED_SCHEDULE_STORAGE: unique symbol = Symbol(
@@ -28,7 +29,7 @@ export interface FencedScheduleMutationCapability {
   ): Promise<Schedule | null>;
   updateSchedule(
     id: string,
-    patch: ScheduleUpdate,
+    patch: FlowsafeScheduleUpdate,
     context: MutationEpochContext,
   ): Promise<Schedule>;
   pauseSchedule(id: string, context: MutationEpochContext): Promise<Schedule>;
