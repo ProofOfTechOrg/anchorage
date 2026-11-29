@@ -269,6 +269,7 @@ Other route factories accept a `basePath` when the exact public prefix is host-s
 - `buildAgentRouter` for the metadata-only public catalog and run routes
 - `buildResumeRun` to compose approval-only agent resume with generic workflow resume
 - `notify` for reviewer delivery
+- `humanNotifications` for durable reviewer delivery
 - `artifactStore(env)` to build the R2 purger from the current invocation and pair artifact deletion with snapshot retention
 - `storageTablePrefix` to target the same prefix-aware D1 tables as runtime storage
 - `backgroundTasks` for task cleanup
@@ -299,8 +300,9 @@ The fixed maintenance Durable Object schedules these independent duties:
 3. Retention purge
 4. Schedule fire tick, when enabled
 5. Notification dispatch, when enabled
-6. Remote-step notification recovery, when enabled
-7. Remote-step expiry, when enabled
+6. Human notification delivery, when enabled
+7. Remote-step notification recovery, when enabled
+8. Remote-step expiry, when enabled
 
 Each alarm persists its successor before running exactly one due duty. If several duties are due, the object schedules an immediate follow-up alarm. A termination during one duty cannot starve another duty or break the alarm chain.
 
@@ -314,6 +316,10 @@ Within the purge invocation, each domain is failure-isolated:
 - schedule trigger history;
 - terminal background tasks;
 - host-owned extra duties.
+
+For [durable human notifications](approval-system.md#durable-delivery), configure `humanNotifications.deliver` to return the delivery function for the current environment. Set `maintenance.humanNotificationIntervalMs` to a positive integer in milliseconds and pass `humanNotifications` in the runner lifecycle configuration as well. The approval D1 binding must support transactional `batch`. Flowsafe creates `flowsafe_human_notification_intents` on demand.
+
+The duty runs while the execution fence is `open` or `draining` and attempts up to 25 intents per tick. Pending intents appear as `pending-human-notifications` in the drain inventory, including those awaiting a retry or held by a delivery claim. Read `nextHumanNotificationAt`, `lastHumanNotificationAt`, `lastHumanNotificationAttemptAt`, and `lastHumanNotificationError` at `GET /admin/maintenance-status`.
 
 If your host uses a remote-step journal, configure `remoteStepExpiryTick` to return `createRemoteStepExpirySweep({ journal })` from `@proofoftech/flowsafe/host-kit`. Set `maintenance.remoteStepExpiryIntervalMs` to a positive integer in milliseconds. Configure both settings to enable the duty. The duty runs while the execution fence is `open` or `draining`.
 
@@ -329,6 +335,7 @@ TTL retention, authorized domain deletion, and deployment decommissioning are se
 | --- | --- |
 | Workflow snapshots | Terminal-only TTL; suspended and running rows stay |
 | Approvals | Approved/rejected-only TTL; open rows stay |
+| Human notification intents | Approval retention TTL for delivered and failed intents. Intents also expire when their approval record is removed |
 | Threads and messages | Opt-in idle-thread TTL; messages delete with the thread |
 | Resources and working memory | No TTL; explicit host teardown or deployment decommissioning |
 | Notifications | Opt-in terminal-row TTL; pending rows stay |

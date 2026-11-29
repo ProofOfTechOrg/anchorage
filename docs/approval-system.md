@@ -178,6 +178,14 @@ When constructing `ApprovalService` or `buildHostApprovalService` directly, supp
 
 `ApprovalStreamSink` carries mutation events to the live hub. It is also contained and must not be treated as the source of record truth.
 
+### Durable delivery
+
+Configure `humanNotifications.deliver` and `maintenance.humanNotificationIntervalMs` to deliver human notifications from the [maintenance Durable Object](deployment-reference.md#alarm-driven-maintenance). Flowsafe commits a notification intent in the same D1 batch as each new approval or SLA escalation. You can use `notify` alongside durable delivery.
+
+Your delivery function receives the intent, the current approval record, and an `AbortSignal`. Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s and retries timeouts. Delivery is at least once. Deduplicate by `intent.id` because a crash after the transport accepts a notification can trigger another delivery with the same ID.
+
+Approval reads include `deliveryState` when an intent is retained and durable notifications are enabled. The state describes the escalation intent when present, or the creation intent otherwise. It is `pending` while delivery is outstanding, `delivered` after acknowledgement, or `failed` after ten unsuccessful attempts.
+
 ## Dashboard and live updates
 
 `@proofoftech/flowsafe/approval-ui` provides:
@@ -216,6 +224,7 @@ Do not call public `prepare()` for durable-agent recovery. It is an initial-exec
 ## Retention and audit
 
 - `purgeExpiredApprovals()` deletes only `approved` and `rejected` records past the configured age.
+- Approval retention removes delivered and failed notification intents past that age. It also removes intents whose approval record is gone.
 - Deployment decommissioning deletes the bound D1 database after credentials and traffic have been revoked.
 - Approval audit events use the same structural sink as Breakwater. Decision and connector-approval events identify `tool-call`, `suspension`, or `run` scope without recording connector inputs.
 - The full `ApprovalRecord` may contain reviewer context. Treat notification and stream sinks as organization-confidential channels.

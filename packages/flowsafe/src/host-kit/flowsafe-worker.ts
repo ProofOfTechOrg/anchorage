@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { drainHumanNotifications } from '../approval-api/human-notifications.js';
 import type {
   ActorContext,
   ActorResolver,
@@ -9,6 +10,7 @@ import type {
   ApprovalService,
   ApprovalStore,
   ApprovalStreamSink,
+  HumanNotificationDeliver,
   SelfDecisionPolicy,
 } from '../approval-api/index.js';
 import {
@@ -38,6 +40,7 @@ import {
 import { isRefusalStatus, refusalBody } from '../do-runner/do-status-error.js';
 import type { DurableObjectRunLifecycleHooks } from '../do-runner/durable-object.js';
 import {
+  assertMutationEpoch,
   InvalidMutationEpochError,
   normalizeMutationEpoch,
 } from '../do-runner/execution-admission.js';
@@ -191,12 +194,14 @@ export interface MaintenanceHealth {
   nextPurgeAt: number;
   nextTickAt?: number;
   nextNotificationAt?: number;
+  nextHumanNotificationAt?: number;
   nextRemoteStepRecoveryAt?: number;
   nextRemoteStepExpiryAt?: number;
   lastSweepAt?: number;
   lastPurgeAt?: number;
   lastTickAt?: number;
   lastNotificationAt?: number;
+  lastHumanNotificationAt?: number;
   lastRemoteStepRecoveryAt?: number;
   lastRemoteStepExpiryAt?: number;
   lastDeadlineAt?: number;
@@ -204,6 +209,7 @@ export interface MaintenanceHealth {
   lastPurgeAttemptAt?: number;
   lastTickAttemptAt?: number;
   lastNotificationAttemptAt?: number;
+  lastHumanNotificationAttemptAt?: number;
   lastRemoteStepRecoveryAttemptAt?: number;
   lastRemoteStepExpiryAttemptAt?: number;
   lastDeadlineAttemptAt?: number;
@@ -211,6 +217,7 @@ export interface MaintenanceHealth {
   lastPurgeError?: string;
   lastTickError?: string;
   lastNotificationError?: string;
+  lastHumanNotificationError?: string;
   lastRemoteStepRecoveryError?: string;
   lastRemoteStepExpiryError?: string;
   lastDeadlineError?: string;
@@ -397,6 +404,8 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   buildResumeRun?: (fallback: ResumeRunFn, env: Env) => ResumeRunFn;
   /** Reviewer-facing notification transport used by the same service. */
   notify?: (env: Env) => ApprovalNotificationSink | undefined;
+  /** Write and deliver durable human notification intents for approvals. */
+  humanNotifications?: { deliver: (env: Env) => HumanNotificationDeliver };
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;
 }
@@ -421,7 +430,8 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
    * Recurrence intervals for the singleton maintenance Durable Object. Every
    * duty receives its own alarm invocation; `tickIntervalMs` is required when
    * `scheduleTick` is configured and omitted otherwise, and
-   * `notificationIntervalMs` likewise with `notificationTick`, and
+   * `notificationIntervalMs` likewise with `notificationTick`,
+   * `humanNotificationIntervalMs` with `humanNotifications`,
    * `remoteStepRecoveryIntervalMs` with `remoteStepRecoveryTick`, and
    * `remoteStepExpiryIntervalMs` with `remoteStepExpiryTick`.
    */
@@ -430,6 +440,7 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
     purgeIntervalMs: number;
     tickIntervalMs?: number;
     notificationIntervalMs?: number;
+    humanNotificationIntervalMs?: number;
     remoteStepRecoveryIntervalMs?: number;
     remoteStepExpiryIntervalMs?: number;
     /** Deadline duty cadence. Defaults to sweepIntervalMs. */
@@ -690,7 +701,11 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
     ? createHubTopology(env.HUB, env.DEPLOYMENT_IDENTITY_SECRET)
     : undefined;
   const service = buildConfiguredApprovalService(config, env, topology, {
-    store: approvalStoreFactoryFor(env.DB, storageTablePrefix).store(),
+    store: approvalStoreFactoryFor(
+      env.DB,
+      storageTablePrefix,
+      config.humanNotifications !== undefined,
+    ).store(),
     executionFence: executionFenceForEnv(env),
     workflowTablePrefix: (storageTablePrefix ?? '').toLowerCase(),
     waitUntil: options.waitUntil,
@@ -822,6 +837,7 @@ export type MaintenanceDuty =
   | 'purge'
   | 'tick'
   | 'notification'
+  | 'humanNotification'
   | 'remoteStepRecovery'
   | 'remoteStepExpiry';
 
@@ -1435,6 +1451,12 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
     config.storageTablePrefix,
     'storageTablePrefix',
   );
+  const approvalFactory = (env: Env) =>
+    approvalStoreFactoryFor(
+      env.DB,
+      storageTablePrefix,
+      config.humanNotifications !== undefined,
+    );
   const adminSettlementCursors = new WeakMap<
     Env['DB'],
     BoundReservationSettlementCursor
@@ -1449,7 +1471,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
     stream: ApprovalStreamSink | undefined,
     mutationEpoch: number | undefined,
   ) => {
-    const storeFactory = approvalStoreFactoryFor(env.DB, storageTablePrefix);
+    const storeFactory = approvalFactory(env);
     const buildService = (store: ApprovalStore) =>
       buildConfiguredApprovalService(config, env, topology, {
         store,
@@ -1625,7 +1647,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
       recordFailure('start-reservation-abandoned-purge', error);
     }
     const approvalPurge = await runApprovalRetentionPurge({
-      store: approvalStoreFactoryFor(env.DB, storageTablePrefix).store(),
+      store: approvalFactory(env).store(),
       retentionDays: env.APPROVAL_RETENTION_DAYS,
       trigger,
     });
@@ -1747,6 +1769,50 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
     return failures.length === 0
       ? { ok: true, value: undefined }
       : { ok: false, error: failures.join('; ') };
+  }
+
+  async function runHumanNotificationDuty(
+    env: Env,
+  ): Promise<MaintenanceOutcome> {
+    const notifications = config.humanNotifications;
+    if (!notifications) {
+      return {
+        ok: false,
+        error: 'humanNotification duty requires humanNotifications',
+      };
+    }
+    try {
+      const epoch = normalizeMutationEpoch(
+        typeof epochSource === 'function' ? epochSource(env) : epochSource,
+      );
+      const fence = await executionFenceForEnv(env).read();
+      assertMutationEpoch(fence, epoch);
+      if (!admitsDrainableExecution(fence)) {
+        return { ok: true, value: undefined };
+      }
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          type: 'human-notification-fence-error',
+          reason: hostErrorText(error, true),
+        }),
+      );
+      return { ok: true, value: undefined };
+    }
+    const store = approvalFactory(env).store();
+    const result = await drainHumanNotifications({
+      db: env.DB,
+      getApproval: (id) => store.get(id),
+      deliver: notifications.deliver(env),
+    });
+    console.log(
+      JSON.stringify({
+        type: 'human-notification',
+        trigger: 'humanNotification',
+        result,
+      }),
+    );
+    return { ok: true, value: undefined };
   }
 
   // A host-injected tick is its OWN failure-isolated duty (own try/catch, own
@@ -2135,13 +2201,16 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         if (duty === 'deadline') {
           return await runDeadlineDuty(env, duty, context);
         }
+        if (duty === 'humanNotification') {
+          return await runHumanNotificationDuty(env);
+        }
         if (duty === 'sweep') {
           const hub = env.HUB;
           const hubTopology = hub
             ? createHubTopology(hub, env.DEPLOYMENT_IDENTITY_SECRET)
             : undefined;
           return await runSlaSweepMaintenance({
-            store: approvalStoreFactoryFor(env.DB, storageTablePrefix).store(),
+            store: approvalFactory(env).store(),
             systemPrincipal: maintenancePrincipal(config.systemPrincipalId),
             deploymentTag: env.DEPLOYMENT_TENANT,
             queue: auditQueueFor(env),
@@ -2204,6 +2273,7 @@ const DUTY_ORDER = [
   'purge',
   'tick',
   'notification',
+  'humanNotification',
   'remoteStepRecovery',
   'remoteStepExpiry',
 ] as const;
@@ -2229,6 +2299,7 @@ export function createFlowsafeMaintenanceDurableObject<
     purge: config.maintenance.purgeIntervalMs,
     tick: config.maintenance.tickIntervalMs,
     notification: config.maintenance.notificationIntervalMs,
+    humanNotification: config.maintenance.humanNotificationIntervalMs,
     remoteStepRecovery: config.maintenance.remoteStepRecoveryIntervalMs,
     remoteStepExpiry: config.maintenance.remoteStepExpiryIntervalMs,
   };
@@ -2250,6 +2321,14 @@ export function createFlowsafeMaintenanceDurableObject<
         `${interval} and ${builder} must either both be configured or both be absent`,
       );
     }
+  }
+  if (
+    (intervals.humanNotification === undefined) !==
+    (config.humanNotifications === undefined)
+  ) {
+    throw new Error(
+      'humanNotificationIntervalMs and humanNotifications must either both be configured or both be absent',
+    );
   }
   const worker = createFlowsafeWorker(config);
   const boundReservationCursorKey = `${MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY}:${config.storageTablePrefix?.toLowerCase() ?? ''}`;
@@ -2623,6 +2702,12 @@ const DUTY_HEALTH_FIELDS = {
     last: 'lastNotificationAt',
     attempt: 'lastNotificationAttemptAt',
     error: 'lastNotificationError',
+  },
+  humanNotification: {
+    next: 'nextHumanNotificationAt',
+    last: 'lastHumanNotificationAt',
+    attempt: 'lastHumanNotificationAttemptAt',
+    error: 'lastHumanNotificationError',
   },
   remoteStepRecovery: {
     next: 'nextRemoteStepRecoveryAt',

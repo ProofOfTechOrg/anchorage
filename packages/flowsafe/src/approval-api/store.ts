@@ -60,6 +60,8 @@ export interface ApprovalPatch {
 export interface ApprovalTransitionOptions {
   /** Human decisions must lose their CAS once the run has a terminal fence. */
   requireRunDecidable?: boolean;
+  /** Queue an escalation notification with the transition when enabled. */
+  humanNotification?: 'escalated';
 }
 
 export interface ApprovalStore {

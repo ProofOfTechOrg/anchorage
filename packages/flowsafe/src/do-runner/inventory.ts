@@ -46,7 +46,11 @@ import {
   DEPLOYMENT_SENTINEL_TABLE,
   EXECUTION_FENCE_TABLE,
 } from '#deployment-identity-protocol';
-import { APPROVALS_TABLE, OPEN_STATUSES } from '../approval-api/types.js';
+import {
+  APPROVALS_TABLE,
+  HUMAN_NOTIFICATION_INTENTS_TABLE,
+  OPEN_STATUSES,
+} from '../approval-api/types.js';
 import { missingTableReadsEmpty } from './cause-chain.js';
 import {
   BACKGROUND_TASK_TERMINAL_STATUSES,
@@ -126,6 +130,7 @@ export const INVENTORY_CATEGORIES = [
   'approvals-waiting',
   'schedule-deferred-dispatches',
   'pending-notifications',
+  'pending-human-notifications',
   'background-tasks',
   'resource-owners',
   'start-reservations',
@@ -320,6 +325,11 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     table: APPROVALS_TABLE,
     purpose: 'the durable approval queue — one record per suspended decision',
     accounting: { category: 'approvals-waiting' },
+  },
+  {
+    table: HUMAN_NOTIFICATION_INTENTS_TABLE,
+    purpose: 'durable notification intents for human decisions',
+    accounting: { category: 'pending-human-notifications' },
   },
   {
     table: DEPLOYMENT_SENTINEL_TABLE,
@@ -551,6 +561,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       class: 'work',
       table: NOTIFICATIONS_TABLE,
       holds: 'a pending agent-inbox notification, due or not yet due',
+    },
+    {
+      category: 'pending-human-notifications',
+      class: 'work',
+      table: HUMAN_NOTIFICATION_INTENTS_TABLE,
+      holds: 'a human notification that is pending delivery',
     },
     {
       category: 'background-tasks',
@@ -1244,6 +1260,19 @@ export class DeploymentInventory {
           totalsBinds: [now, now],
         };
       }
+      case 'pending-human-notifications':
+        return {
+          key: ['id'],
+          detail: [
+            'record_kind',
+            'record_id',
+            'event',
+            'attempts',
+            'next_attempt_at',
+          ],
+          where: "state = 'pending'",
+          binds: [],
+        };
       case 'background-tasks':
         // Nonterminal is the complement of what the background-task TTL reaps,
         // so a task this reports as outstanding is exactly a task retention

@@ -14,6 +14,10 @@
 // `@proofoftech/flowsafe/host-kit/module` — which only authors (who already
 // depend on breakwater for their connectors) need to reach for. See module.ts.
 
+export type {
+  HumanNotificationDeliver,
+  HumanNotificationIntent,
+} from '../approval-api/human-notifications.js';
 export {
   assertMutationEpoch,
   type D1RunExecutionIdentity,

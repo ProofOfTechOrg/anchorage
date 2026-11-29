@@ -1666,6 +1666,122 @@ describe('createFlowsafeWorker fetch pipeline', () => {
 });
 
 describe('createFlowsafeWorker maintenance duties', () => {
+  it('schedules human notification delivery and records its maintenance health', async () => {
+    const now = 100_000;
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const { env } = makeEnv();
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const config = {
+      workflows: WORKFLOWS,
+      systemPrincipalId: 'composer-system',
+      buildVerifier: () => staticTokenVerifier(ACTORS),
+      maintenance: {
+        sweepIntervalMs: 60_000,
+        purgeIntervalMs: 60_000,
+        humanNotificationIntervalMs: 1_000,
+      },
+    } satisfies FlowsafeWorkerConfig<FlowsafeWorkerEnv>;
+    expect(() => createFlowsafeMaintenanceDurableObject(config)).toThrow(
+      /humanNotificationIntervalMs and humanNotifications/,
+    );
+
+    const Maintenance = createFlowsafeMaintenanceDurableObject({
+      ...config,
+      humanNotifications: { deliver: () => deliver },
+    });
+    const state = new Map<string, unknown>();
+    let alarmAt: number | null = null;
+    const transaction: MaintenanceStorageTransaction = {
+      get: async <T>(key: string) => state.get(key) as T | undefined,
+      put: async (key, value) => {
+        state.set(key, value);
+      },
+      setAlarm: async (value) => {
+        alarmAt = Number(value);
+      },
+    };
+    const maintenance = new Maintenance(
+      {
+        id: { name: MAINTENANCE_INSTANCE_NAME },
+        storage: {
+          ...transaction,
+          getAlarm: async () => alarmAt,
+          transaction: async (run) => run(transaction),
+        },
+      },
+      env,
+    );
+    const at = new Date(now).toISOString();
+    await approvalStoreFactoryFor(env.DB, undefined, true).store().create({
+      id: 'request',
+      workflowId: 'wf',
+      runId: 'run-request',
+      title: 'Review a request',
+      connectors: [],
+      priority: 'normal',
+      status: 'pending',
+      createdAt: at,
+      updatedAt: at,
+    });
+    capturedLogs();
+    const headers = deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET);
+    const ensured = await maintenance.fetch(
+      new Request('http://maintenance/ensure', { method: 'POST', headers }),
+    );
+    expect(await ensured.json()).toMatchObject({
+      nextHumanNotificationAt: now,
+    });
+    for (let alarm = 0; alarm < 4; alarm++) await maintenance.alarm();
+
+    expect(deliver).toHaveBeenCalledOnce();
+    const status = await maintenance.fetch(
+      new Request('http://maintenance/status', { headers }),
+    );
+    expect(await status.json()).toMatchObject({
+      nextHumanNotificationAt: now + 1_000,
+      lastHumanNotificationAt: now,
+      lastHumanNotificationAttemptAt: now,
+    });
+  });
+
+  it('idles human notification delivery behind the fence and drains when it reopens', async () => {
+    const { env } = makeEnv();
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const humanNotifications = { deliver: () => deliver };
+    const worker = makeWorker({ humanNotifications });
+    const lifecycle = createFlowsafeRunnerLifecycle(
+      { systemPrincipalId: 'composer-system', humanNotifications },
+      env,
+    );
+    await lifecycle.reconcileApprovals?.('wf', {
+      runId: 'run-request',
+      status: 'suspended',
+      suspended: [['gate']],
+      suspendedAt: { gate: 1 },
+      requestedBy: 'operator',
+      requestedByKind: 'human',
+    });
+    const fence = executionFenceFor(env.DB);
+    await fence.seed('open');
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    capturedLogs();
+
+    expect(
+      await worker.runMaintenanceDuty('humanNotification', env),
+    ).toMatchObject({ ok: true });
+    expect(deliver).not.toHaveBeenCalled();
+    await fence.transition({ expected: 'migration-locked', next: 'open' });
+    expect(
+      await worker.runMaintenanceDuty('humanNotification', env),
+    ).toMatchObject({ ok: true });
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ event: 'created', attempts: 0 }),
+      expect.objectContaining({ runId: 'run-request' }),
+      expect.any(AbortSignal),
+    );
+  });
+
   it('schedules the configured remote-step expiry duty and reports its health', async () => {
     const now = 100_000;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);

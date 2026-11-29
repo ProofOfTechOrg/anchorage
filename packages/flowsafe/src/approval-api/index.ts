@@ -61,6 +61,10 @@ export {
   resumeViaRuntime,
 } from './grants.js';
 export type {
+  HumanNotificationDeliver,
+  HumanNotificationIntent,
+} from './human-notifications.js';
+export type {
   AutomatedExecutionPrincipal,
   AutomatedPrincipalKind,
   ExecutionPrincipal,

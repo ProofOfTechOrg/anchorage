@@ -52,6 +52,38 @@
 // the same guarantee this purge relies on for a decided-then-purged record.
 
 import type { ApprovalStore } from './store.js';
+import {
+  APPROVALS_TABLE,
+  type ApprovalDatabase,
+  type ApprovalPreparedStatement,
+  HUMAN_NOTIFICATION_INTENTS_TABLE,
+} from './types.js';
+
+export function preparePurgeExpiredApprovalNotifications(
+  db: ApprovalDatabase,
+  expiredApprovals: string,
+  bindings: unknown[],
+  cutoffIso: string,
+  limit: number,
+): [ApprovalPreparedStatement, ApprovalPreparedStatement] {
+  const table = HUMAN_NOTIFICATION_INTENTS_TABLE;
+  return [
+    db
+      .prepare(`DELETE FROM ${table}
+        WHERE record_kind = 'approval' AND record_id IN (${expiredApprovals})`)
+      .bind(...bindings),
+    db
+      .prepare(`DELETE FROM ${table} WHERE id IN (
+        SELECT intent.id FROM ${table} AS intent
+        WHERE (state IN ('delivered', 'failed') AND updated_at < ?)
+           OR (record_kind = 'approval' AND NOT EXISTS (
+             SELECT 1 FROM ${APPROVALS_TABLE} WHERE id = intent.record_id
+           ))
+        LIMIT ?
+      )`)
+      .bind(Date.parse(cutoffIso), limit),
+  ];
+}
 
 export interface PurgeExpiredApprovalsOptions {
   /**
@@ -75,7 +107,7 @@ export interface PurgeExpiredApprovalsOptions {
 /**
  * Deletes decided approval records past their retention TTL. Trusted
  * maintenance code — deliberately not a service method or HTTP route. Returns
- * the number of deleted records.
+ * the number of deleted approval records.
  */
 export async function purgeExpiredApprovals(
   store: ApprovalStore,

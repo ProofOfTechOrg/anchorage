@@ -47,7 +47,10 @@ import {
   D1ApprovalStoreFactory,
   RESOURCE_OWNERSHIP_TABLE,
 } from '../approval-api/index.js';
-import { APPROVALS_TABLE } from '../approval-api/types.js';
+import {
+  APPROVALS_TABLE,
+  HUMAN_NOTIFICATION_INTENTS_TABLE,
+} from '../approval-api/types.js';
 import { createScheduleStorageDomains } from '../schedules/storage.js';
 import {
   D1SubscriptionStoreFactory,
@@ -458,17 +461,19 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     await createResourceOwnershipSchema(binding as never);
     // The approval store creates its schema lazily on first use; a create is
     // the cheapest way to make it happen without hand-writing its DDL here.
-    await new D1ApprovalStoreFactory(binding as never).store().create({
-      id: 'apr-census',
-      workflowId: 'gated',
-      runId: 'abc_r1',
-      title: 'census',
-      connectors: [],
-      priority: 'normal',
-      status: 'pending',
-      createdAt: new Date(0).toISOString(),
-      updatedAt: new Date(0).toISOString(),
-    });
+    await new D1ApprovalStoreFactory(binding, { humanNotifications: true })
+      .store()
+      .create({
+        id: 'apr-census',
+        workflowId: 'gated',
+        runId: 'abc_r1',
+        title: 'census',
+        connectors: [],
+        priority: 'normal',
+        status: 'pending',
+        createdAt: new Date(0).toISOString(),
+        updatedAt: new Date(0).toISOString(),
+      });
     await new StartIdempotencyStore(binding as never).reserve({
       key: 'census-key',
       owner: { kind: 'human', id: 'ada' },
@@ -574,6 +579,27 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
           accounting.informational?.includes(descriptor.category) === true,
       );
     }
+  });
+
+  it('treats a claimed or deferred human notification as work until it settles', async () => {
+    const { sqlite, binding } = await fullyProvisioned();
+    const inventory = new DeploymentInventory(binding as InventoryDatabase, {
+      now: () => 0,
+    });
+    sqlite.exec(`UPDATE ${HUMAN_NOTIFICATION_INTENTS_TABLE}
+      SET next_attempt_at = 60000, claimed_until = 60000`);
+
+    expect(await inventory.read('pending-human-notifications')).toMatchObject({
+      class: 'work',
+      table: HUMAN_NOTIFICATION_INTENTS_TABLE,
+      count: 1,
+    });
+    sqlite.exec(
+      `UPDATE ${HUMAN_NOTIFICATION_INTENTS_TABLE} SET state = 'delivered'`,
+    );
+    expect(await inventory.read('pending-human-notifications')).toMatchObject({
+      count: 0,
+    });
   });
 
   it('the flowsafe census matches the flowsafe_ tables a provisioned deployment actually has', async () => {

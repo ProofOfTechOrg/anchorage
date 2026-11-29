@@ -1556,6 +1556,7 @@ export async function sweepSLA(
         candidate.id,
         ['pending', 'claimed'],
         { status: 'escalated', escalatedAt: nowIso, updatedAt: nowIso },
+        { humanNotification: 'escalated' },
       );
       // null = lost a race (decided or escalated concurrently) — skip quietly.
       if (!updated) continue;

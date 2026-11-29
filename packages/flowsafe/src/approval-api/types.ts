@@ -9,6 +9,20 @@ import {
   type ExecutionPrincipalKind,
 } from './principal.js';
 
+/** The structural approval store binding for D1 and compatible adapters. */
+export interface ApprovalDatabase {
+  prepare(query: string): ApprovalPreparedStatement;
+  /** The outbox requires a transactional batch with D1 result envelopes. */
+  batch?(statements: ApprovalPreparedStatement[]): Promise<unknown[]>;
+}
+
+export interface ApprovalPreparedStatement {
+  bind(...values: unknown[]): ApprovalPreparedStatement;
+  first<T = unknown>(): Promise<T | null>;
+  run(): Promise<unknown>;
+  all<T = unknown>(): Promise<{ results: T[] }>;
+}
+
 export type ApprovalStatus =
   | 'pending'
   | 'claimed'
@@ -102,6 +116,8 @@ export type ConnectorApprovalGrant =
  * there — and a restated table name is one a rename silently leaves behind.
  */
 export const APPROVALS_TABLE = 'flowsafe_approvals';
+export const HUMAN_NOTIFICATION_INTENTS_TABLE =
+  'flowsafe_human_notification_intents';
 
 /**
  * Statuses that still await a decision. 'escalated' stays decidable —
@@ -243,6 +259,8 @@ export interface ApprovalRecord {
   toolCallId?: string;
   priority: ApprovalPriority;
   status: ApprovalStatus;
+  /** Delivery state of the latest retained notification intent. */
+  deliveryState?: 'pending' | 'delivered' | 'failed';
   requestedBy?: string;
   /**
    * Principal kind paired with `requestedBy`. Missing only on legacy rows and
