@@ -158,9 +158,9 @@ A resumed durable leg runs the check before each step, so a thread whose history
 
 ### Structured output
 
-Set `structuredOutput: {}` when you construct a guarded agent, then pass `structuredOutput: { schema }` to `generate()`. Use a Zod 4 schema defined in trusted host code. The result contains the validated `object`, SHA-256 digests of the schema and object, the number of repairs, and any provider token counts for the accepted attempt.
+Set `structuredOutput: {}` when you construct a guarded agent, then pass `structuredOutput: { schema }` to `generate()`. Use a Zod 4 schema defined in trusted host code. Breakwater sends schema text directly to the provider without evaluating it against input policies. The result contains the validated `object`, SHA-256 digests of the schema and object, and the number of repairs.
 
-Breakwater authorizes the call and evaluates the input before calling the model directly. Validation failures can trigger repairs. Each repair adds a message with issue paths and codes, then passes through the input policies. Breakwater evaluates the validated value on the `object` and `answer` channels before returning it or saving the exchange to an explicitly named memory thread. A refusal throws `GuardedStructuredOutputRefusedError`. Exhausted repairs throw `GuardedStructuredOutputInvalidError` with issue paths. The structured audit event records digests and token counts.
+Breakwater authorizes the call and evaluates the input before calling the model directly. Validation failures can trigger repairs. Each repair adds a message with issue paths and codes, then passes through the input policies. Breakwater evaluates the validated value on the `object` and `answer` channels before returning it or saving the exchange to an explicitly named memory thread. A refusal throws `GuardedStructuredOutputRefusedError`. Exhausted repairs throw `GuardedStructuredOutputInvalidError` with issue paths. When the provider reports token counts, the result or thrown error includes `usage` summed across attempts.
 
 | Construction option | Default | Ceiling |
 | --- | ---: | ---: |

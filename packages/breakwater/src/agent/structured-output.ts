@@ -3,12 +3,14 @@
 import {
   type Agent,
   aiV5ModelMessageToV2PromptMessage,
+  type ModelFallbackSettings,
 } from '@mastra/core/agent';
 import {
   type MastraDBMessage,
   MessageList,
   type MessageListInput,
 } from '@mastra/core/agent/message-list';
+import { modelSupportsTemperature } from '@mastra/core/llm';
 import {
   MASTRA_RESOURCE_ID_KEY,
   MASTRA_THREAD_ID_KEY,
@@ -23,6 +25,7 @@ import {
   canonicalJsonValue,
   type PolicyEngine,
 } from '../policy-engine/index.js';
+import { assertAcceptedCallProviderOptions } from '../policy-engine/provider-options.js';
 import type { Actor } from '../rbac/index.js';
 import type { GuardedAgentCallOptions } from './index.js';
 
@@ -34,7 +37,7 @@ export interface GuardedStructuredOutputOptions {
   maxRepairs?: number;
 }
 
-/** Usage reported by the provider for the accepted attempt, as token counts. */
+/** Provider token counts summed across the structured call's attempts. */
 export type GuardedObjectUsage = Omit<LanguageModelUsage, 'raw'>;
 
 /** The validated value released by the guarded generate path. */
@@ -51,6 +54,7 @@ export class GuardedStructuredOutputRefusedError extends Error {
   constructor(
     readonly policy: string,
     readonly channel: 'object' | 'answer',
+    readonly usage?: GuardedObjectUsage,
   ) {
     super(
       `Guarded structured output refused by policy '${policy}' on '${channel}'`,
@@ -61,7 +65,10 @@ export class GuardedStructuredOutputRefusedError extends Error {
 
 /** The provider did not produce a valid value within the configured bounds. */
 export class GuardedStructuredOutputInvalidError extends Error {
-  constructor(readonly issuePaths: string[]) {
+  constructor(
+    readonly issuePaths: string[],
+    readonly usage?: GuardedObjectUsage,
+  ) {
     super('Guarded structured output is invalid');
     this.name = 'GuardedStructuredOutputInvalidError';
   }
@@ -265,10 +272,43 @@ type Model = Exclude<
   Awaited<ReturnType<Agent['getModel']>>,
   { specificationVersion: 'v1' }
 >;
-type ModelCall = Parameters<Model['doGenerate']>[0];
+type ModelCall = Parameters<
+  Extract<Model, { specificationVersion: 'v2' }>['doGenerate']
+>[0];
 type ModelJsonSchema = NonNullable<
   Extract<ModelCall['responseFormat'], { type: 'json' }>['schema']
 >;
+type ModelRequestSettings = Omit<ModelFallbackSettings, 'timeout'> &
+  Pick<ModelCall, 'headers' | 'providerOptions'>;
+
+// Model settings must not introduce tools or override the guarded request.
+const GENERATION_SETTING_KEYS = new Set<string>([
+  'maxOutputTokens',
+  'temperature',
+  'topP',
+  'topK',
+  'presencePenalty',
+  'frequencyPenalty',
+  'stopSequences',
+  'seed',
+  'reasoning',
+] satisfies (keyof ModelRequestSettings)[]);
+const SAMPLING_SETTING_KEYS = new Set(['temperature', 'topP', 'topK']);
+
+interface StructuredModel {
+  model: Awaited<ReturnType<Agent['getModel']>>;
+  modelSettings?: ModelFallbackSettings;
+  providerOptions?: ModelCall['providerOptions'];
+  headers?: Record<string, string>;
+}
+
+const DETAIL_TOKEN_FIELDS = [
+  'reasoningTokens',
+  'cachedInputTokens',
+  'cacheCreationInputTokens',
+  'cacheCreationInputTokens5m',
+  'cacheCreationInputTokens1h',
+] as const;
 
 function tokenCount(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -315,46 +355,80 @@ function tokenUsage(value: unknown): GuardedObjectUsage | undefined {
       ),
     };
   }
-  return {
+  const usage: GuardedObjectUsage = {
     inputTokens: tokenCount(inputTokens),
     outputTokens: tokenCount(outputTokens),
     totalTokens: tokenCount(
       'totalTokens' in value ? value.totalTokens : undefined,
     ),
-    ...('reasoningTokens' in value
-      ? { reasoningTokens: tokenCount(value.reasoningTokens) }
-      : {}),
-    ...('cachedInputTokens' in value
-      ? { cachedInputTokens: tokenCount(value.cachedInputTokens) }
-      : {}),
   };
+  const reported = value as Partial<
+    Record<(typeof DETAIL_TOKEN_FIELDS)[number], unknown>
+  >;
+  for (const key of DETAIL_TOKEN_FIELDS) {
+    const count = tokenCount(reported[key]);
+    if (count !== undefined) usage[key] = count;
+  }
+  return usage;
+}
+
+function sumTokenUsage(
+  total: GuardedObjectUsage | undefined,
+  report: unknown,
+): GuardedObjectUsage | undefined {
+  const usage = tokenUsage(report);
+  if (!total || !usage) return total ?? usage;
+  for (const key of [
+    'inputTokens',
+    'outputTokens',
+    'totalTokens',
+    ...DETAIL_TOKEN_FIELDS,
+  ] as const) {
+    const count = usage[key];
+    if (count !== undefined) total[key] = (total[key] ?? 0) + count;
+  }
+  return total;
+}
+
+function withTimeout(signal: AbortSignal | undefined, ms: number | undefined) {
+  if (ms === undefined) return signal;
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new TypeError(
+      'GuardedAgent: model timeout must be positive and finite',
+    );
+  }
+  const timeout = AbortSignal.timeout(Math.min(Math.ceil(ms), 2_147_483_647));
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 async function generateText(
   model: Model,
+  settings: ModelRequestSettings,
   prompt: ReturnType<typeof modelPrompt>,
   schema: ModelJsonSchema,
   maxBytes: number,
+  reportUsage: (usage: unknown) => void,
   abortSignal?: AbortSignal,
-) {
+): Promise<string | undefined> {
   const parts: string[] = [];
   let length = 0;
-  let usage: GuardedObjectUsage | undefined;
+  let usage: unknown;
   try {
+    abortSignal?.throwIfAborted();
     const output = await model.doGenerate({
+      ...settings,
       prompt,
       responseFormat: { type: 'json', schema },
       abortSignal,
     });
     // Resolved Mastra models wrap doGenerate results in a provider event stream.
+    if ('usage' in output) usage = output.usage;
     for await (const part of output.stream) {
+      if (part.type === 'finish') usage = part.usage;
       abortSignal?.throwIfAborted();
-      if (part.type === 'text-delta') {
+      if (part.type === 'text-delta' && length <= maxBytes) {
         length += part.delta.length;
-        if (length > maxBytes) break;
-        parts.push(part.delta);
-      } else if (part.type === 'finish') {
-        usage = tokenUsage(part.usage);
+        if (length <= maxBytes) parts.push(part.delta);
       } else if (part.type === 'error') {
         throw new Error('provider generation failed');
       }
@@ -362,11 +436,13 @@ async function generateText(
   } catch {
     abortSignal?.throwIfAborted();
     throw new Error('Guarded structured output model call failed');
+  } finally {
+    reportUsage(usage);
   }
   abortSignal?.throwIfAborted();
-  if (length > maxBytes) return { usage };
+  if (length > maxBytes) return undefined;
   const text = parts.join('');
-  return withinBytes(text, maxBytes) ? { text, usage } : { usage };
+  return withinBytes(text, maxBytes) ? text : undefined;
 }
 
 interface Issue {
@@ -434,10 +510,8 @@ interface StructuredCall {
     getMemory(options: {
       requestContext: RequestContext;
     }): ReturnType<Agent['getMemory']>;
-    getModel(options: {
-      requestContext: RequestContext;
-    }): ReturnType<Agent['getModel']>;
   };
+  resolveModel: () => Promise<StructuredModel>;
   policy: PolicyEngine;
   audit: AuditLogger;
 }
@@ -449,6 +523,7 @@ export async function generateGuardedObject({
   bounds,
   actor,
   agent,
+  resolveModel,
   policy,
   audit,
 }: StructuredCall): Promise<GuardedObjectOutput<unknown>> {
@@ -458,138 +533,198 @@ export async function generateGuardedObject({
   const schemaDigest = await digest(snapshot);
   const attempts = [...original];
   let model: Model | undefined;
+  let settings: ModelRequestSettings = {};
+  let stepTimeout: number | undefined;
   let instructions: Awaited<ReturnType<Agent['getInstructions']>> | undefined;
-  for (let repairs = 0; repairs <= bounds.maxRepairs; repairs++) {
-    abortSignal?.throwIfAborted();
-    const messageList = new MessageList().add(attempts, 'input');
-    await policy.processInput({
-      messages: messageList.get.input.db(),
-      messageList,
-      systemMessages: [],
-      requestContext,
-      abortSignal,
-      retryCount: repairs,
-      state: {},
-      abort: (reason) => {
-        throw new Error(reason);
-      },
-    });
-    abortSignal?.throwIfAborted();
-    if (model === undefined) {
-      const resolvedModel = await agent.getModel({ requestContext });
-      if (resolvedModel.specificationVersion === 'v1') {
-        throw new TypeError(
-          'GuardedAgent: structuredOutput requires an AI SDK v5 or later model',
-        );
-      }
-      model = resolvedModel;
-      instructions = await agent.getInstructions({ requestContext });
-    }
-    messageList.addSystem(instructions ?? null);
-    const prompt = modelPrompt(messageList);
-    abortSignal?.throwIfAborted();
-
-    let objectDigest: string | undefined;
-    let usage: GuardedObjectUsage | undefined;
-    const record = (
-      decision: 'allowed' | 'denied' | 'error',
-      channel: 'object' | 'answer' = 'object',
-      policyName?: string,
-    ) =>
-      audit.record({
-        actor,
-        action: 'agent.output.object',
-        decision,
-        resource: `agent:${agent.id}`,
-        detail: agentAuditDetail(requestContext, {
-          channel,
-          schemaDigest,
-          ...(objectDigest !== undefined ? { objectDigest } : {}),
-          repairs,
-          ...(usage !== undefined ? { usage } : {}),
-          ...(policyName !== undefined ? { policy: policyName } : {}),
-        }),
-      });
-
-    const result = await generateText(
-      model,
-      prompt,
-      jsonSchema,
-      bounds.maxObjectBytes,
-      abortSignal,
-    ).catch((error: unknown) => {
-      record('error');
-      throw error;
-    });
-    usage = result.usage;
-    if (result.text === undefined) {
-      record('error');
-      throw new GuardedStructuredOutputInvalidError(['$']);
-    }
-    const validated = await validateObject(result.text, schema, propertyNames);
-    if (!validated.valid) {
-      const { issues } = validated;
-      if (repairs === bounds.maxRepairs) {
-        record('error');
-        throw new GuardedStructuredOutputInvalidError(
-          issues.map(({ path }) => path),
-        );
-      }
-      attempts.push({
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `Return valid JSON for the original schema. Issues: ${JSON.stringify(issues)}`,
-          },
-        ],
-      });
-      continue;
-    }
-    const { canonical } = validated;
-    if (!withinBytes(canonical.snapshot, bounds.maxObjectBytes)) {
-      record('error');
-      throw new GuardedStructuredOutputInvalidError(['$']);
-    }
-    objectDigest = await digest(canonical.snapshot);
-    abortSignal?.throwIfAborted();
-    const decision = await policy.evaluateOutputValue({
-      value: canonical.value,
-      requestContext,
-      actor,
-    });
-    if (decision.outcome === 'denied') {
-      record('denied', decision.channel, decision.policy);
-      throw new GuardedStructuredOutputRefusedError(
-        decision.policy,
-        decision.channel,
-      );
-    }
-    if (decision.outcome === 'error') {
-      record('error');
-      throw new Error('Guarded structured output policy evaluation failed');
-    }
-    abortSignal?.throwIfAborted();
-    if (memory) {
-      await saveExchange(
-        agent,
+  let usage: GuardedObjectUsage | undefined;
+  const reportUsage = (value: unknown) => {
+    usage = sumTokenUsage(usage, value);
+  };
+  try {
+    for (let repairs = 0; repairs <= bounds.maxRepairs; repairs++) {
+      abortSignal?.throwIfAborted();
+      const messageList = new MessageList().add(attempts, 'input');
+      await policy.processInput({
+        messages: messageList.get.input.db(),
+        messageList,
+        systemMessages: [],
         requestContext,
-        memory,
-        original,
-        canonical.snapshot,
         abortSignal,
-      );
+        retryCount: repairs,
+        state: {},
+        abort: (reason) => {
+          throw new Error(reason);
+        },
+      });
+      abortSignal?.throwIfAborted();
+      if (model === undefined) {
+        const {
+          model: resolvedModel,
+          modelSettings,
+          providerOptions,
+          headers,
+        } = await resolveModel();
+        if (resolvedModel.specificationVersion === 'v1') {
+          throw new TypeError(
+            'GuardedAgent: structuredOutput requires an AI SDK v5 or later model',
+          );
+        }
+        assertAcceptedCallProviderOptions(providerOptions);
+        const modelRoute = `${resolvedModel.provider.split('.')[0]}/${resolvedModel.modelId}`;
+        const supportsSampling =
+          modelSettings === undefined ||
+          modelSupportsTemperature(modelRoute) !== false;
+        const generationSettings = Object.fromEntries(
+          Object.entries(modelSettings ?? {}).filter(
+            ([key]) =>
+              GENERATION_SETTING_KEYS.has(key) &&
+              (supportsSampling || !SAMPLING_SETTING_KEYS.has(key)),
+          ),
+        );
+        settings = {
+          ...generationSettings,
+          providerOptions,
+          headers: headers
+            ? Object.fromEntries(
+                Object.entries(headers).map(([key, value]) => [
+                  key.toLowerCase(),
+                  value,
+                ]),
+              )
+            : undefined,
+        };
+        stepTimeout = modelSettings?.timeout?.stepMs;
+        model = resolvedModel;
+        instructions = await agent.getInstructions({ requestContext });
+      }
+      messageList.addSystem(instructions ?? null);
+      const prompt = modelPrompt(messageList);
+      abortSignal?.throwIfAborted();
+
+      const record = (
+        outcome: 'allowed' | 'denied' | 'error',
+        detail: {
+          channel?: 'object' | 'answer';
+          objectDigest?: string;
+          policy?: string;
+        } = {},
+      ) =>
+        audit.record({
+          actor,
+          action: 'agent.output.object',
+          decision: outcome,
+          resource: `agent:${agent.id}`,
+          detail: agentAuditDetail(requestContext, {
+            channel: 'object',
+            schemaDigest,
+            repairs,
+            ...(usage !== undefined ? { usage } : {}),
+            ...detail,
+          }),
+        });
+
+      const text = await generateText(
+        model,
+        settings,
+        prompt,
+        jsonSchema,
+        bounds.maxObjectBytes,
+        reportUsage,
+        withTimeout(abortSignal, stepTimeout),
+      ).catch((error: unknown) => {
+        record('error');
+        throw error;
+      });
+      if (text === undefined) {
+        record('error');
+        throw new GuardedStructuredOutputInvalidError(['$'], usage);
+      }
+      const validated = await validateObject(text, schema, propertyNames);
+      if (!validated.valid) {
+        const { issues } = validated;
+        if (repairs === bounds.maxRepairs) {
+          record('error');
+          throw new GuardedStructuredOutputInvalidError(
+            issues.map(({ path }) => path),
+            usage,
+          );
+        }
+        attempts.push({
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `Return valid JSON for the original schema. Issues: ${JSON.stringify(issues)}`,
+            },
+          ],
+        });
+        continue;
+      }
+      const { canonical } = validated;
+      if (!withinBytes(canonical.snapshot, bounds.maxObjectBytes)) {
+        record('error');
+        throw new GuardedStructuredOutputInvalidError(['$'], usage);
+      }
+      abortSignal?.throwIfAborted();
+      const decision = await policy.evaluateOutputValue({
+        value: canonical.value,
+        requestContext,
+        actor,
+      });
+      if (decision.outcome === 'denied') {
+        record('denied', {
+          channel: decision.channel,
+          policy: decision.policy,
+        });
+        throw new GuardedStructuredOutputRefusedError(
+          decision.policy,
+          decision.channel,
+          usage,
+        );
+      }
+      if (decision.outcome === 'error') {
+        record('error');
+        throw new Error('Guarded structured output policy evaluation failed');
+      }
+      const objectDigest = await digest(canonical.snapshot);
+      abortSignal?.throwIfAborted();
+      if (memory) {
+        await saveExchange(
+          agent,
+          requestContext,
+          memory,
+          original,
+          canonical.snapshot,
+          abortSignal,
+        );
+      }
+      record('allowed', { objectDigest });
+      return {
+        object: canonical.value,
+        schemaDigest,
+        objectDigest,
+        repairs,
+        ...(usage !== undefined ? { usage } : {}),
+      };
     }
-    record('allowed');
-    return {
-      object: canonical.value,
-      schemaDigest,
-      objectDigest,
-      repairs,
-      ...(usage !== undefined ? { usage } : {}),
-    };
+    throw new GuardedStructuredOutputInvalidError(['$'], usage);
+  } catch (error) {
+    if (
+      usage === undefined ||
+      error instanceof GuardedStructuredOutputInvalidError ||
+      error instanceof GuardedStructuredOutputRefusedError
+    ) {
+      throw error;
+    }
+    const failure = new Error(
+      error instanceof Error
+        ? error.message
+        : 'Guarded structured output failed',
+      { cause: error },
+    );
+    if (error instanceof Error) failure.name = error.name;
+    throw Object.assign(failure, { usage });
   }
-  throw new GuardedStructuredOutputInvalidError(['$']);
 }
 
 async function saveExchange(
