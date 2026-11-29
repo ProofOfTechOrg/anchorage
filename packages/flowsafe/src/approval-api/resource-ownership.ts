@@ -46,6 +46,10 @@ export interface ResourceOwnershipStore {
     kind: ResourceKind,
     resourceId: string,
   ): Promise<ResourceOwner | undefined>;
+  reservedOwner?(
+    kind: ResourceKind,
+    resourceId: string,
+  ): Promise<ResourceOwner | undefined>;
   /** Release a committed id only when it is still owned by the expected principal. */
   release(
     kind: ResourceKind,
@@ -321,9 +325,24 @@ export class D1ResourceOwnershipStore
     await batch(statements);
   }
 
-  async owner(
+  owner(
     kind: ResourceKind,
     resourceId: string,
+  ): Promise<ResourceOwner | undefined> {
+    return this.#readOwner(kind, resourceId, false);
+  }
+
+  reservedOwner(
+    kind: ResourceKind,
+    resourceId: string,
+  ): Promise<ResourceOwner | undefined> {
+    return this.#readOwner(kind, resourceId, true);
+  }
+
+  async #readOwner(
+    kind: ResourceKind,
+    resourceId: string,
+    reserved: boolean,
   ): Promise<ResourceOwner | undefined> {
     const safeKind = canonicalResourceKind(kind);
     const safeResourceId = canonicalResourceId(resourceId);
@@ -332,7 +351,7 @@ export class D1ResourceOwnershipStore
       .prepare(
         `SELECT owner_kind, owner_id FROM ${RESOURCE_OWNERSHIP_TABLE}
          WHERE resource_kind = ? AND resource_id = ?
-           AND reservation_token IS NULL`,
+           AND reservation_token ${reserved ? 'IS NOT NULL' : 'IS NULL'}`,
       )
       .bind(safeKind, safeResourceId)
       .first<ResourceOwnerRow>();
@@ -435,6 +454,16 @@ export class InMemoryResourceOwnershipStore
     if (this.#reservations.has(key)) return undefined;
     const stored = this.#owners.get(key);
     return stored;
+  }
+
+  async reservedOwner(
+    kind: ResourceKind,
+    resourceId: string,
+  ): Promise<ResourceOwner | undefined> {
+    const safeKind = canonicalResourceKind(kind);
+    const safeResourceId = canonicalResourceId(resourceId);
+    const key = `${safeKind}:${safeResourceId}`;
+    return this.#reservations.has(key) ? this.#owners.get(key) : undefined;
   }
 
   async release(

@@ -73,6 +73,7 @@ import {
   type AuthoritativeStartState,
   type InterruptedRunSettlement,
   InvalidRunRequestError,
+  type PendingStartTerminal,
   type RecoveredStart,
   type ResumeRunOptions,
   RunAlreadyExistsError,
@@ -273,7 +274,9 @@ type RunOwnerRecovery = {
 
 interface RunStartFrame {
   token: string;
+  owner: DurableObjectRunOwner;
   unwound: boolean;
+  pendingTerminal?: PendingStartTerminal;
 }
 
 function recoveryObject(value: unknown): Record<string, unknown> {
@@ -2727,7 +2730,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner,
           ...(startReservation ? { startReservation } : {}),
         };
-        const frame: RunStartFrame = { token: recovery.token, unwound: false };
+        const frame: RunStartFrame = {
+          token: recovery.token,
+          owner,
+          unwound: false,
+        };
         const frameKey = this.#inFlightKey(startWorkflowId, startRunId);
         this.#startsInFlight.set(frameKey, frame);
         try {
@@ -2754,6 +2761,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                   startIdentity,
                   startReservation,
                   runOwnerGuard: { owner, reservationToken: recovery.token },
+                  pendingTerminal: () => frame.pendingTerminal,
                   onPreparedStartIdentity: async (execution) => {
                     recovery = await this.#prepareRunOwner(recovery, execution);
                   },
@@ -3179,15 +3187,39 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       this.#assertRunIdentity(workflowId, runId);
       const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
       const runtime = this.#ensureRuntime();
-      const preflightOwner = await this.runOwnership(this.env).owner(
-        'run',
-        runId,
-      );
+      const frameKey = this.#inFlightKey(workflowId, runId);
+      if (action === 'terminate-replay') {
+        const frame = this.#startsInFlight.get(frameKey);
+        if (frame?.unwound === false || runtime.isRunActive(workflowId, runId))
+          throw new UnknownRunError(workflowId, runId);
+      }
       if (action === 'terminate') {
-        await runtime.cancelActiveExecution(workflowId, runId, 'cancelled', [
+        const preflightOwner = await this.runOwnership(this.env).owner(
+          'run',
+          runId,
+        );
+        const frame = this.#startsInFlight.get(frameKey);
+        const replayPrincipals = [
           principal,
-          preflightOwner ?? principal,
-        ]);
+          preflightOwner ?? frame?.owner ?? principal,
+        ];
+        try {
+          await runtime.cancelActiveExecution(
+            workflowId,
+            runId,
+            'cancelled',
+            replayPrincipals,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof UnknownRunError) ||
+            !frame ||
+            frame.unwound ||
+            this.#startsInFlight.get(frameKey) !== frame
+          )
+            throw error;
+          frame.pendingTerminal ??= { status: 'cancelled', replayPrincipals };
+        }
       }
       return this.#withOperationLock(async () => {
         const owner = await this.runOwnership(this.env).owner('run', runId);

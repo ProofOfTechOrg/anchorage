@@ -19,7 +19,9 @@ import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
 import {
   ApprovalAuthzError,
   type ApprovalRecord,
+  type ApprovalRole,
   ApprovalService,
+  createActorResolver,
   D1ResourceOwnershipStore,
   type ExecutionPrincipal,
   encodeExecutionPrincipal,
@@ -37,6 +39,7 @@ import {
   createDoRunTopology,
   type RunnerNamespaceLike,
 } from '../host-kit/do-run-topology.js';
+import { createRunRouter } from '../host-kit/run-router.js';
 import type { DurableKeyValueStorage } from './cf-types.js';
 import {
   createD1Storage,
@@ -3597,6 +3600,449 @@ describe('DurableObjectRunner.fetch', () => {
     expect(stranger.status).toBe(404);
   });
 
+  describe('DurableObjectRunner first-leg terminate', () => {
+    function fixture() {
+      const storage = testStorage();
+      const journal = durableKeyValueStorageFixture();
+      const resources = new D1ResourceOwnershipStore(testDatabase(storage));
+      const env = makeProductionEnv(storage);
+      const hold = deferredSignal();
+      const entered = deferredSignal();
+      const next = vi.fn();
+      const step = vi.fn((signal: AbortSignal) => {
+        entered.resolve();
+        return signal;
+      });
+      const runtime = holdingRuntime(storage, hold.promise, step, next);
+      env.runtime = runtime;
+      let runner = new TestRunner(journal.state, env);
+      const runId = 'first-leg';
+      const workflowId = 'holding-then';
+      const path = `/runs/${workflowId}/${runId}`;
+      const store = new InMemoryApprovalStore();
+      const resolve = createActorResolver({
+        authenticate: (request) => ({
+          id: request.headers.get('x-actor-id') ?? OWNER_PRINCIPAL.id,
+          role: (request.headers.get('x-actor-role') ??
+            'operator') as ApprovalRole,
+        }),
+        storeFactory: { store: () => store, resources: () => resources },
+        buildService: () =>
+          new ApprovalService({ store, executionFence: 'none' }),
+      });
+      const topology = createDoRunTopology(
+        {
+          idFromName: (name) => name,
+          get: (name) => ({
+            fetch: (url, requestInit) =>
+              (name === `${workflowId}:${runId}`
+                ? runner
+                : new TestRunner(undefined, { ...env, runtime })
+              ).fetch(new Request(url, requestInit)),
+          }),
+        },
+        TEST_DEPLOYMENT_IDENTITY_SECRET,
+      );
+      const handle = createRunRouter({
+        workflows: [
+          {
+            id: workflowId,
+            title: 'Holding',
+            description: '',
+            sampleInput: {},
+          },
+        ],
+        resolve,
+        startIdempotency: 'none',
+        ...topology,
+      });
+      return {
+        storage,
+        journal,
+        env,
+        resources,
+        runtime,
+        hold,
+        entered,
+        next,
+        step,
+        runId,
+        workflowId,
+        restart: () => {
+          env.runtime = holdingRuntime(storage, hold.promise, step, next);
+          runner = new TestRunner(journal.state, env);
+        },
+        start: () =>
+          runner.fetch(post('/runs', { workflowId, runId, inputData: {} })),
+        terminate: (
+          id = OWNER_PRINCIPAL.id,
+          role = 'operator',
+          target = path,
+        ) =>
+          handle(
+            new Request(`http://host${target}/terminate`, {
+              method: 'POST',
+              headers: { 'x-actor-id': id, 'x-actor-role': role },
+            }),
+          ),
+        status: () => handle(new Request(`http://host${path}`)),
+      };
+    }
+
+    it.each([
+      [OWNER_PRINCIPAL.id, 'operator'],
+      ['admin-1', 'admin'],
+    ])('aborts the engine for %s (%s) while the first step is held', async (id, role) => {
+      const f = fixture();
+      const start = f.start();
+      await f.entered.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate(id, role);
+      try {
+        expect(
+          await Promise.race([
+            observation.enqueued.then(() => 'queued'),
+            terminate.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+        expect(f.step.mock.results[0]?.value.aborted).toBe(true);
+      } finally {
+        observation.restore();
+        f.hold.resolve();
+        await Promise.allSettled([start, terminate]);
+      }
+      const response = await terminate;
+      expect(response?.status).toBe(200);
+      expect(await response?.json()).toMatchObject({ status: 'cancelled' });
+      expect(f.next).not.toHaveBeenCalled();
+    });
+
+    it('refuses a non-owner operator before the first leg releases the lock', async () => {
+      const f = fixture();
+      const start = f.start();
+      await f.entered.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate('stranger', 'operator');
+      try {
+        expect(
+          await Promise.race([
+            terminate.then(() => 'response'),
+            observation.enqueued.then(() => 'queued'),
+          ]),
+        ).toBe('response');
+        const response = await terminate;
+        const missing = await f.terminate(
+          'stranger',
+          'operator',
+          '/runs/holding-then/missing-run',
+        );
+        expect(response?.status).toBe(404);
+        expect(missing?.status).toBe(404);
+        expect(await response?.json()).toEqual({
+          error: "no run 'first-leg' found for workflow 'holding-then'",
+        });
+        expect(await missing?.json()).toEqual({
+          error: "no run 'missing-run' found for workflow 'holding-then'",
+        });
+        expect(f.step.mock.results[0]?.value.aborted).toBe(false);
+      } finally {
+        observation.restore();
+        f.hold.resolve();
+        await Promise.allSettled([start, terminate]);
+      }
+      expect(await (await start).json()).toMatchObject({ status: 'success' });
+    });
+
+    it('replays a cancellation while the start finishes after releasing ownership', async () => {
+      const f = fixture();
+      const runStart = f.runtime.start.bind(f.runtime);
+      vi.spyOn(f.runtime, 'start').mockImplementationOnce(
+        async (workflowId, options) => {
+          const summary = await runStart(workflowId, options);
+          await f.runtime.terminateAsPrincipal(
+            workflowId,
+            f.runId,
+            OWNER_PRINCIPAL,
+            OWNER_PRINCIPAL,
+          );
+          return summary;
+        },
+      );
+      const ownerReleased = deferredSignal();
+      const finish = deferredSignal();
+      const release = f.env.owners.release?.bind(f.env.owners);
+      if (!release) throw new Error('release hook missing');
+      vi.spyOn(f.env.owners, 'release').mockImplementationOnce(
+        async (...args) => {
+          const released = await release(...args);
+          ownerReleased.resolve();
+          await finish.promise;
+          return released;
+        },
+      );
+      const start = f.start();
+      await f.entered.promise;
+      let replay: ReturnType<typeof f.terminate> | undefined;
+      const firstQueued = observeWorkflowFifo();
+      const first = f.terminate();
+      try {
+        expect(
+          await Promise.race([
+            firstQueued.enqueued.then(() => 'queued'),
+            first.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+        f.hold.resolve();
+        await ownerReleased.promise;
+        firstQueued.restore();
+        const replayQueued = observeWorkflowFifo();
+        try {
+          replay = f.terminate();
+          expect(
+            await Promise.race([
+              replayQueued.enqueued.then(() => 'queued'),
+              replay.then(() => 'response'),
+            ]),
+          ).toBe('queued');
+        } finally {
+          replayQueued.restore();
+        }
+      } finally {
+        firstQueued.restore();
+        f.hold.resolve();
+        finish.resolve();
+        await Promise.allSettled([start, first, replay]);
+      }
+      const response = await replay;
+      expect(response?.status).toBe(200);
+      expect(await response?.json()).toMatchObject({ status: 'cancelled' });
+    });
+
+    it('reports a terminal conflict when the first leg ends before cancellation applies', async () => {
+      const f = fixture();
+      const cancelling = deferredSignal();
+      const cancel = deferredSignal();
+      const original = f.runtime.cancelActiveExecution.bind(f.runtime);
+      vi.spyOn(f.runtime, 'cancelActiveExecution').mockImplementationOnce(
+        async (...args) => {
+          cancelling.resolve();
+          await cancel.promise;
+          return original(...args);
+        },
+      );
+      const start = f.start();
+      await f.entered.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate();
+      try {
+        expect(
+          await Promise.race([
+            cancelling.promise.then(() => 'cancelling'),
+            observation.enqueued.then(() => 'queued'),
+            terminate.then(() => 'response'),
+          ]),
+        ).toBe('cancelling');
+        f.hold.resolve();
+        expect(await (await start).json()).toMatchObject({ status: 'success' });
+      } finally {
+        observation.restore();
+        f.hold.resolve();
+        cancel.resolve();
+        await Promise.allSettled([start, terminate]);
+      }
+      const response = await terminate;
+      expect(response?.status).toBe(409);
+      expect(await response?.json()).toMatchObject({
+        reason: {
+          code: 'RUN_TERMINAL_CONFLICT',
+          conflict: 'terminal',
+          runStatus: 'success',
+        },
+      });
+      const status = await f.status();
+      expect(status?.status).toBe(200);
+      expect(await status?.json()).toMatchObject({ status: 'success' });
+    });
+
+    it.each([
+      'prepared identity',
+      'leg marker',
+    ])('applies a pending terminate while the start is held at the %s', async (boundary) => {
+      const f = fixture();
+      const entered = deferredSignal();
+      const release = deferredSignal();
+      if (boundary === 'prepared identity') {
+        const startRuntime = f.runtime.start.bind(f.runtime);
+        vi.spyOn(f.runtime, 'start').mockImplementationOnce(
+          (workflowId, options) =>
+            startRuntime(workflowId, {
+              ...options,
+              onPreparedStartIdentity: async (execution) => {
+                await options.onPreparedStartIdentity?.(execution);
+                entered.resolve();
+                await release.promise;
+              },
+            }),
+        );
+      } else {
+        const put = f.journal.storage.put.bind(f.journal.storage);
+        vi.spyOn(f.journal.storage, 'put').mockImplementation(
+          async (key, value) => {
+            if (key === 'flowsafe:run-leg:v1') {
+              entered.resolve();
+              await release.promise;
+            }
+            return put(key, value);
+          },
+        );
+      }
+      const start = f.start();
+      await entered.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate();
+      try {
+        expect(
+          await storedSnapshot(f.storage, f.workflowId, f.runId),
+        ).toBeUndefined();
+        expect(
+          await Promise.race([
+            observation.enqueued.then(() => 'queued'),
+            terminate.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+      } finally {
+        observation.restore();
+        release.resolve();
+        f.hold.resolve();
+        await Promise.allSettled([start, terminate]);
+      }
+      const response = await terminate;
+      expect(response?.status).toBe(200);
+      expect(await response?.json()).toMatchObject({ status: 'cancelled' });
+      expect(f.step).not.toHaveBeenCalled();
+      expect(f.next).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'recorded intent',
+      'legacy precursor',
+    ] as const)('retries terminal cleanup after a failed write with a %s', async (mode) => {
+      const f = fixture();
+      const prepared = deferredSignal();
+      const enterEngine = deferredSignal();
+      const scheduleDispatch = {
+        scheduleId: 'schedule-1',
+        dispatchId: 'dispatch-1',
+      };
+      const abandonApprovals = vi.fn(async () => undefined);
+      const discardScheduleDispatch = vi.fn(async () => undefined);
+      f.env.lifecycle = { abandonApprovals, discardScheduleDispatch };
+      const originalStart = f.runtime.start.bind(f.runtime);
+      vi.spyOn(f.runtime, 'start').mockImplementationOnce(
+        (workflowId, options) =>
+          originalStart(workflowId, {
+            ...options,
+            scheduleDispatch,
+            onPreparedStartIdentity: async (execution) => {
+              await options.onPreparedStartIdentity?.(execution);
+              prepared.resolve();
+              await enterEngine.promise;
+            },
+          }),
+      );
+      const database: ResourceOwnershipDatabase = testDatabase(f.storage);
+      const prepare = database.prepare.bind(database);
+      const failedWrite = vi.fn(() => {
+        throw new Error('injected D1 terminal write failure');
+      });
+      const write = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+        if (
+          sql.includes('SET snapshot = ?1, updatedAt = ?2') &&
+          !failedWrite.mock.calls.length
+        ) {
+          failedWrite();
+        }
+        return prepare(sql);
+      });
+      const start = f.start();
+      await prepared.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate();
+      try {
+        expect(
+          await Promise.race([
+            observation.enqueued.then(() => 'queued'),
+            terminate.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+      } finally {
+        observation.restore();
+        enterEngine.resolve();
+        f.hold.resolve();
+        await Promise.allSettled([start, terminate]);
+        write.mockRestore();
+      }
+      expect((await terminate)?.status).toBe(500);
+      expect(failedWrite).toHaveBeenCalledOnce();
+      const workflows = await f.storage.getStore('workflows');
+      if (!workflows) throw new Error('workflow storage missing');
+      const read = () =>
+        workflows.loadWorkflowSnapshot({
+          workflowName: f.workflowId,
+          runId: f.runId,
+        });
+      const precursor = await read();
+      expect(precursor?.status).toBe('canceled');
+      if (mode === 'recorded intent') {
+        expect(
+          lifecycleFromRequestContext(precursor?.requestContext)
+            ?.transitionIntent,
+        ).toMatchObject({ status: 'cancelled' });
+      } else {
+        await database
+          .prepare(
+            `UPDATE mastra_workflow_snapshot SET snapshot = json_remove(snapshot, '$.requestContext."flowsafe.runLifecycle".transitionIntent') WHERE workflow_name = ? AND run_id = ?`,
+          )
+          .bind(f.workflowId, f.runId)
+          .run();
+      }
+      expect(await f.resources.owner('run', f.runId)).toEqual({
+        kind: 'human',
+        id: OWNER_PRINCIPAL.id,
+      });
+      expect(abandonApprovals).not.toHaveBeenCalled();
+      expect(discardScheduleDispatch).not.toHaveBeenCalled();
+
+      f.restart();
+      const retry = await f.terminate();
+      expect(retry?.status).toBe(200);
+      expect(await retry?.json()).toMatchObject({
+        status: 'cancelled',
+        errorEnvelope: { code: 'CANCELLED' },
+      });
+      const terminal = await read();
+      expect(terminal?.status).toBe('cancelled');
+      expect(
+        lifecycleFromRequestContext(terminal?.requestContext)?.terminal,
+      ).toMatchObject({
+        status: 'cancelled',
+        cleanupCompletedAt: expect.any(Number),
+      });
+      expect(abandonApprovals).toHaveBeenCalledExactlyOnceWith(
+        f.workflowId,
+        f.runId,
+        'cancelled',
+      );
+      expect(discardScheduleDispatch).toHaveBeenCalledExactlyOnceWith(
+        scheduleDispatch.scheduleId,
+        scheduleDispatch.dispatchId,
+        f.runId,
+      );
+      expect(await f.resources.owner('run', f.runId)).toBeUndefined();
+      expect(f.step).not.toHaveBeenCalled();
+    });
+  });
+
   it('returns a structured 409 and retains ownership for a persisted disputed settlement', async () => {
     const storage = testStorage();
     const env = makeProductionEnv(storage);
@@ -3727,6 +4173,11 @@ describe('DurableObjectRunner.fetch', () => {
       status: 'timed_out',
       errorEnvelope: { code: 'TIMED_OUT' },
     });
+    const replay = await runner.fetch(
+      post('/runs/gated/deadline-cleanup-wedge/terminate-replay', {}),
+    );
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ status: 'timed_out' });
     const after = await workflows?.loadWorkflowSnapshot({
       workflowName: 'gated',
       runId: 'deadline-cleanup-wedge',
@@ -9970,7 +10421,7 @@ describe('host workflow legacy cleanup wait guards', () => {
 function holdingRuntime(
   storage: MastraCompositeStore,
   hold: Promise<void> = new Promise<void>(() => undefined),
-  entered: () => void = () => undefined,
+  entered: (signal: AbortSignal) => void = () => undefined,
   after: () => void = () => undefined,
 ): RunnerRuntime {
   const { createWorkflow, createStep, runtime } = init(
@@ -9991,9 +10442,9 @@ function holdingRuntime(
           id: 'hold',
           inputSchema: z.object({}),
           outputSchema: z.object({}),
-          execute: async ({ resumeData, suspend }) => {
+          execute: async ({ resumeData, suspend, abortSignal }) => {
             if (suspension && !resumeData) return suspend(suspension);
-            entered();
+            entered(abortSignal);
             await hold;
             return {};
           },
@@ -10012,8 +10463,8 @@ function holdingRuntime(
         id: 'hold',
         inputSchema: z.object({}),
         outputSchema: z.object({}),
-        execute: async () => {
-          entered();
+        execute: async ({ abortSignal }) => {
+          entered(abortSignal);
           await hold;
           return {};
         },

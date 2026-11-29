@@ -54,6 +54,7 @@ import { init } from './init.js';
 import { createHostPubSub } from './pubsub.js';
 import {
   RunLifecycleBlockedError as LeafRunLifecycleBlockedError,
+  lifecycleFromRequestContext,
   parseRunLifecycle,
   RunSettledConflictError,
 } from './run-lifecycle.js';
@@ -10152,6 +10153,105 @@ describe('Runtime activation', () => {
 });
 
 describe('Runtime activation', () => {
+  it.each([
+    'fenced',
+    'prefixed',
+  ] as const)('accepts cancellation before the first %s snapshot and stops the engine at entry', async (mode) => {
+    const f = await runtimeActivationFixture(mode);
+    const prepared = deferredSignal();
+    const enterEngine = deferredSignal();
+    const runId = 'activation-run';
+    const principal = { kind: 'human', id: 'owner' } as const;
+    const start = f.runtime.start(f.workflow.id, {
+      ...f.options(runId),
+      onPreparedStartIdentity: async () => {
+        prepared.resolve();
+        await enterEngine.promise;
+      },
+    });
+    try {
+      await prepared.promise;
+      expect(await f.row(runId)).toBeFalsy();
+      await expect(
+        f.runtime.cancelActiveExecution(f.workflow.id, runId, 'cancelled', [
+          principal,
+        ]),
+      ).resolves.toBe(true);
+      enterEngine.resolve();
+      await expect(start).resolves.toMatchObject({ status: 'canceled' });
+      const lifecycle = lifecycleFromRequestContext(
+        (await f.row(runId))?.requestContext,
+      );
+      if (mode === 'fenced') {
+        expect(lifecycle?.transitionIntent).toMatchObject({
+          status: 'cancelled',
+          replayPrincipals: [principal],
+        });
+      } else {
+        expect(lifecycle?.transitionIntent).toBeUndefined();
+        await expect(
+          f.runtime.cancelActiveExecution(f.workflow.id, runId, 'cancelled', [
+            principal,
+          ]),
+        ).resolves.toBe(false);
+      }
+      await expect(
+        f.runtime.terminateAsPrincipal(
+          f.workflow.id,
+          runId,
+          principal,
+          principal,
+        ),
+      ).resolves.toMatchObject({ summary: { status: 'cancelled' } });
+      expect(f.effects).not.toHaveBeenCalled();
+    } finally {
+      enterEngine.resolve();
+      await Promise.allSettled([start]);
+      f.close();
+    }
+  });
+
+  it('cancels an entered unfenced engine before its first snapshot', async () => {
+    const f = await runtimeActivationFixture('prefixed');
+    const entered = deferredSignal();
+    const resume = deferredSignal();
+    f.workflow.options.shouldPersistSnapshot = ({ workflowStatus }) =>
+      workflowStatus !== 'pending';
+    f.workflow.options.onStart = async () => {
+      entered.resolve();
+      await resume.promise;
+    };
+    const start = f.runtime.start(f.workflow.id, f.options());
+    const principal = { kind: 'human', id: 'owner' } as const;
+    try {
+      await entered.promise;
+      expect(await f.row()).toBeFalsy();
+      await expect(
+        f.runtime.cancelActiveExecution(
+          f.workflow.id,
+          'activation-run',
+          'cancelled',
+          [principal],
+        ),
+      ).resolves.toBe(true);
+      resume.resolve();
+      await expect(start).resolves.toMatchObject({ status: 'canceled' });
+      await expect(
+        f.runtime.terminateAsPrincipal(
+          f.workflow.id,
+          'activation-run',
+          principal,
+          principal,
+        ),
+      ).resolves.toMatchObject({ summary: { status: 'cancelled' } });
+      expect(f.effects).not.toHaveBeenCalled();
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([start]);
+      f.close();
+    }
+  });
+
   it('invokes the engine synchronously before a cancellation queued during initial persistence enters the lifecycle lock', async () => {
     const f = await runtimeActivationFixture();
     let cancellation: Promise<unknown> | undefined;
