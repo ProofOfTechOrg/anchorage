@@ -439,8 +439,11 @@ describe('remote step journal dispatch admission', () => {
     });
     const owner = await h.journal.claimResume(id, 100);
     await expectRetainedRefusal();
-    h.setSummary({ runId: ADDRESS.runId, status: 'success' });
-    expect(await h.journal.settleAfterResume(id, owner)).toBe('applied');
+    const witnessed: RunSummary = { runId: ADDRESS.runId, status: 'success' };
+    h.setSummary(witnessed);
+    expect(await h.journal.settleAfterResume(id, owner, witnessed)).toBe(
+      'applied',
+    );
     await expectRetainedRefusal();
   });
 

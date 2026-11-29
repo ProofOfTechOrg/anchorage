@@ -2841,7 +2841,7 @@ export class RemoteStepJournal {
       invocation.permitEpoch ?? null,
       stored.write_revision,
       stored.write_generation,
-      now,
+      invocation.deadlineAt,
       invocation.workflowId,
       invocation.runId,
       snapshot,
@@ -2857,7 +2857,7 @@ export class RemoteStepJournal {
           AND start_token = ? AND principal_json = ? AND step_path = ?
           AND suspended_at = ? AND resume_count = ? AND request_json = ? AND request_digest = ?
           AND result_digest = ? AND permit_generation = ? AND permit_epoch IS ?
-          AND write_revision = ? AND write_generation = ? AND deadline_at > ?
+          AND write_revision = ? AND write_generation = ? AND deadline_at = ?
           AND status = 'result-retained'
           AND EXISTS (SELECT 1 FROM "${invocation.tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND snapshot = ?

@@ -1759,7 +1759,7 @@ describe('createFlowsafeWorker maintenance duties', () => {
       nextRemoteStepExpiryAt: now + 2 * interval,
       lastRemoteStepExpiryAt: now,
       lastRemoteStepExpiryAttemptAt: now + interval,
-      lastRemoteStepExpiryError: 'expiry scan failed',
+      lastRemoteStepExpiryError: 'Error: expiry scan failed',
     });
 
     await executionFenceFor(env.DB).transition({
