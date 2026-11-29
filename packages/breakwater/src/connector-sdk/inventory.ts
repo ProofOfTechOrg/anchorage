@@ -54,7 +54,9 @@ export function registerConnectorInventory(
 }
 
 /** Manifest a connector was created with (undefined for plain tools). */
-export function connectorManifest(tool: object): PermissionManifest | undefined {
+export function connectorManifest(
+  tool: object,
+): PermissionManifest | undefined {
   return registrations.get(tool)?.manifest;
 }
 
