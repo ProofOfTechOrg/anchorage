@@ -54,6 +54,7 @@ import { init } from './init.js';
 import { createHostPubSub } from './pubsub.js';
 import {
   RunLifecycleBlockedError as LeafRunLifecycleBlockedError,
+  lifecycleFromRequestContext,
   parseRunLifecycle,
   RunSettledConflictError,
 } from './run-lifecycle.js';
@@ -10178,6 +10179,22 @@ describe('Runtime activation', () => {
       ).resolves.toBe(true);
       enterEngine.resolve();
       await expect(start).resolves.toMatchObject({ status: 'canceled' });
+      const lifecycle = lifecycleFromRequestContext(
+        (await f.row(runId))?.requestContext,
+      );
+      if (mode === 'fenced') {
+        expect(lifecycle?.transitionIntent).toMatchObject({
+          status: 'cancelled',
+          replayPrincipals: [principal],
+        });
+      } else {
+        expect(lifecycle?.transitionIntent).toBeUndefined();
+        await expect(
+          f.runtime.cancelActiveExecution(f.workflow.id, runId, 'cancelled', [
+            principal,
+          ]),
+        ).resolves.toBe(false);
+      }
       await expect(
         f.runtime.terminateAsPrincipal(
           f.workflow.id,

@@ -3614,7 +3614,8 @@ describe('DurableObjectRunner.fetch', () => {
         return signal;
       });
       const runtime = holdingRuntime(storage, hold.promise, step, next);
-      const runner = new TestRunner(journal.state, { ...env, runtime });
+      env.runtime = runtime;
+      let runner = new TestRunner(journal.state, env);
       const runId = 'first-leg';
       const workflowId = 'holding-then';
       const path = `/runs/${workflowId}/${runId}`;
@@ -3658,6 +3659,8 @@ describe('DurableObjectRunner.fetch', () => {
       return {
         storage,
         journal,
+        env,
+        resources,
         runtime,
         hold,
         entered,
@@ -3665,6 +3668,10 @@ describe('DurableObjectRunner.fetch', () => {
         step,
         runId,
         workflowId,
+        restart: () => {
+          env.runtime = holdingRuntime(storage, hold.promise, step, next);
+          runner = new TestRunner(journal.state, env);
+        },
         start: () =>
           runner.fetch(post('/runs', { workflowId, runId, inputData: {} })),
         terminate: (
@@ -3682,12 +3689,15 @@ describe('DurableObjectRunner.fetch', () => {
       };
     }
 
-    it('aborts the engine for the reserved owner while the first step is held', async () => {
+    it.each([
+      [OWNER_PRINCIPAL.id, 'operator'],
+      ['admin-1', 'admin'],
+    ])('aborts the engine for %s (%s) while the first step is held', async (id, role) => {
       const f = fixture();
       const start = f.start();
       await f.entered.promise;
       const observation = observeWorkflowFifo();
-      const terminate = f.terminate();
+      const terminate = f.terminate(id, role);
       try {
         expect(
           await Promise.race([
@@ -3707,15 +3717,12 @@ describe('DurableObjectRunner.fetch', () => {
       expect(f.next).not.toHaveBeenCalled();
     });
 
-    it.each([
-      'operator',
-      'admin',
-    ])('refuses a non-owner %s before the first leg releases the lock', async (role) => {
+    it('refuses a non-owner operator before the first leg releases the lock', async () => {
       const f = fixture();
       const start = f.start();
       await f.entered.promise;
       const observation = observeWorkflowFifo();
-      const terminate = f.terminate('stranger', role);
+      const terminate = f.terminate('stranger', 'operator');
       try {
         expect(
           await Promise.race([
@@ -3726,7 +3733,7 @@ describe('DurableObjectRunner.fetch', () => {
         const response = await terminate;
         const missing = await f.terminate(
           'stranger',
-          role,
+          'operator',
           '/runs/holding-then/missing-run',
         );
         expect(response?.status).toBe(404);
@@ -3744,6 +3751,71 @@ describe('DurableObjectRunner.fetch', () => {
         await Promise.allSettled([start, terminate]);
       }
       expect(await (await start).json()).toMatchObject({ status: 'success' });
+    });
+
+    it('replays a cancellation while the start finishes after releasing ownership', async () => {
+      const f = fixture();
+      const runStart = f.runtime.start.bind(f.runtime);
+      vi.spyOn(f.runtime, 'start').mockImplementationOnce(
+        async (workflowId, options) => {
+          const summary = await runStart(workflowId, options);
+          await f.runtime.terminateAsPrincipal(
+            workflowId,
+            f.runId,
+            OWNER_PRINCIPAL,
+            OWNER_PRINCIPAL,
+          );
+          return summary;
+        },
+      );
+      const ownerReleased = deferredSignal();
+      const finish = deferredSignal();
+      const release = f.env.owners.release?.bind(f.env.owners);
+      if (!release) throw new Error('release hook missing');
+      vi.spyOn(f.env.owners, 'release').mockImplementationOnce(
+        async (...args) => {
+          const released = await release(...args);
+          ownerReleased.resolve();
+          await finish.promise;
+          return released;
+        },
+      );
+      const start = f.start();
+      await f.entered.promise;
+      let replay: ReturnType<typeof f.terminate> | undefined;
+      const firstQueued = observeWorkflowFifo();
+      const first = f.terminate();
+      try {
+        expect(
+          await Promise.race([
+            firstQueued.enqueued.then(() => 'queued'),
+            first.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+        f.hold.resolve();
+        await ownerReleased.promise;
+        firstQueued.restore();
+        const replayQueued = observeWorkflowFifo();
+        try {
+          replay = f.terminate();
+          expect(
+            await Promise.race([
+              replayQueued.enqueued.then(() => 'queued'),
+              replay.then(() => 'response'),
+            ]),
+          ).toBe('queued');
+        } finally {
+          replayQueued.restore();
+        }
+      } finally {
+        firstQueued.restore();
+        f.hold.resolve();
+        finish.resolve();
+        await Promise.allSettled([start, first, replay]);
+      }
+      const response = await replay;
+      expect(response?.status).toBe(200);
+      expect(await response?.json()).toMatchObject({ status: 'cancelled' });
     });
 
     it('reports a terminal conflict when the first leg ends before cancellation applies', async () => {
@@ -3849,6 +3921,125 @@ describe('DurableObjectRunner.fetch', () => {
       expect(await response?.json()).toMatchObject({ status: 'cancelled' });
       expect(f.step).not.toHaveBeenCalled();
       expect(f.next).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'recorded intent',
+      'legacy precursor',
+    ] as const)('retries terminal cleanup after a failed write with a %s', async (mode) => {
+      const f = fixture();
+      const prepared = deferredSignal();
+      const enterEngine = deferredSignal();
+      const scheduleDispatch = {
+        scheduleId: 'schedule-1',
+        dispatchId: 'dispatch-1',
+      };
+      const abandonApprovals = vi.fn(async () => undefined);
+      const discardScheduleDispatch = vi.fn(async () => undefined);
+      f.env.lifecycle = { abandonApprovals, discardScheduleDispatch };
+      const originalStart = f.runtime.start.bind(f.runtime);
+      vi.spyOn(f.runtime, 'start').mockImplementationOnce(
+        (workflowId, options) =>
+          originalStart(workflowId, {
+            ...options,
+            scheduleDispatch,
+            onPreparedStartIdentity: async (execution) => {
+              await options.onPreparedStartIdentity?.(execution);
+              prepared.resolve();
+              await enterEngine.promise;
+            },
+          }),
+      );
+      const database = testDatabase(f.storage);
+      const prepare = database.prepare.bind(database);
+      const failedWrite = vi.fn(() => {
+        throw new Error('injected D1 terminal write failure');
+      });
+      const write = vi.spyOn(database, 'prepare').mockImplementation((sql) => {
+        if (
+          sql.includes('SET snapshot = ?1, updatedAt = ?2') &&
+          !failedWrite.mock.calls.length
+        ) {
+          failedWrite();
+        }
+        return prepare(sql);
+      });
+      const start = f.start();
+      await prepared.promise;
+      const observation = observeWorkflowFifo();
+      const terminate = f.terminate();
+      try {
+        expect(
+          await Promise.race([
+            observation.enqueued.then(() => 'queued'),
+            terminate.then(() => 'response'),
+          ]),
+        ).toBe('queued');
+      } finally {
+        observation.restore();
+        enterEngine.resolve();
+        f.hold.resolve();
+        await Promise.allSettled([start, terminate]);
+        write.mockRestore();
+      }
+      expect((await terminate)?.status).toBe(500);
+      expect(failedWrite).toHaveBeenCalledOnce();
+      const workflows = await f.storage.getStore('workflows');
+      if (!workflows) throw new Error('workflow storage missing');
+      const read = () =>
+        workflows.loadWorkflowSnapshot({
+          workflowName: f.workflowId,
+          runId: f.runId,
+        });
+      const precursor = await read();
+      expect(precursor?.status).toBe('canceled');
+      if (mode === 'recorded intent') {
+        expect(
+          lifecycleFromRequestContext(precursor?.requestContext)
+            ?.transitionIntent,
+        ).toMatchObject({ status: 'cancelled' });
+      } else {
+        await database
+          .prepare(
+            `UPDATE mastra_workflow_snapshot SET snapshot = json_remove(snapshot, '$.requestContext."flowsafe.runLifecycle".transitionIntent') WHERE workflow_name = ? AND run_id = ?`,
+          )
+          .bind(f.workflowId, f.runId)
+          .run();
+      }
+      expect(await f.resources.owner('run', f.runId)).toEqual({
+        kind: 'human',
+        id: OWNER_PRINCIPAL.id,
+      });
+      expect(abandonApprovals).not.toHaveBeenCalled();
+      expect(discardScheduleDispatch).not.toHaveBeenCalled();
+
+      f.restart();
+      const retry = await f.terminate();
+      expect(retry?.status).toBe(200);
+      expect(await retry?.json()).toMatchObject({
+        status: 'cancelled',
+        errorEnvelope: { code: 'CANCELLED' },
+      });
+      const terminal = await read();
+      expect(terminal?.status).toBe('cancelled');
+      expect(
+        lifecycleFromRequestContext(terminal?.requestContext)?.terminal,
+      ).toMatchObject({
+        status: 'cancelled',
+        cleanupCompletedAt: expect.any(Number),
+      });
+      expect(abandonApprovals).toHaveBeenCalledExactlyOnceWith(
+        f.workflowId,
+        f.runId,
+        'cancelled',
+      );
+      expect(discardScheduleDispatch).toHaveBeenCalledExactlyOnceWith(
+        scheduleDispatch.scheduleId,
+        scheduleDispatch.dispatchId,
+        f.runId,
+      );
+      expect(await f.resources.owner('run', f.runId)).toBeUndefined();
+      expect(f.step).not.toHaveBeenCalled();
     });
   });
 

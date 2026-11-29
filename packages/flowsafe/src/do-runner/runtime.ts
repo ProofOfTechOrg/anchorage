@@ -926,7 +926,7 @@ export type StartRunOptions = {
     execution: RunExecutionIdentity,
   ) => void | Promise<void>;
   /** @internal Terminal request received before the runtime registered the leg. */
-  readonly pendingTerminal?: () => RunTerminalStatus | undefined;
+  readonly pendingTerminal?: () => PendingStartTerminal | undefined;
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly runOwnerGuard?: {
     readonly owner: StartIdentity['owner'];
@@ -1403,6 +1403,12 @@ type CapturedWorkflowStorage = {
     }
 );
 
+/** @internal A terminal request received before the first stored snapshot. */
+export type PendingStartTerminal = {
+  status: RunTerminalStatus;
+  replayPrincipals: readonly RunLifecyclePrincipal[];
+};
+
 type ActiveRun = {
   run?: { cancel(): Promise<void>; readonly abortController: AbortController };
   legAbort?: AbortController;
@@ -1410,10 +1416,7 @@ type ActiveRun = {
   requestContext?: RequestContext;
   source?: CapturedWorkflowStorage;
   storedRunScope?: StoredRunScope;
-  pendingTerminal?: {
-    status: RunTerminalStatus;
-    principals: readonly RunLifecyclePrincipal[];
-  } | null;
+  pendingTerminal?: PendingStartTerminal | null;
 };
 
 type TerminalTransitionOptions = {
@@ -1885,6 +1888,7 @@ export class RunnerRuntime {
               runId,
               async () => {
                 let run: Awaited<ReturnType<AnyWorkflow['createRun']>>;
+                let initial: TransitionRead | undefined;
                 if (this.#executionFence) {
                   if (source.storage !== 'd1')
                     throw new Error(
@@ -1937,6 +1941,10 @@ export class RunnerRuntime {
                     throw new RunStateUnreadableError(workflowId, runId);
                   if (active.storedRunScope)
                     active.storedRunScope.rowStored = true;
+                  initial = {
+                    state: witnessed.snapshot,
+                    row: admitted.witness.row,
+                  };
                   run = admitted.value as Awaited<
                     ReturnType<AnyWorkflow['createRun']>
                   >;
@@ -1948,6 +1956,33 @@ export class RunnerRuntime {
                     });
                   run = await this.#createRun(workflowId, runId);
                 }
+                const pending =
+                  (options.pendingTerminal &&
+                    Reflect.apply(options.pendingTerminal, undefined, [])) ??
+                  active.pendingTerminal;
+                if (pending && initial && !hasDisputedSettlement(lifecycle)) {
+                  const now = Date.now();
+                  const intent = advanceLifecycle(lifecycle, {
+                    transitionIntent: {
+                      status: pending.status,
+                      requestedAt: now,
+                      replayPrincipals: canonicalReplayPrincipals(
+                        pending.replayPrincipals,
+                      ),
+                    },
+                  });
+                  await this.#persistIntent(
+                    workflowId,
+                    runId,
+                    initial.state,
+                    intent,
+                    now,
+                    source,
+                    initial.row,
+                  );
+                  active.lifecycle = intent;
+                  requestContext.set(RUN_LIFECYCLE_CONTEXT_KEY, intent);
+                }
                 active.run = run;
                 engineEntered = true;
                 const startPromise = run.start({
@@ -1955,18 +1990,16 @@ export class RunnerRuntime {
                   initialState: options.initialState,
                   requestContext,
                 });
-                const pending =
-                  active.pendingTerminal?.status ??
-                  (options.pendingTerminal &&
-                    Reflect.apply(options.pendingTerminal, undefined, []));
                 if (pending && !hasDisputedSettlement(active.lifecycle)) {
-                  this.#terminalAbortIntents.set(activeKey, pending);
+                  this.#terminalAbortIntents.set(activeKey, pending.status);
                   // Run.cancel reads storage before aborting, while start
                   // can enter its first step during that read.
                   run.abortController.abort();
                   void startPromise.catch(() => undefined);
                   await run.cancel();
-                  active.legAbort?.abort(terminalLegAbortReason(pending));
+                  active.legAbort?.abort(
+                    terminalLegAbortReason(pending.status),
+                  );
                 }
                 return { executionPromise: startPromise };
               },
@@ -2285,9 +2318,9 @@ export class RunnerRuntime {
         }
         if (read instanceof UnknownRunError) {
           if (!active) throw read;
-          active.pendingTerminal = {
+          active.pendingTerminal ??= {
             status: intendedStatus,
-            principals: canonicalReplayPrincipals(replayPrincipals),
+            replayPrincipals: canonicalReplayPrincipals(replayPrincipals),
           };
           this.#terminalAbortIntents.set(key, intendedStatus);
           return cancelTarget() ?? true;
@@ -2308,6 +2341,14 @@ export class RunnerRuntime {
             lifecycle.deadlineAt !== cas.expectedDeadlineAt ||
             lifecycle.deadlineAt === undefined ||
             lifecycle.deadlineAt > now)
+        ) {
+          return undefined;
+        }
+        if (
+          state.status === 'canceled' &&
+          intendedStatus === 'cancelled' &&
+          existingIntent === undefined &&
+          cas === undefined
         ) {
           return undefined;
         }
@@ -2545,7 +2586,13 @@ export class RunnerRuntime {
     if (
       !TERMINABLE_RUN_STATUSES.has(currentStatus) &&
       !intentMatchesTransition &&
-      !(currentStatus === 'canceled' && abortIntent === status)
+      !(
+        currentStatus === 'canceled' &&
+        (abortIntent === status ||
+          (status === 'cancelled' &&
+            transitionIntent === undefined &&
+            cas === undefined))
+      )
     ) {
       throw new RunTerminalConflictError(workflowId, runId, currentStatus);
     }

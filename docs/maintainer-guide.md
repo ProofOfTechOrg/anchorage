@@ -119,6 +119,7 @@ Breakwater installs its client tool outcome recorder through core's TS-private `
 
 A `@mastra/core` bump carries these obligations:
 
+- Check first-leg cancellation in the default workflow engine and `Run.cancel()`. The runner enters `Run.start()` and aborts its controller synchronously so a pending cancellation reaches the engine before its first step. The engine checks the abort signal before each step, and `Run.cancel()` reads storage before aborting. The `accepts cancellation before the first %s snapshot and stops the engine at entry` and `cancels an entered unfenced engine before its first snapshot` cases in `packages/flowsafe/src/do-runner/runtime.test.ts` pin this behavior.
 - The reason table (`BLOCKED_RUN_ENTRIES` in `durable-agent-runner.ts`) is authoritative, and `durable-agent-surface.test.ts` is what forces the read.
 - When the table gains or loses an entry, update the grounds list in [Durable agents](durable-agents.md) in the same commit.
 - Check Breakwater's `forwardClassified` and the surface test's `VERSION_SKEW` before moving the pin. Their expiry and staleness assertions identify entries whose version claims need updating.

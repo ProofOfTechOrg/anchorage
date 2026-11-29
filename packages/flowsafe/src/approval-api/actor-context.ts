@@ -199,9 +199,7 @@ export function createPrincipalActorContext(
     canAccessReservedResource: async (kind, resourceId, access) => {
       const stored = await resources.reservedOwner?.(kind, resourceId);
       return (
-        stored?.kind === owner.kind &&
-        stored.id === owner.id &&
-        principalMayAccess(principal, stored, access)
+        stored !== undefined && principalMayAccess(principal, stored, access)
       );
     },
     canSelfDecide: options.canSelfDecide ?? (() => false),
@@ -295,6 +293,10 @@ export async function withRegisteredResourceOwner(
     resourceOwnerFor: (kind, resourceId) => resources.owner(kind, resourceId),
     canAccessResource: async (kind, resourceId) => {
       const stored = await resources.owner(kind, resourceId);
+      return stored?.kind === owner.kind && stored.id === owner.id;
+    },
+    canAccessReservedResource: async (kind, resourceId) => {
+      const stored = await resources.reservedOwner?.(kind, resourceId);
       return stored?.kind === owner.kind && stored.id === owner.id;
     },
   };
