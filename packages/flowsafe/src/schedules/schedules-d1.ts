@@ -30,7 +30,6 @@ import {
   SchedulesStorage,
   type ScheduleTrigger,
   type ScheduleTriggerListOptions,
-  type ScheduleUpdate,
 } from '@mastra/core/storage';
 import { EXECUTION_FENCE_TABLE } from '#deployment-identity-protocol';
 import {
@@ -73,6 +72,15 @@ import {
   ScheduleMutationOutcomeUnknownError,
   type ScheduleResumeMutation,
 } from './mutation-contract.js';
+import {
+  type FlowsafeSchedule,
+  type FlowsafeScheduleUpdate,
+  SCHEDULE_CATCH_UP_MAX_MISSED,
+  SCHEDULE_CATCH_UP_MAX_WINDOW_MS,
+  SCHEDULE_JITTER_MAX_MS,
+  type ScheduleCatchUp,
+  type ScheduleExtensions,
+} from './schedule-extensions.js';
 import type { AuthorizedSchedule } from './target-policy.js';
 
 // The D1 seam + column helpers are Track C's canonical shared leaf
@@ -86,11 +94,37 @@ export type ScheduleDatabase = SignalDatabase;
 
 export interface ScheduleFireClaim extends MutationEpochContext {
   scheduleId: string;
+  /** For a held claim, the expected value comes from `heldFireAt`. */
   expectedNextFireAt: number;
+  /** Compare `lastRunId` so held and due claims cannot race an overlap check. */
+  expectedLastRunId?: string | null;
   newNextFireAt: number;
   actualFireAt: number;
   runId: string;
+  complete?: true;
+  held?: true;
+  nominalFireAt?: number;
   trigger: ScheduleTrigger & { id: string; outcome: 'deferred' };
+}
+
+export interface ScheduleFireSkip extends MutationEpochContext {
+  scheduleId: string;
+  expectedNextFireAt: number;
+  expectedHeldFireAt?: number;
+  newNextFireAt: number;
+  nominalFireAt?: number;
+  status?: 'paused';
+  completedAt?: number;
+  admissionRefusals: number;
+  trigger: ScheduleTrigger & { id: string; outcome: 'skipped' };
+}
+
+export interface ScheduleFireHold extends MutationEpochContext {
+  scheduleId: string;
+  expectedNextFireAt: number;
+  newNextFireAt: number;
+  heldFireAt: number;
+  nominalFireAt?: number;
 }
 
 export type ScheduleAgentDispatchAction =
@@ -191,6 +225,13 @@ interface ScheduleRow {
   ownerId: string | null;
   creatorRole: string | null;
   deletionRequestedAt: number | null;
+  at: number | null;
+  completedAt: number | null;
+  admissionRefusals: number;
+  heldFireAt: number | null;
+  nominalFireAt: number | null;
+  fireStateNextFireAt: number | null;
+  firePolicy: string | null;
 }
 
 /** The raw row shape `mastra_schedule_triggers` stores. */
@@ -222,7 +263,28 @@ const SCHEDULE_COLUMNS = [
   'ownerType',
   'ownerId',
   'creatorRole',
+  'at',
+  'completedAt',
+  'admissionRefusals',
+  'heldFireAt',
+  'nominalFireAt',
+  'fireStateNextFireAt',
+  'firePolicy',
 ] as const;
+
+const SCHEDULE_ADDED_COLUMNS = {
+  creatorRole:
+    "TEXT CHECK (creatorRole IN ('admin', 'builder', 'operator', 'reviewer', 'viewer'))",
+  deletionRequestedAt: 'INTEGER',
+  at: 'INTEGER',
+  completedAt: 'INTEGER',
+  admissionRefusals: 'INTEGER NOT NULL DEFAULT 0',
+  heldFireAt: 'INTEGER',
+  nominalFireAt: 'INTEGER',
+  fireStateNextFireAt: 'INTEGER',
+  firePolicy: 'TEXT',
+  lastPublishedDispatch: 'TEXT',
+};
 
 type ScheduleMutationOperation =
   | 'create'
@@ -353,9 +415,18 @@ function mutationScheduleRow(row: Record<string, unknown>): ScheduleRow {
     'ownerType',
     'ownerId',
     'creatorRole',
+    'firePolicy',
   ];
-  const numeric = ['nextFireAt', 'createdAt', 'updatedAt'];
-  const nullableNumeric = ['lastFireAt', 'deletionRequestedAt'];
+  const numeric = ['nextFireAt', 'createdAt', 'updatedAt', 'admissionRefusals'];
+  const nullableNumeric = [
+    'lastFireAt',
+    'deletionRequestedAt',
+    'at',
+    'completedAt',
+    'heldFireAt',
+    'nominalFireAt',
+    'fireStateNextFireAt',
+  ];
   if (
     text.some((key) => typeof row[key] !== 'string') ||
     nullableText.some(
@@ -375,7 +446,7 @@ function mutationScheduleRow(row: Record<string, unknown>): ScheduleRow {
   return row as unknown as ScheduleRow;
 }
 
-function captureSchedule(schedule: Schedule): ScheduleRow {
+function captureSchedule(schedule: FlowsafeSchedule): ScheduleRow {
   const {
     id,
     target,
@@ -391,7 +462,15 @@ function captureSchedule(schedule: Schedule): ScheduleRow {
     ownerType,
     ownerId,
     creatorRole,
-  } = schedule as Schedule & { creatorRole?: string };
+    at,
+    completedAt,
+    admissionRefusals,
+    heldFireAt,
+    nominalFireAt,
+    overlapPolicy,
+    catchUp,
+    jitterMs,
+  } = schedule as FlowsafeSchedule & Partial<AuthorizedSchedule>;
   return {
     id,
     target: JSON.stringify(target),
@@ -408,10 +487,24 @@ function captureSchedule(schedule: Schedule): ScheduleRow {
     ownerId: ownerId ?? null,
     creatorRole: creatorRole ?? null,
     deletionRequestedAt: null,
+    at: at ?? null,
+    completedAt: completedAt ?? null,
+    admissionRefusals: admissionRefusals ?? 0,
+    heldFireAt: heldFireAt ?? null,
+    nominalFireAt: nominalFireAt ?? null,
+    fireStateNextFireAt: nextFireAt,
+    firePolicy:
+      overlapPolicy === undefined &&
+      catchUp === undefined &&
+      jitterMs === undefined
+        ? null
+        : JSON.stringify({ overlapPolicy, catchUp, jitterMs }),
   };
 }
 
-function captureSchedulePatch(patch: ScheduleUpdate): Partial<ScheduleRow> {
+function captureSchedulePatch(
+  patch: FlowsafeScheduleUpdate,
+): Partial<ScheduleRow> {
   const {
     cron,
     timezone,
@@ -421,18 +514,119 @@ function captureSchedulePatch(patch: ScheduleUpdate): Partial<ScheduleRow> {
     target,
     ownerType,
     ownerId,
+    at,
+    completedAt,
+    heldFireAt,
+    overlapPolicy,
+    catchUp,
+    jitterMs,
   } = patch;
+  const timingChanged =
+    at !== undefined ||
+    cron !== undefined ||
+    timezone !== undefined ||
+    nextFireAt !== undefined;
+  const policyChanged =
+    overlapPolicy !== undefined ||
+    catchUp !== undefined ||
+    jitterMs !== undefined;
   return {
     updatedAt: Date.now(),
     ...(cron !== undefined ? { cron } : {}),
-    ...(timezone !== undefined ? { timezone: timezone ?? null } : {}),
+    ...(typeof at === 'number'
+      ? { timezone: null }
+      : timezone !== undefined
+        ? { timezone: timezone ?? null }
+        : {}),
     ...(status !== undefined ? { status } : {}),
     ...(nextFireAt !== undefined ? { nextFireAt } : {}),
     ...(metadata !== undefined ? { metadata: jsonOrNull(metadata) } : {}),
     ...(target !== undefined ? { target: JSON.stringify(target) } : {}),
     ...(ownerType !== undefined ? { ownerType: ownerType ?? null } : {}),
     ...(ownerId !== undefined ? { ownerId: ownerId ?? null } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(timingChanged || status === 'paused' || heldFireAt === null
+      ? { heldFireAt: null }
+      : {}),
+    ...(timingChanged
+      ? { nominalFireAt: null, admissionRefusals: 0, fireStateNextFireAt: null }
+      : {}),
+    ...(policyChanged
+      ? { firePolicy: JSON.stringify({ overlapPolicy, catchUp, jitterMs }) }
+      : {}),
   };
+}
+
+function patchFirePolicySql(parameter: string): string {
+  return `NULLIF(json_patch(
+    CASE WHEN json_valid(firePolicy)
+      THEN CASE WHEN json_type(firePolicy) = 'object' THEN firePolicy ELSE '{}' END
+      ELSE '{}'
+    END,
+    ${parameter}
+  ), '{}')`;
+}
+
+function isIntegerInRange(
+  value: unknown,
+  min: number,
+  max: number,
+): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= max
+  );
+}
+
+function isScheduleCatchUp(value: unknown): value is ScheduleCatchUp {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { maxMissed, windowMs } = value as Record<string, unknown>;
+  return (
+    isIntegerInRange(maxMissed, 0, SCHEDULE_CATCH_UP_MAX_MISSED) &&
+    isIntegerInRange(windowMs, 60_000, SCHEDULE_CATCH_UP_MAX_WINDOW_MS)
+  );
+}
+
+function decodeFirePolicy(
+  row: ScheduleRow,
+):
+  | Pick<ScheduleExtensions, 'overlapPolicy' | 'catchUp' | 'jitterMs'>
+  | undefined {
+  if (row.firePolicy === null) return undefined;
+  const policy = parseJsonOrUndefined(row.firePolicy);
+  if (policy && typeof policy === 'object' && !Array.isArray(policy)) {
+    const { overlapPolicy, catchUp, jitterMs } = policy as Record<
+      string,
+      unknown
+    >;
+    if (
+      (overlapPolicy === undefined ||
+        overlapPolicy === 'allow' ||
+        overlapPolicy === 'skip' ||
+        overlapPolicy === 'queue_one') &&
+      (catchUp === undefined || isScheduleCatchUp(catchUp)) &&
+      (jitterMs === undefined ||
+        isIntegerInRange(jitterMs, 0, SCHEDULE_JITTER_MAX_MS))
+    ) {
+      return {
+        ...(overlapPolicy !== undefined ? { overlapPolicy } : {}),
+        ...(catchUp !== undefined
+          ? {
+              catchUp: {
+                maxMissed: catchUp.maxMissed,
+                windowMs: catchUp.windowMs,
+              },
+            }
+          : {}),
+        ...(jitterMs !== undefined ? { jitterMs } : {}),
+      };
+    }
+  }
+  console.warn('schedule-fire-policy-malformed', { scheduleId: row.id });
+  return undefined;
 }
 
 function requiresOpenFence(operation: ScheduleMutationOperation): boolean {
@@ -490,9 +684,11 @@ function deletionFacts(result: ScheduleStatementResult): ScheduleDeletionFacts {
   return facts;
 }
 
-function rowToSchedule(row: ScheduleRow): Schedule {
+function rowToSchedule(row: ScheduleRow): FlowsafeSchedule {
   const target = parseJsonOrUndefined<Schedule['target']>(row.target);
-  const schedule: Schedule = {
+  // Older writers can advance nextFireAt without updating its associated state.
+  const fireStateMatches = row.fireStateNextFireAt === row.nextFireAt;
+  const schedule: FlowsafeSchedule = {
     id: row.id,
     // Legacy read-shim: base.d.ts mandates every SchedulesStorage run row
     // targets through normalizeScheduleTarget at deserialization so a legacy
@@ -517,6 +713,16 @@ function rowToSchedule(row: ScheduleRow): Schedule {
       ? { ownerType: row.ownerType as Schedule['ownerType'] }
       : {}),
     ...(row.ownerId !== null ? { ownerId: row.ownerId } : {}),
+    ...(row.at !== null ? { at: row.at } : {}),
+    ...(row.completedAt !== null ? { completedAt: row.completedAt } : {}),
+    ...(fireStateMatches && row.admissionRefusals !== 0
+      ? { admissionRefusals: row.admissionRefusals }
+      : {}),
+    ...(row.heldFireAt !== null ? { heldFireAt: row.heldFireAt } : {}),
+    ...(fireStateMatches && row.nominalFireAt !== null
+      ? { nominalFireAt: row.nominalFireAt }
+      : {}),
+    ...decodeFirePolicy(row),
   };
   return row.creatorRole !== null &&
     (APPROVAL_ROLES as readonly string[]).includes(row.creatorRole)
@@ -740,8 +946,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
                metadata TEXT,
                ownerType TEXT,
                ownerId TEXT,
-               creatorRole TEXT CHECK (creatorRole IN ('admin', 'builder', 'operator', 'reviewer', 'viewer')),
-               deletionRequestedAt INTEGER
+               ${Object.entries(SCHEDULE_ADDED_COLUMNS)
+                 .map(([name, type]) => `${name} ${type}`)
+                 .join(',\n               ')}
              )`,
           )
           .run()
@@ -753,6 +960,14 @@ export class D1SchedulesStorage extends SchedulesStorage {
                 // listDueSchedules rides (status, nextFireAt).
                 `CREATE INDEX IF NOT EXISTS idx_${this.#schedules}_due
                  ON ${this.#schedules} (status, nextFireAt)`,
+              )
+              .run(),
+          )
+          .then(() =>
+            this.#db
+              .prepare(
+                `CREATE INDEX IF NOT EXISTS idx_${this.#schedules}_held
+                 ON ${this.#schedules} (status, heldFireAt)`,
               )
               .run(),
           )
@@ -794,26 +1009,19 @@ export class D1SchedulesStorage extends SchedulesStorage {
   }
 
   async #ensureScheduleColumns(): Promise<void> {
-    const { results } = await this.#db
-      .prepare(`PRAGMA table_info(${this.#schedules})`)
-      .all<{ name: string }>();
-    const names = new Set(results.map((column) => column.name));
-    if (!names.has('creatorRole')) {
-      await this.#db
-        .prepare(
-          `ALTER TABLE ${this.#schedules}
-           ADD COLUMN creatorRole TEXT
-           CHECK (creatorRole IN ('admin', 'builder', 'operator', 'reviewer', 'viewer'))`,
-        )
-        .run();
-    }
-    if (!names.has('deletionRequestedAt')) {
-      await this.#db
-        .prepare(
-          `ALTER TABLE ${this.#schedules}
-           ADD COLUMN deletionRequestedAt INTEGER`,
-        )
-        .run();
+    const statement = this.#db.prepare(`PRAGMA table_info(${this.#schedules})`);
+    let { results } = await statement.all<{ name: string }>();
+    for (const [name, type] of Object.entries(SCHEDULE_ADDED_COLUMNS)) {
+      if (results.some((column) => column.name === name)) continue;
+      try {
+        await this.#db
+          .prepare(`ALTER TABLE ${this.#schedules} ADD COLUMN ${name} ${type}`)
+          .run();
+      } catch (error) {
+        // Another initializer can add the same column after the schema read.
+        ({ results } = await statement.all<{ name: string }>());
+        if (!results.some((column) => column.name === name)) throw error;
+      }
     }
   }
 
@@ -822,9 +1030,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
   }
 
   async createSchedule(
-    schedule: Schedule,
+    schedule: FlowsafeSchedule,
     context?: MutationEpochContext,
-  ): Promise<Schedule> {
+  ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     const row = captureSchedule(schedule);
     const prepared = await this.#prepareMutation(epoch, 'create');
@@ -864,11 +1072,11 @@ export class D1SchedulesStorage extends SchedulesStorage {
    * must therefore use the same binding.
    */
   async createOwnedSchedule(
-    schedule: AuthorizedSchedule,
+    schedule: FlowsafeSchedule & AuthorizedSchedule,
     owner: ResourceOwner,
     maxSchedules: number,
     context?: MutationEpochContext,
-  ): Promise<Schedule | null> {
+  ): Promise<FlowsafeSchedule | null> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     const row = captureSchedule(schedule);
     const safeOwner = canonicalResourceOwner(
@@ -887,7 +1095,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(`SELECT COUNT(*) AS total,
         EXISTS(SELECT 1 FROM ${this.#schedules} WHERE id COLLATE BINARY = ?1) AS id_exists
-        FROM ${this.#schedules}`)
+        FROM ${this.#schedules} WHERE completedAt IS NULL`)
           .bind(row.id),
         this.#insertScheduleStatement(row, prepared, maxSchedules),
         this.#db
@@ -940,7 +1148,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     throw new Error(`schedule ${row.id} already exists`);
   }
 
-  async getSchedule(id: string): Promise<Schedule | null> {
+  async getSchedule(id: string): Promise<FlowsafeSchedule | null> {
     await this.#ensureSchema();
     const row = await this.#db
       .prepare(
@@ -952,7 +1160,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     return row ? rowToSchedule(row) : null;
   }
 
-  async listSchedules(filter?: ScheduleFilter): Promise<Schedule[]> {
+  async listSchedules(filter?: ScheduleFilter): Promise<FlowsafeSchedule[]> {
     await this.#ensureSchema();
     const clauses = ['deletionRequestedAt IS NULL'];
     const binds: unknown[] = [];
@@ -996,7 +1204,10 @@ export class D1SchedulesStorage extends SchedulesStorage {
     return schedules;
   }
 
-  async listDueSchedules(now: number, limit?: number): Promise<Schedule[]> {
+  async listDueSchedules(
+    now: number,
+    limit?: number,
+  ): Promise<FlowsafeSchedule[]> {
     await this.#ensureSchema();
     // nextFireAt <= now AND status active (core's contract). Numeric compare —
     // nextFireAt is INTEGER ms-epoch.
@@ -1012,28 +1223,49 @@ export class D1SchedulesStorage extends SchedulesStorage {
     return results.map(rowToSchedule);
   }
 
+  async listHeldSchedules(
+    now: number,
+    limit?: number,
+  ): Promise<FlowsafeSchedule[]> {
+    await this.#ensureSchema();
+    const limitClause = limit !== undefined ? ' LIMIT ?' : '';
+    const stmt = this.#db.prepare(
+      `SELECT * FROM ${this.#schedules}
+       WHERE status = 'active' AND deletionRequestedAt IS NULL
+         AND heldFireAt IS NOT NULL AND nextFireAt > ?
+       ORDER BY heldFireAt ASC${limitClause}`,
+    );
+    const bound = limit !== undefined ? stmt.bind(now, limit) : stmt.bind(now);
+    const { results } = await bound.all<ScheduleRow>();
+    return results.map(rowToSchedule);
+  }
+
   async updateSchedule(
     id: string,
-    patch: ScheduleUpdate,
+    patch: FlowsafeScheduleUpdate,
     context?: MutationEpochContext,
-  ): Promise<Schedule> {
+    expected?: Pick<FlowsafeSchedule, 'at' | 'completedAt'>,
+  ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     return this.#updateSchedule(
       id,
       captureSchedulePatch(patch),
       epoch,
       'update',
+      expected
+        ? { at: expected.at ?? null, completedAt: expected.completedAt ?? null }
+        : undefined,
     );
   }
 
   async pauseSchedule(
     id: string,
     context?: MutationEpochContext,
-  ): Promise<Schedule> {
+  ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     return this.#updateSchedule(
       id,
-      { status: 'paused', updatedAt: Date.now() },
+      { status: 'paused', heldFireAt: null, updatedAt: Date.now() },
       epoch,
       'pause',
     );
@@ -1043,17 +1275,26 @@ export class D1SchedulesStorage extends SchedulesStorage {
     id: string,
     mutation: ScheduleResumeMutation,
     context?: MutationEpochContext,
-  ): Promise<Schedule> {
+  ): Promise<FlowsafeSchedule> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
-    const { expectedCron, expectedTimezone, nextFireAt } = mutation;
+    const { expectedCron, expectedTimezone, expectedAt, nextFireAt } = mutation;
     return this.#updateSchedule(
       id,
-      { status: 'active', nextFireAt, updatedAt: Date.now() },
+      {
+        status: 'active',
+        nextFireAt,
+        nominalFireAt: null,
+        admissionRefusals: 0,
+        fireStateNextFireAt: null,
+        updatedAt: Date.now(),
+      },
       epoch,
       'resume',
       {
         cron: expectedCron,
         timezone: expectedTimezone ?? null,
+        at: expectedAt ?? null,
+        completedAt: null,
       },
     );
   }
@@ -1063,32 +1304,53 @@ export class D1SchedulesStorage extends SchedulesStorage {
     patch: Partial<ScheduleRow>,
     epoch: number | undefined,
     operation: 'update' | 'pause' | 'resume',
-    expected?: { cron: string; timezone: string | null },
-  ): Promise<Schedule> {
+    expected?: Partial<
+      Pick<ScheduleRow, 'cron' | 'timezone' | 'at' | 'completedAt'>
+    >,
+  ): Promise<FlowsafeSchedule> {
     const fields = Object.entries(patch);
     const prepared = await this.#prepareMutation(epoch, operation);
     const idParameter = fields.length + 13;
+    const expectedFields = Object.entries(expected ?? {});
+    const expectedGuard = expectedFields
+      .map(
+        ([key], index) =>
+          `AND ${key} COLLATE BINARY IS ?${idParameter + index + 1}`,
+      )
+      .join(' ');
+    const firePolicyPatch = patch.firePolicy;
+    // The prior-row projection verifies the merge against the same fenced batch.
+    const priorPolicy =
+      firePolicyPatch === undefined
+        ? ''
+        : `, ${patchFirePolicySql('?2')} AS patchedFirePolicy`;
     // Targeted writes preserve columns advanced by a concurrent fire claim.
-    const sets = fields.map(([key], index) => `${key} = ?${index + 13}`);
+    const sets = fields.map(([key], index) => {
+      const parameter = `?${index + 13}`;
+      return `${key} = ${key === 'firePolicy' ? patchFirePolicySql(parameter) : parameter}`;
+    });
     const results = await this.#executeMutation(
       prepared,
       [
         ...this.#mutationDiagnostics(),
         this.#db
           .prepare(
-            `SELECT * FROM ${this.#schedules} WHERE id COLLATE BINARY = ?1 LIMIT 2`,
+            `SELECT *${priorPolicy} FROM ${this.#schedules} WHERE id COLLATE BINARY = ?1 LIMIT 2`,
           )
-          .bind(id),
+          .bind(
+            id,
+            ...(firePolicyPatch === undefined ? [] : [firePolicyPatch]),
+          ),
         this.#db
           .prepare(`UPDATE ${this.#schedules} SET ${sets.join(', ')}
         WHERE id COLLATE BINARY = ?${idParameter} AND deletionRequestedAt IS NULL
-          ${expected ? `AND cron COLLATE BINARY = ?${idParameter + 1} AND timezone COLLATE BINARY IS ?${idParameter + 2}` : ''}
+          ${expectedGuard}
           AND ${scheduleMutationGuard(prepared)} RETURNING *`)
           .bind(
             ...prepared.bindings,
             ...fields.map(([, value]) => value),
             id,
-            ...(expected ? [expected.cron, expected.timezone] : []),
+            ...expectedFields.map(([, value]) => value),
           ),
       ],
       [3],
@@ -1096,28 +1358,33 @@ export class D1SchedulesStorage extends SchedulesStorage {
     let missing: boolean;
     let changed = false;
     try {
-      const previous = singleScheduleRow(results[2]);
+      const selected = singleScheduleRow(results[2]);
+      const { patchedFirePolicy, ...previous }: Record<string, unknown> =
+        selected ?? {};
       const updated = singleScheduleRow(results[3]);
-      if (previous) {
+      if (selected) {
         requireScheduleFields(previous, { id });
         mutationScheduleRow(previous);
       }
-      missing = !previous || previous.deletionRequestedAt !== null;
+      missing = !selected || previous.deletionRequestedAt !== null;
       if (updated) {
-        if (
-          missing ||
-          (expected &&
-            !sameScheduleFields(previous as Record<string, unknown>, expected))
-        ) {
+        if (missing || (expected && !sameScheduleFields(previous, expected))) {
           throw new Error('schedule update contradicts its prior row');
         }
-        requireScheduleFields(updated, { ...previous, ...patch, id });
+        requireScheduleFields(updated, {
+          ...previous,
+          ...patch,
+          ...(firePolicyPatch === undefined
+            ? {}
+            : { firePolicy: patchedFirePolicy }),
+          id,
+        });
         return rowToSchedule(mutationScheduleRow(updated));
       }
       changed =
         !missing &&
         expected !== undefined &&
-        !sameScheduleFields(previous as Record<string, unknown>, expected);
+        !sameScheduleFields(previous, expected);
       if (!missing && !changed)
         throw new Error('schedule update has no outcome');
     } catch (cause) {
@@ -1131,7 +1398,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     id: string,
     operation: 'pause' | 'resume',
     context: MutationEpochContext,
-  ): Promise<Schedule | null> {
+  ): Promise<FlowsafeSchedule | null> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
     if (operation !== 'pause' && operation !== 'resume')
       throw new Error('schedule mutation observation is invalid');
@@ -1189,8 +1456,10 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(
             `UPDATE ${this.#schedules}
-         SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16
+         SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16,
+             nominalFireAt = NULL, admissionRefusals = 0, fireStateNextFireAt = NULL
          WHERE id = ?17 AND nextFireAt = ?18 AND status = 'active'
+           AND nextFireAt <= ?14 AND at IS NULL
            AND deletionRequestedAt IS NULL AND ${scheduleMutationGuard(prepared)}
          RETURNING id`,
           )
@@ -1212,59 +1481,245 @@ export class D1SchedulesStorage extends SchedulesStorage {
   /** Atomically claim one due fire and persist its recoverable dispatch row. */
   async claimScheduleFire(claim: ScheduleFireClaim): Promise<boolean> {
     const epoch = normalizeMutationEpoch(claim.mutationEpoch);
-    const captured = { ...claim, trigger: { ...claim.trigger } };
-    const triggerMetadata = jsonOrNull(
-      epoch === undefined
-        ? captured.trigger.metadata
-        : { ...captured.trigger.metadata, mutationEpoch: epoch },
+    const {
+      scheduleId,
+      expectedNextFireAt,
+      expectedLastRunId,
+      newNextFireAt,
+      actualFireAt,
+      runId,
+      held,
+      complete,
+      nominalFireAt,
+      trigger,
+    } = claim;
+    return this.#mutateScheduleFire(
+      epoch,
+      scheduleId,
+      expectedNextFireAt,
+      held ? 'held' : complete ? 'complete' : 'due',
+      {
+        lastFireAt: actualFireAt,
+        lastRunId: runId,
+        admissionRefusals: 0,
+        ...(held
+          ? { heldFireAt: null }
+          : complete
+            ? {
+                status: 'paused',
+                completedAt: actualFireAt,
+                nominalFireAt: null,
+                fireStateNextFireAt: null,
+              }
+            : {
+                nextFireAt: newNextFireAt,
+                nominalFireAt: nominalFireAt ?? null,
+                fireStateNextFireAt: newNextFireAt,
+              }),
+      },
+      trigger,
+      actualFireAt,
+      expectedLastRunId,
     );
+  }
+
+  async skipScheduleFire(skip: ScheduleFireSkip): Promise<boolean> {
+    const epoch = normalizeMutationEpoch(skip.mutationEpoch);
+    const {
+      scheduleId,
+      expectedNextFireAt,
+      expectedHeldFireAt,
+      newNextFireAt,
+      nominalFireAt,
+      status,
+      completedAt,
+      admissionRefusals,
+      trigger,
+    } = skip;
+    return this.#mutateScheduleFire(
+      epoch,
+      scheduleId,
+      expectedHeldFireAt ?? expectedNextFireAt,
+      expectedHeldFireAt !== undefined ? 'held' : 'skip',
+      {
+        admissionRefusals,
+        ...(expectedHeldFireAt === undefined
+          ? {
+              nextFireAt: newNextFireAt,
+              nominalFireAt: nominalFireAt ?? null,
+              fireStateNextFireAt: newNextFireAt,
+            }
+          : {}),
+        ...(expectedHeldFireAt !== undefined || status === 'paused'
+          ? { heldFireAt: null }
+          : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(completedAt !== undefined ? { completedAt } : {}),
+      },
+      trigger,
+    );
+  }
+
+  async holdScheduleFire(hold: ScheduleFireHold): Promise<boolean> {
+    const epoch = normalizeMutationEpoch(hold.mutationEpoch);
+    const {
+      scheduleId,
+      expectedNextFireAt,
+      newNextFireAt,
+      heldFireAt,
+      nominalFireAt,
+    } = hold;
+    return this.#mutateScheduleFire(
+      epoch,
+      scheduleId,
+      expectedNextFireAt,
+      'hold',
+      {
+        nextFireAt: newNextFireAt,
+        heldFireAt,
+        nominalFireAt: nominalFireAt ?? null,
+        admissionRefusals: 0,
+        fireStateNextFireAt: newNextFireAt,
+      },
+    );
+  }
+
+  async #mutateScheduleFire(
+    epoch: number | undefined,
+    scheduleId: string,
+    expectedFireAt: number,
+    operation: 'due' | 'hold' | 'held' | 'complete' | 'skip',
+    patch: Partial<ScheduleRow>,
+    trigger?: ScheduleTrigger & { id: string },
+    actualFireAt: number | null = null,
+    expectedLastRunId?: string | null,
+  ): Promise<boolean> {
+    const triggerId = trigger?.id;
+    const triggerActualFireAt = trigger?.actualFireAt;
+    const triggerOutcome = trigger?.outcome;
+    // The NOT NULL fire time aborts the CAS batch if the trigger ID belongs to another fire.
+    const unavailable =
+      triggerOutcome === 'skipped' &&
+      trigger?.metadata?.reason === 'admission-unavailable';
+    const triggerValues = trigger
+      ? [
+          triggerId,
+          trigger.scheduleId,
+          trigger.runId,
+          trigger.scheduledFireAt,
+          triggerActualFireAt,
+          triggerOutcome,
+          trigger.error ?? null,
+          trigger.triggerKind ?? 'schedule-fire',
+          trigger.parentTriggerId ?? null,
+          jsonOrNull(
+            epoch === undefined
+              ? trigger.metadata
+              : { ...trigger.metadata, mutationEpoch: epoch },
+          ),
+        ]
+      : undefined;
+    const fields = Object.entries({ ...patch, updatedAt: Date.now() });
+    const sets = fields.map(([key], index) => `${key} = ?${index + 15}`);
+    if (operation === 'complete') sets.push('nextFireAt = at');
+    if (operation === 'held' && triggerOutcome === 'skipped') {
+      sets.push(
+        'nominalFireAt = CASE WHEN fireStateNextFireAt = nextFireAt THEN nominalFireAt END',
+        'fireStateNextFireAt = nextFireAt',
+      );
+    }
+    const fireColumn = operation === 'held' ? 'heldFireAt' : 'nextFireAt';
+    const phaseGuard = {
+      due: ' AND at IS NULL AND heldFireAt IS NULL',
+      hold: ' AND at IS NULL AND heldFireAt IS NULL',
+      held: ' AND at IS NULL',
+      complete: ' AND at IS NOT NULL',
+      skip: '',
+    }[operation];
+    const requiresDue = operation !== 'held' && operation !== 'hold';
+    const guards: string[] = [];
+    const guardBindings: (number | string | null | undefined)[] = [];
+    if (requiresDue) {
+      guards.push(` AND nextFireAt <= ?${fields.length + 15}`);
+      guardBindings.push(
+        operation === 'skip' ? triggerActualFireAt : actualFireAt,
+      );
+    }
+    if (expectedLastRunId !== undefined) {
+      guards.push(
+        ` AND lastRunId IS ?${fields.length + guardBindings.length + 15}`,
+      );
+      guardBindings.push(expectedLastRunId);
+    }
     const prepared = await this.#prepareMutation(epoch, 'fire');
-    const { trigger } = captured;
     const results = await this.#executeMutation(
       prepared,
       [
         ...this.#mutationDiagnostics(),
         this.#db
           .prepare(
-            `UPDATE ${this.#schedules}
-         SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16
-         WHERE id = ?17 AND nextFireAt = ?18 AND status = 'active'
-           AND deletionRequestedAt IS NULL AND ${scheduleMutationGuard(prepared)}
+            `UPDATE ${this.#schedules} SET ${sets.join(', ')}
+         WHERE id = ?13 AND ${fireColumn} = ?14 AND status = 'active'
+           AND deletionRequestedAt IS NULL${phaseGuard}${guards.join('')}
+           AND ${scheduleMutationGuard(prepared)}
          RETURNING id`,
           )
           .bind(
             ...prepared.bindings,
-            captured.newNextFireAt,
-            captured.actualFireAt,
-            captured.runId,
-            Date.now(),
-            captured.scheduleId,
-            captured.expectedNextFireAt,
+            scheduleId,
+            expectedFireAt,
+            ...fields.map(([, value]) => value),
+            ...guardBindings,
           ),
-        this.#db
-          .prepare(
-            `INSERT INTO ${this.#triggers} (
-           id, scheduleId, runId, scheduledFireAt, actualFireAt, outcome,
-           error, triggerKind, parentTriggerId, metadata
-         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1
-         RETURNING id`,
-          )
-          .bind(
-            trigger.id,
-            trigger.scheduleId,
-            trigger.runId,
-            trigger.scheduledFireAt,
-            trigger.actualFireAt,
-            trigger.outcome,
-            trigger.error ?? null,
-            trigger.triggerKind ?? 'schedule-fire',
-            trigger.parentTriggerId ?? null,
-            triggerMetadata,
-          ),
+        ...(triggerValues
+          ? [
+              this.#db
+                .prepare(
+                  `INSERT INTO ${this.#triggers} (
+                  id, scheduleId, runId, scheduledFireAt, actualFireAt, outcome,
+                  error, triggerKind, parentTriggerId, metadata
+                ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1
+                 ${
+                   unavailable
+                     ? `ON CONFLICT (id) DO UPDATE SET
+                   actualFireAt = CASE
+                     WHEN scheduleId = excluded.scheduleId
+                      AND scheduledFireAt = excluded.scheduledFireAt
+                      AND outcome = 'skipped'
+                      AND json_extract(metadata, '$.reason') = 'admission-unavailable'
+                     THEN excluded.actualFireAt
+                   END,
+                   metadata = json_patch(metadata, json_object(
+                     'unavailableAttempts', COALESCE(json_extract(metadata, '$.unavailableAttempts'), 0) + 1,
+                     'refusedAt', json_extract(excluded.metadata, '$.refusedAt'),
+                     'retryAt', json_extract(excluded.metadata, '$.retryAt'),
+                     'mutationEpoch', json_extract(excluded.metadata, '$.mutationEpoch')
+                   ))`
+                     : ''
+}
+                RETURNING id`,
+                )
+                .bind(...triggerValues),
+            ]
+          : []),
       ],
-      [2, 3],
+      triggerValues ? [2, 3] : [2],
     );
-    return results[2].rows.length === 1;
+    try {
+      const row = singleScheduleRow(results[2]);
+      const recorded = triggerValues
+        ? singleScheduleRow(results[3])
+        : undefined;
+      if (row) requireScheduleFields(row, { id: scheduleId });
+      if (row && triggerValues) {
+        requireScheduleFields(recorded, { id: triggerId });
+      } else if (recorded) {
+        throw new Error('a lost schedule fire recorded a trigger');
+      }
+      return row !== undefined;
+    } catch (cause) {
+      throw mutationUnknown(cause);
+    }
   }
 
   /**
@@ -1476,7 +1931,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
         this.#db
           .prepare(
             `UPDATE ${this.#schedules}
-           SET status = 'paused', updatedAt = ?13,
+           SET status = 'paused', heldFireAt = NULL, updatedAt = ?13,
                deletionRequestedAt = CASE
                  WHEN EXISTS (
                    SELECT 1 FROM ${this.#triggers}
@@ -1586,15 +2041,41 @@ export class D1SchedulesStorage extends SchedulesStorage {
 
   async recordTrigger(trigger: ScheduleTrigger): Promise<void> {
     const id = trigger.id ?? crypto.randomUUID();
-    await this.#settleTrigger(trigger.scheduleId, () =>
+    const dispatchRef = trigger.metadata?.dispatchRef;
+    const publishedDispatch =
+      trigger.outcome === 'published' && dispatchRef !== undefined
+        ? JSON.stringify({
+            id,
+            scheduleId: trigger.scheduleId,
+            runId: trigger.runId,
+            scheduledFireAt: trigger.scheduledFireAt,
+            actualFireAt: trigger.actualFireAt,
+            outcome: trigger.outcome,
+            triggerKind: trigger.triggerKind ?? 'schedule-fire',
+            metadata: { dispatchRef },
+          })
+        : undefined;
+    const writeTrigger = () =>
       this.#db
         .prepare(
           `INSERT OR REPLACE INTO ${this.#triggers} (
              id, scheduleId, runId, scheduledFireAt, actualFireAt, outcome,
              error, triggerKind, parentTriggerId, metadata
            )
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-           WHERE EXISTS (SELECT 1 FROM ${this.#schedules} WHERE id = ?)`,
+           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+             CASE WHEN prior.origin IS NOT NULL
+               THEN json_set(COALESCE(?10, '{}'), '$.scheduleOrigin', json(prior.origin))
+               ELSE ?10
+             END
+           FROM (
+             SELECT (
+               SELECT CASE WHEN json_valid(metadata)
+                 THEN NULLIF(metadata -> '$.scheduleOrigin', 'null')
+               END
+               FROM ${this.#triggers} WHERE id = ?1 AND scheduleId = ?2
+             ) AS origin
+           ) AS prior
+           WHERE EXISTS (SELECT 1 FROM ${this.#schedules} WHERE id = ?2)`,
         )
         .bind(
           id,
@@ -1607,12 +2088,32 @@ export class D1SchedulesStorage extends SchedulesStorage {
           trigger.triggerKind ?? 'schedule-fire',
           trigger.parentTriggerId ?? null,
           jsonOrNull(trigger.metadata),
-          trigger.scheduleId,
-        ),
+        );
+    await this.#settleTrigger(
+      trigger.scheduleId,
+      writeTrigger,
+      publishedDispatch === undefined
+        ? undefined
+        : () =>
+            this.#db
+              .prepare(
+                `UPDATE ${this.#schedules} SET lastPublishedDispatch = ?1
+                 WHERE id = ?2 AND (lastPublishedDispatch IS NULL
+                   OR json_extract(lastPublishedDispatch, '$.actualFireAt') <= ?3)`,
+              )
+              .bind(
+                publishedDispatch,
+                trigger.scheduleId,
+                trigger.actualFireAt,
+              ),
     );
   }
 
-  async #settleTrigger(scheduleId: string, build: () => ScheduleStatement) {
+  async #settleTrigger(
+    scheduleId: string,
+    build: () => ScheduleStatement,
+    rememberDispatch?: () => ScheduleStatement,
+  ) {
     await this.#ensureSchema();
     const batch = this.#db.batch?.bind(this.#db);
     if (!batch) {
@@ -1622,6 +2123,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     }
     return batch([
       build(),
+      ...(rememberDispatch ? [rememberDispatch()] : []),
       ...this.#completePendingDeletionStatements(scheduleId),
     ]);
   }
@@ -1751,6 +2253,56 @@ export class D1SchedulesStorage extends SchedulesStorage {
     return results.map(rowToTrigger);
   }
 
+  /** Read one trigger by its schedule and trigger ids, including after settlement. */
+  async getTrigger(
+    scheduleId: string,
+    triggerId: string,
+  ): Promise<ScheduleTrigger | null> {
+    await this.#ensureSchema();
+    const row = await this.#db
+      .prepare(
+        `SELECT * FROM ${this.#triggers} WHERE scheduleId = ? AND id = ?`,
+      )
+      .bind(scheduleId, triggerId)
+      .first<ScheduleTriggerRow>();
+    return row ? rowToTrigger(row) : null;
+  }
+
+  async latestDispatchedTrigger(
+    scheduleId: string,
+  ): Promise<ScheduleTrigger | null> {
+    await this.#ensureSchema();
+    const row = await this.#db
+      .prepare(
+        `SELECT schedules.lastPublishedDispatch, triggers.*
+         FROM ${this.#schedules} AS schedules
+         LEFT JOIN ${this.#triggers} AS triggers ON triggers.rowid = (
+           SELECT rowid FROM ${this.#triggers}
+           WHERE scheduleId = schedules.id AND outcome IN ('published', 'deferred')
+           ORDER BY actualFireAt DESC, rowid DESC LIMIT 1
+         )
+         WHERE schedules.id = ?`,
+      )
+      .bind(scheduleId)
+      .first<
+        { lastPublishedDispatch: string | null } & (
+          | ScheduleTriggerRow
+          | { id: null }
+        )
+      >();
+    if (!row) return null;
+    const retained = parseJsonOrUndefined<ScheduleTrigger>(
+      row.lastPublishedDispatch,
+    );
+    if (
+      row.id !== null &&
+      (!retained || row.actualFireAt >= retained.actualFireAt)
+    ) {
+      return rowToTrigger(row);
+    }
+    return retained ?? null;
+  }
+
   async listDeferredTriggers(limit = 100): Promise<ScheduleTrigger[]> {
     await this.#ensureSchema();
     if (!Number.isSafeInteger(limit) || limit < 0) {
@@ -1846,7 +2398,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
         `INSERT INTO ${this.#schedules} (${SCHEDULE_COLUMNS.join(', ')})
          SELECT ${SCHEDULE_COLUMNS.map((_, index) => `?${index + 13}`).join(', ')}
          WHERE ${scheduleMutationGuard(prepared)}
-           ${maxSchedules === undefined ? '' : `AND (SELECT COUNT(*) FROM ${this.#schedules}) < ?27`}
+           ${maxSchedules === undefined ? '' : `AND (SELECT COUNT(*) FROM ${this.#schedules} WHERE completedAt IS NULL) < ?${SCHEDULE_COLUMNS.length + 13}`}
          ON CONFLICT (id) DO NOTHING RETURNING *`,
       )
       .bind(
