@@ -172,7 +172,7 @@ The fixed `deployment-maintenance` Durable Object stores the next deadline, SLA 
 After deployment, authenticate `POST /admin/ensure-maintenance` with `MAINTENANCE_ADMIN_SECRET`. Read `GET /admin/maintenance-status` with the same credential and alert when `alarmAt` is null or the last successful duty is stale.
 
 - `sweepSLA(store, ...)` scans the deployment approval store and escalates open requests past `slaDeadlineAt`. It is maintenance code, not an HTTP service method.
-- `sweepExpiredRunDeadlines()` enumerates a bounded set of expired runs and routes each compare-and-swap transition through its owner Durable Object.
+- `sweepExpiredRunDeadlines()` enumerates a bounded set of expired runs and routes each compare-and-swap transition through its owner Durable Object. A separate scan checks up to 10 legacy snapshots that SQLite cannot parse per pass. For the `unreadableExpiredRunDeadlines` count in maintenance status, see the [operations runbook](../../../docs/operations-runbook.md#deploy).
 - `purgeExpiredWorkflowRuns()` scans terminal snapshots and spent start keys in bounded pages. The maintenance Durable Object persists its scan cursor across alarms and restarts.
 - `purgeExpiredApprovals()` deletes approved and rejected records. Pending, claimed, and escalated requests remain.
 - `purgeExpiredThreads()` is optional. It deletes an idle thread with its messages and leaves working-memory resources intact.

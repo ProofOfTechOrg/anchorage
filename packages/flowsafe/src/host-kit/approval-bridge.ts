@@ -147,10 +147,26 @@ export async function queueApprovalForSuspension(
   systemPrincipalId: string,
   resumeTarget?: ApprovalResumeTarget,
 ): Promise<ApprovalRecord[]> {
-  const systemPrincipal = bookkeepingPrincipal(
-    systemPrincipalId,
-    RECONCILE_PURPOSE,
+  const { records, failure } = await fileApprovalsForSuspension(
+    service,
+    workflowId,
+    summary,
+    requestedBy,
+    bookkeepingPrincipal(systemPrincipalId, RECONCILE_PURPOSE),
+    resumeTarget,
   );
+  if (failure) throw failure;
+  return records;
+}
+
+async function fileApprovalsForSuspension(
+  service: ApprovalService,
+  workflowId: string,
+  summary: RunSummary,
+  requestedBy: string,
+  systemPrincipal: TrustedAutomationPrincipal,
+  resumeTarget?: ApprovalResumeTarget,
+): Promise<{ records: ApprovalRecord[]; failure?: Error }> {
   const timers = Array.isArray(summary.suspensionTimers)
     ? summary.suspensionTimers
     : [];
@@ -211,13 +227,16 @@ export async function queueApprovalForSuspension(
     }
   }
   if (failures.length > 0) {
-    throw new Error(
-      `queueApprovalForSuspension: ${failures.length} of ${suspended.length} gate filing(s) failed, the rest were queued (${failures
-        .map((failure) => `${failure.stepKey}: ${failure.message}`)
-        .join('; ')})`,
-    );
+    return {
+      records,
+      failure: new Error(
+        `queueApprovalForSuspension: ${failures.length} of ${suspended.length} gate filing(s) failed, the rest were queued (${failures
+          .map((failure) => `${failure.stepKey}: ${failure.message}`)
+          .join('; ')})`,
+      ),
+    };
   }
-  return records;
+  return { records };
 }
 
 /**
@@ -464,6 +483,14 @@ export async function reconcileApprovalsForSummaryAndEndedSuspension(
   return filed;
 }
 
+export interface ReconcileApprovalsOptions {
+  /** Read persisted state, returning null for confirmed absence. Throw if the state is unreadable. */
+  readCurrentSummary?(
+    workflowId: string,
+    runId: string,
+  ): Promise<RunSummary | null>;
+}
+
 /**
  * Recovery primitive: given a run's suspended RunSummary, heals every
  * CURRENTLY suspended step whose exact (suspendedAt, resumeCount)
@@ -480,10 +507,8 @@ export async function reconcileApprovalsForSummaryAndEndedSuspension(
  *    this exists for) re-queued the next gate — re-filing would double-file
  *    a gate correctly waiting on its own resume, the decide -> resume
  *    in-flight window;
- *  - any record bound to a LATER suspension of the step (a greater
- *    resumeCount) means the summary predates it — a status read outside the
- *    run's lock can return such a summary — so the step is left alone:
- *    nothing is superseded and nothing is filed;
+ *  - a record with a greater resume count, or the same count and a later
+ *    suspension time, takes precedence over a summary read outside the run lock;
  *  - otherwise, every STALE OPEN record for that step (pending/claimed/
  *    escalated, bound to a suspension the step has since moved past —
  *    produced e.g. by the raw grant-free resume route re-suspending the step
@@ -503,9 +528,15 @@ export async function reconcileApprovalsForSummaryAndEndedSuspension(
  *    double-filing over a decision that just landed; the next status() read
  *    re-evaluates against a fresh summary and a fresh list().
  *
- * Delegates filing to queueApprovalForSuspension for the reconciled paths.
- * Substituting the system principal for a missing requester would weaken
- * separation of duties. Agent hosts may pass an explicit trusted requester.
+ * Shares the filing path with queueApprovalForSuspension, so superseding stale
+ * records leaves run-object-owned suspensions without replacement approvals.
+ * The shared helper returns successful filings alongside errors so an
+ * authoritative reader can recheck them against persisted state even when
+ * another path fails. The result omits records found stale.
+ *
+ * Using the system principal as a fallback requester would erase an unknown
+ * human initiator and weaken separation of duties. Agent hosts may pass an
+ * explicit trusted requester.
  */
 export async function reconcileApprovalsForSummary(
   service: ApprovalService,
@@ -514,6 +545,7 @@ export async function reconcileApprovalsForSummary(
   systemPrincipalId: string,
   resumeTarget?: ApprovalResumeTarget,
   requestedBy?: string,
+  options?: ReconcileApprovalsOptions,
 ): Promise<ApprovalRecord[]> {
   const systemPrincipal = bookkeepingPrincipal(
     systemPrincipalId,
@@ -548,11 +580,19 @@ export async function reconcileApprovalsForSummary(
     if (boundToCurrent) continue;
     const summaryResumeCount = resumeCount ?? 0;
     if (
-      stepRecords.some(
-        (record) => (record.resumeCount ?? 0) > summaryResumeCount,
-      )
-    )
+      stepRecords.some((record) => {
+        const recordResumeCount = record.resumeCount ?? 0;
+        return (
+          recordResumeCount > summaryResumeCount ||
+          (recordResumeCount === summaryResumeCount &&
+            suspendedAt !== undefined &&
+            record.suspendedAt !== undefined &&
+            record.suspendedAt > suspendedAt)
+        );
+      })
+    ) {
       continue;
+    }
 
     let lostRace = false;
     for (const record of stepRecords) {
@@ -571,23 +611,69 @@ export async function reconcileApprovalsForSummary(
     toFile.push(stepPath);
   }
   if (toFile.length === 0) return [];
-  return queueApprovalForSuspension(
+  const { records, failure } = await fileApprovalsForSuspension(
     service,
     workflowId,
     { ...summary, suspended: toFile },
     requester,
-    systemPrincipalId,
+    systemPrincipal,
     resumeTarget,
   );
+  let filed = records;
+  if (records.length > 0 && options?.readCurrentSummary) {
+    let current: RunSummary | null | undefined;
+    try {
+      current = await options.readCurrentSummary(workflowId, summary.runId);
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          type: 'approval-reconcile-reread-failed',
+          workflowId,
+          runId: summary.runId,
+          error: errorMessage(error),
+        }),
+      );
+    }
+    // A live leg's summary can omit steps that are still suspended in parallel.
+    // A cooperative pause settles at an entry boundary with no suspended steps.
+    if (
+      current === null ||
+      isTerminalRunStatus(current?.status) ||
+      current?.status === 'suspended' ||
+      (current?.status === 'paused' && current.pausedAt !== undefined)
+    ) {
+      const suspendedSteps = new Set(current?.suspended?.map(stepKeyOf));
+      filed = [];
+      for (const record of records) {
+        const stepKey = stepKeyOf(record.stepPath);
+        if (
+          current?.status === 'suspended' &&
+          suspendedSteps.has(stepKey) &&
+          current.suspendedAt?.[stepKey] === record.suspendedAt &&
+          current.resumeCount?.[stepKey] === record.resumeCount
+        ) {
+          filed.push(record);
+        } else if (OPEN_STATUSES.includes(record.status)) {
+          await service.supersedeStaleAsPrincipal(
+            record.id,
+            systemPrincipal,
+            'superseded: filed from a stale read',
+          );
+        }
+      }
+    }
+  }
+  if (failure) throw failure;
+  return filed;
 }
 
 /**
  * Adapts reconcileApprovalsForSummary to RunRouterOptions.reconcileApprovals's
- * per-request shape: `context.service()` only exists once a request resolves,
- * so only the systemPrincipalId can be bound ahead of time.
+ * per-request shape, where the approval service comes from `context.service()`.
  */
 export function reconcileApprovalsOnStatus(
   systemPrincipalId: string,
+  options?: ReconcileApprovalsOptions,
 ): (
   context: ActorContext,
   workflowId: string,
@@ -599,6 +685,9 @@ export function reconcileApprovalsOnStatus(
       workflowId,
       summary,
       systemPrincipalId,
+      undefined,
+      undefined,
+      options,
     );
   };
 }
