@@ -436,7 +436,24 @@ export function createDoRunTopology<Id>(
           throw new ChildRunRefusedError(code);
         throw error;
       }
-      return doSummary(response);
+      if (response.status !== 202)
+        throw new RunRouteError(
+          503,
+          'child start admission is not acknowledged',
+        );
+    },
+    resolveChildStart: async (workflowId, runId) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid child run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/resolve-child-start`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret),
+        },
+      );
+      if (response.status !== 204)
+        throw await objectAnswerError('run-object', response, 'child run');
     },
     notifyChildSettled: async (workflowId, runId, signal) => {
       if (!isPathSafeId(workflowId) || !isPathSafeId(runId))

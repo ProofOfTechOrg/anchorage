@@ -99,6 +99,7 @@ export type { DoRefusalReason } from './do-error-response.js';
 export { DoStatusError, doErrorResponse } from './do-error-response.js';
 export {
   type BeforeStartChild,
+  type ChildRunStartParent,
   type DurableObjectRunLifecycleHooks,
   DurableObjectRunner,
   type DurableObjectRunOwner,

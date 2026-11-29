@@ -21,6 +21,7 @@ import {
   createPrincipalActorContext,
   createResourceOwnershipSchema,
   DECIDER_ROLES,
+  principalActor,
   RESOURCE_OWNERSHIP_TABLE,
   selfDecisionExempts,
   trustAutomationPrincipal,
@@ -33,6 +34,7 @@ import {
   createAuditProxyQueue,
   type InfrastructureAuditEnvelope,
 } from '../audit-export/index.js';
+import { ChildRunRefusedError } from '../do-runner/child-runs.js';
 import { parseRunRetentionCursor } from '../do-runner/d1-storage.js';
 import {
   credentialsMatch,
@@ -137,7 +139,10 @@ import {
   verifyAsymmetricMaintenanceCapability,
   verifyMaintenanceCapability,
 } from './maintenance-capability.js';
+import { RunRouteError } from './run-route-error.js';
 import {
+  assertRunStartRole,
+  assertWorkflowStartAccess,
   createRunRouter,
   type RunRequesterResolver,
   type RunResumeAction,
@@ -430,6 +435,16 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   authorizeAnswer?: (env: Env) => AuthorizeAnswer;
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;
+  /** The public workflow catalog used to authorize child starts. */
+  workflows?: ReadonlyArray<WorkflowMeta>;
+  /** Host policy immediately before a validated start reaches the run DO. */
+  beforeStart?: (
+    context: ActorContext,
+    env: Env,
+    workflowId: string,
+    inputData: unknown,
+    requestContext: Record<string, unknown> | undefined,
+  ) => Promise<void>;
   beforeStartChild?: (env: Env) => BeforeStartChild;
   workflowVersion?: (env: Env) => WorkflowVersion;
 }
@@ -535,14 +550,6 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
   ) => ReturnType<RunRequesterResolver>;
   /** Roles that may start with a resolved requester. Defaults to admin and operator. */
   runRequesterRoles?: readonly ApprovalRole[];
-  /** Host policy immediately before a validated start reaches the run DO. */
-  beforeStart?: (
-    context: ActorContext,
-    env: Env,
-    workflowId: string,
-    inputData: unknown,
-    requestContext: Record<string, unknown> | undefined,
-  ) => Promise<void>;
   /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
@@ -755,6 +762,45 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
   });
   return {
     childRunTopology: topology,
+    authorizeChildStart: async ({ owner }, request, mutationEpoch) => {
+      const { workflowId, inputData, requestContext } = request;
+      const { role } = principalActor(owner);
+      try {
+        assertRunStartRole(role);
+        assertWorkflowStartAccess(
+          workflowId,
+          config.workflows?.find((meta) => meta.id === workflowId),
+          role,
+        );
+        if (config.beforeStart) {
+          const context = createPrincipalActorContext({
+            principal: owner,
+            mutationEpoch,
+            storeFactory: approvalStoreFactoryFor(
+              env.DB,
+              storageTablePrefix,
+              config.humanNotifications !== undefined,
+            ),
+            deploymentTag: env.DEPLOYMENT_TENANT,
+            buildService: () => service,
+            canSelfDecide: (actorRole) =>
+              DECIDER_ROLES.includes(actorRole) &&
+              selfDecisionExempts(allowSelfDecision, actorRole),
+          });
+          await config.beforeStart(
+            context,
+            env,
+            workflowId,
+            inputData,
+            requestContext,
+          );
+        }
+      } catch (error) {
+        if (error instanceof RunRouteError && error.status < 500)
+          throw new ChildRunRefusedError('HOST_REFUSED');
+        throw error;
+      }
+    },
     beforeStartChild: config.beforeStartChild?.(env),
     workflowVersion: config.workflowVersion?.(env),
     humanNotifications: config.humanNotifications !== undefined,

@@ -28,6 +28,7 @@ import {
   samePrincipal,
 } from '../approval-api/principal.js';
 import type { ApprovalDatabase } from '../approval-api/types.js';
+import { DURABLE_AGENTIC_LOOP_WORKFLOW_ID } from '../durable-agent-workflow-id.js';
 import { readBoundedBody } from '../http-body.js';
 import { errorMessageOf } from './cause-chain.js';
 import type { DurableObjectRunnerState, WebSocketLike } from './cf-types.js';
@@ -38,6 +39,7 @@ import {
 } from './child-run-ledger.js';
 import {
   assertChildRunKey,
+  CHILD_RUN_CALL_TIMEOUT_MS,
   type ChildRunRefusalCode,
   ChildRunRefusedError,
   type ChildRunStartRequest,
@@ -48,6 +50,7 @@ import {
   childJsonDigest,
   deriveChildRunId,
   withChildRunHost,
+  withinChildRunCall,
 } from './child-runs.js';
 import {
   isDatabaseBinding,
@@ -222,8 +225,12 @@ export interface DurableObjectRunOwnershipStore {
   ): Promise<boolean>;
 }
 
+export interface ChildRunStartParent extends ChildRunParent {
+  readonly owner: ExecutionPrincipal;
+}
+
 export type BeforeStartChild = (
-  parent: ChildRunParent,
+  parent: ChildRunStartParent,
   request: ChildRunStartRequest,
 ) => boolean | Promise<boolean>;
 
@@ -233,6 +240,11 @@ export type WorkflowVersion = (
 
 export interface DurableObjectRunLifecycleHooks {
   childRunTopology?: ChildRunTopology;
+  authorizeChildStart?: (
+    parent: ChildRunStartParent,
+    request: ChildRunStartRequest,
+    mutationEpoch: number | undefined,
+  ) => Promise<void>;
   beforeStartChild?: BeforeStartChild;
   workflowVersion?: WorkflowVersion;
   /** Write question notification intents when the host has a human notification drain. */
@@ -289,6 +301,7 @@ export interface DurableObjectRunLifecycleHooks {
 
 const RUN_OWNER_RECOVERY_KEY = 'flowsafe:run-owner-recovery:v1';
 const START_PRINCIPAL_RECEIPT_KEY = 'flowsafe:start-principal:v1';
+const CHILD_START_RECOVERY_KEY = 'flowsafe:child-start-recovery:v1';
 export const RUN_OWNER_RECOVERY_DELAY_MS = 60_000;
 const SUSPENSION_DEADLINE_RETRY_MS = 60_000;
 // How long a run's state may stay unreadable before the entries due under it
@@ -474,7 +487,7 @@ function sameRunRecovery(
 function preparedRunExecution(
   recovery: RunOwnerRecovery,
 ): RunExecutionIdentity | undefined {
-  return recovery.phase === 'preparing' ? undefined : recovery.execution;
+  return recovery.execution;
 }
 
 interface StartBody {
@@ -500,11 +513,10 @@ interface StartBody {
 }
 
 interface ChildAdmission {
-  owner: DurableObjectRunOwner;
+  owner: ExecutionPrincipal;
   lineage: RunLineage;
   parentDeadlineAt?: number;
   runRequester?: RunRequester;
-  mutationEpoch?: number;
 }
 
 interface ResumeBody {
@@ -579,6 +591,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   /** Absent in Node tests; present under workerd for storage and the alarm. */
   protected readonly state?: DurableObjectRunnerState;
   #runtime?: RunnerRuntime;
+  readonly #childStartsInFlight = new Map<string, Promise<void>>();
   #childLedger?: ChildRunLedger;
   #workflowRemoteReader?: WorkflowRemoteStepContinuationReader;
   #operationTail = Promise.resolve();
@@ -815,9 +828,28 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       parent,
       rootWorkflowId,
       deadlineAt: lifecycle?.deadlineAt,
-      mutationEpoch: provenance?.mutationEpoch,
       originalOwner: provenance?.startIdentity?.owner,
     };
+  }
+
+  async #registeredChildOwner(
+    parentRunId: string,
+    principal: ExecutionPrincipal | undefined,
+    originalOwner: DurableObjectRunOwner | undefined,
+  ): Promise<ExecutionPrincipal> {
+    if (!principal) throw new ChildRunRefusedError('HOST_REFUSED');
+    const ownership = this.runOwnership(this.env);
+    const owner =
+      (await ownership.owner('run', parentRunId)) ??
+      (await ownership.reservedOwner?.('run', parentRunId)) ??
+      (await ownership.owner('run', parentRunId));
+    if (
+      !owner ||
+      !isOwnedBy(owner, principal) ||
+      (originalOwner && !isOwnedBy(owner, originalOwner))
+    )
+      throw new ChildRunRefusedError('HOST_REFUSED');
+    return principal;
   }
 
   async #startChild(
@@ -843,7 +875,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     let entry = await ledger.get(address);
     let existing = entry !== undefined;
     if (!entry) {
-      const { parent, deadlineAt } = await this.#childParent(
+      const { parent, deadlineAt, originalOwner } = await this.#childParent(
         workflowId,
         runId,
         key,
@@ -854,13 +886,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       if (parent.depth >= maxDepth) refusalCode = 'DEPTH_EXCEEDED';
       else if ((await ledger.countAccepted(address)) >= maxChildrenPerRun)
         refusalCode = 'CHILD_LIMIT_EXCEEDED';
-      else if (
-        (deadlineAt !== undefined && deadlineAt <= Date.now()) ||
-        (await this.beforeStartChild(this.env)?.(
-          parent,
-          structuredClone(request),
-        )) === false
-      ) {
+      else if (deadlineAt !== undefined && deadlineAt <= Date.now()) {
         refusalCode = 'HOST_REFUSED';
       }
       const childRunId = await deriveChildRunId(workflowId, runId, key);
@@ -868,6 +894,39 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         const fence = await this.#readExecutionFence();
         if (!admitsRunStart(fence))
           throw new ExecutionFencedError(fence.state, 'child run start');
+        try {
+          const receipt = await this.#readStartPrincipalReceipt(
+            workflowId,
+            runId,
+          );
+          const owner = await this.#registeredChildOwner(
+            runId,
+            receipt?.principal,
+            originalOwner,
+          );
+          const authority = this.runLifecycle(this.env)?.authorizeChildStart;
+          if (!authority) throw new ChildRunRefusedError('HOST_REFUSED');
+          const startParent = Object.freeze({ ...parent, owner });
+          await authority(
+            startParent,
+            structuredClone(request),
+            fence.mutationEpoch,
+          );
+          if (
+            (await this.beforeStartChild(this.env)?.(
+              startParent,
+              structuredClone(request),
+            )) === false
+          )
+            throw new ChildRunRefusedError('HOST_REFUSED');
+        } catch (error) {
+          if (!(error instanceof ChildRunRefusedError)) throw error;
+          refusalCode = error.code;
+        }
+      }
+      if (refusalCode === undefined) {
+        await this.#armNextAlarm(Date.now() + RUN_OWNER_RECOVERY_DELAY_MS);
+        await this.state?.storage.put(CHILD_START_RECOVERY_KEY, true);
       }
       if (!currentWorkflowLeg()?.isActive())
         throw new ChildRunRefusedError('HOST_REFUSED');
@@ -901,20 +960,21 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         throw new ChildRunRefusedError('CHILD_KEY_CONFLICT');
       if (!currentWorkflowLeg()?.isActive())
         throw new ChildRunRefusedError('HOST_REFUSED');
-      try {
-        await topology.startChild({
-          workflowId: entry.childWorkflowId,
-          runId: entry.childRunId,
-          inputData,
-          deadlineMs,
-          requestContext,
-        });
-      } catch (error) {
-        if (error instanceof ChildRunRefusedError)
-          await ledger.markRefused(entry.childRunId, Date.now(), error.code);
-        throw error;
+      const childRunId = entry.childRunId;
+      let dispatch = this.#childStartsInFlight.get(childRunId);
+      if (!dispatch) {
+        dispatch = withinChildRunCall(
+          topology.startChild({
+            workflowId: entry.childWorkflowId,
+            runId: childRunId,
+            inputData,
+            deadlineMs,
+            requestContext,
+          }),
+        ).finally(() => this.#childStartsInFlight.delete(childRunId));
+        this.#childStartsInFlight.set(childRunId, dispatch);
       }
-      await ledger.markStarted(entry.childRunId);
+      await dispatch;
     }
     return { key, runId: entry.childRunId, existing };
   }
@@ -926,14 +986,22 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   ): Promise<RunSummary> {
     assertChildRunKey(key);
     const ledger = this.#childRunLedger();
-    const entry = await ledger.get({
+    const address = {
       parentWorkflowId: workflowId,
       parentRunId: runId,
       childKey: key,
-    });
+    };
+    const topology = this.childRunTopology(this.env);
+    let entry = await ledger.get(address);
+    if (topology && entry?.state === 'starting') {
+      await withinChildRunCall(
+        topology.resolveChildStart(entry.childWorkflowId, entry.childRunId),
+      );
+      entry = await ledger.get(address);
+    }
     if (!entry || entry.state === 'refused')
       throw new ChildRunRefusedError(entry?.refusalCode ?? 'HOST_REFUSED');
-    const result = await this.childRunTopology(this.env)?.status(
+    const result = await topology?.status(
       entry.childWorkflowId,
       entry.childRunId,
     );
@@ -1017,7 +1085,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       lineage.childKey !== entry.childKey
     )
       throw new Error('child outcome does not match its reservation');
-    await this.#childRunLedger().settle(entry.childRunId, selected.summary);
+    const ledger = this.#childRunLedger();
+    if (entry.state === 'starting')
+      await ledger.resolveStarting(entry.childRunId, 'admitted');
+    await ledger.settle(entry.childRunId, selected.summary);
   }
 
   async #sendParentNotice(): Promise<void> {
@@ -1406,6 +1477,82 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     return failed ?? summary;
   }
 
+  async #reconcileChildStarts(
+    workflowId: string,
+    runId: string,
+  ): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage || !hasDatabaseBinding(this.env)) return;
+    const topology = this.childRunTopology(this.env);
+    if (!topology) return;
+    const address = { parentWorkflowId: workflowId, parentRunId: runId };
+    const ledger = this.#childRunLedger();
+    const starting = await ledger.listStarting(address);
+    const recovery = await storage.get(CHILD_START_RECOVERY_KEY);
+    if (starting.length === 0) {
+      if (recovery !== undefined)
+        await storage.delete(CHILD_START_RECOVERY_KEY);
+      return;
+    }
+    if (recovery === undefined)
+      await storage.put(CHILD_START_RECOVERY_KEY, true);
+    const resolutions = await Promise.allSettled(
+      starting.map((entry) =>
+        withinChildRunCall(
+          topology.resolveChildStart(entry.childWorkflowId, entry.childRunId),
+        ),
+      ),
+    );
+    for (const resolution of resolutions) {
+      if (resolution.status === 'rejected')
+        console.error('child start resolution failed', resolution.reason);
+    }
+    if ((await ledger.listStarting(address)).length === 0)
+      await storage.delete(CHILD_START_RECOVERY_KEY);
+  }
+
+  async #resolveChildStart(workflowId: string, runId: string): Promise<void> {
+    const ledger = this.#childRunLedger();
+    const runtime = this.#ensureRuntime();
+    const resolve = async (allowAbsence: boolean) => {
+      const entry = await ledger.getByRunId(runId);
+      if (entry?.state !== 'starting' || entry.childWorkflowId !== workflowId)
+        return true;
+      const state = await runtime.authoritativeStartState(workflowId, runId);
+      if (state) {
+        const lineage = parseRunLineage(
+          state.snapshot.requestContext?.[RUN_LINEAGE_CONTEXT_KEY],
+        );
+        if (
+          lineage?.parentWorkflowId !== entry.parentWorkflowId ||
+          lineage.parentRunId !== entry.parentRunId ||
+          lineage.childKey !== entry.childKey
+        )
+          throw new RunStateUnreadableError(workflowId, runId);
+        // Start recovery records the terminal outcome after committing ownership.
+        const recordOutcome =
+          state.kind === 'result' &&
+          isTerminalRunStatus(state.summary.status) &&
+          (await this.state?.storage.get(RUN_OWNER_RECOVERY_KEY)) === undefined;
+        await ledger.resolveStarting(runId, 'admitted');
+        if (recordOutcome)
+          await this.#recordChildOutcome(workflowId, state.summary);
+        return true;
+      }
+      if (
+        Date.now() - entry.createdAt < CHILD_RUN_CALL_TIMEOUT_MS &&
+        entry.cancelRequestedAt === undefined
+      )
+        return true;
+      if (!allowAbsence) return false;
+      await ledger.resolveStarting(runId, 'absent');
+      return true;
+    };
+    // An absent observation must exclude a concurrent initial admission.
+    if (!(await resolve(false)))
+      await this.#withOperationLock(() => resolve(true));
+  }
+
   async #childStartEntry(
     workflowId: string,
     runId: string,
@@ -1455,14 +1602,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       parentRunId,
       childKey,
     );
-    const ownership = this.runOwnership(this.env);
-    const owner =
-      (await ownership.owner('run', parentRunId)) ??
-      (await ownership.reservedOwner?.('run', parentRunId)) ??
-      (await ownership.owner('run', parentRunId));
+    const receipt = await this.childRunTopology(this.env)?.startPrincipal(
+      parentWorkflowId,
+      parentRunId,
+    );
+    const owner = await this.#registeredChildOwner(
+      parentRunId,
+      receipt?.principal,
+      source.originalOwner,
+    );
     if (
-      !owner ||
-      (source.originalOwner && !isOwnedBy(owner, source.originalOwner)) ||
       source.parent.rootRunId !== entry.rootRunId ||
       source.parent.depth + 1 !== entry.depth
     ) {
@@ -1497,7 +1646,6 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       lineage,
       parentDeadlineAt: source.deadlineAt,
       runRequester: source.parent.runRequester,
-      mutationEpoch: source.mutationEpoch,
     };
   }
 
@@ -2340,6 +2488,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       recoveryDueAt ??
       ((await storage.get<unknown>(RUN_OWNER_RECOVERY_KEY)) !== undefined ||
       (await storage.get<unknown>(RUN_LEG_KEY)) !== undefined ||
+      (await storage.get(CHILD_START_RECOVERY_KEY)) !== undefined ||
       (await storage.get<unknown>(QUESTION_RECOVERY_KEY)) !== undefined
         ? Date.now() + RUN_OWNER_RECOVERY_DELAY_MS
         : undefined);
@@ -2527,24 +2676,20 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
   }
 
-  async #startPrincipalReceipt(
-    workflowId: string,
-    runId: string,
-  ): Promise<Response> {
-    const unavailable = () => json({ error: 'run not found' }, 404);
+  async #readStartPrincipalReceipt(workflowId: string, runId: string) {
     const storage = this.state?.storage;
     if (!storage || this.state?.id?.name !== `${workflowId}:${runId}`)
-      return unavailable();
+      return undefined;
     try {
       const raw = await storage.get<unknown>(START_PRINCIPAL_RECEIPT_KEY);
-      if (typeof raw !== 'string') return unavailable();
+      if (typeof raw !== 'string') return undefined;
       const parsed: unknown = JSON.parse(raw);
       if (
         parsed === null ||
         typeof parsed !== 'object' ||
         Array.isArray(parsed)
       )
-        return unavailable();
+        return undefined;
       const receipt = parsed as Record<string, unknown>;
       if (
         receipt.version !== 1 ||
@@ -2555,7 +2700,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         typeof receipt.principal !== 'object' ||
         Array.isArray(receipt.principal)
       )
-        return unavailable();
+        return undefined;
       const execution = normalizeD1RunExecutionIdentity(receipt.execution);
       const owner = receipt.owner as Record<string, unknown>;
       const principal = decodeExecutionPrincipal(
@@ -2570,14 +2715,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         owner.kind !== principal.kind ||
         owner.id !== principal.id
       )
-        return unavailable();
+        return undefined;
       const canonical = {
         version: 1,
         execution,
         owner: { kind: owner.kind, id: owner.id },
         principal,
       };
-      if (JSON.stringify(canonical) !== raw) return unavailable();
+      if (JSON.stringify(canonical) !== raw) return undefined;
       const state = await this.#ensureRuntime().authoritativeStartState(
         workflowId,
         runId,
@@ -2596,10 +2741,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         identity.owner.id !== owner.id ||
         state.provenance.agentStart !== undefined
       )
-        return unavailable();
-      return json(canonical);
+        return undefined;
+      return canonical;
     } catch {
-      return unavailable();
+      return undefined;
     }
   }
 
@@ -3896,6 +4041,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           startedAt: frame.startedAt,
         });
       }
+      if (trigger !== 'start') {
+        try {
+          await this.#reconcileChildStarts(workflowId, runId);
+        } catch (error) {
+          console.error('child start reconciliation failed', error);
+        }
+      }
       let summary: RunSummary;
       try {
         summary = await withChildRunHost(
@@ -4101,6 +4253,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       // long as the misbinding lasts. Failing with the watchdog in place keeps
       // the recovery cadence this object woke at before it served deadlines.
       await verifyDurableObjectDeploymentIdentity(this.state, this.env);
+      const [workflowId, runId] = this.state?.id?.name?.split(':') ?? [];
+      if (isPathSafeId(workflowId) && isPathSafeId(runId)) {
+        try {
+          await this.#reconcileChildStarts(workflowId, runId);
+        } catch (error) {
+          console.error('child start reconciliation failed', error);
+        }
+      }
       // The duties are failure-isolated: none that throws may skip the
       // others (or their re-arm), and none may leave the object with no wake.
       // A leg settlement that fails keeps its marker, which the final arm
@@ -4186,7 +4346,17 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       if (encodedRequester !== null && runRequester === undefined)
         throw new InvalidRunRequestError('runRequester is malformed');
       const body = await readJson<StartBody>(request);
-      return this.#withOperationLock(async () => {
+      let acknowledge: (() => void) | undefined;
+      let acknowledged = false;
+      const admission = childStart
+        ? new Promise<Response>((resolve) => {
+            acknowledge = () => {
+              acknowledged = true;
+              resolve(new Response(null, { status: 202 }));
+            };
+          })
+        : undefined;
+      const operation = this.#withOperationLock(async () => {
         if (
           body &&
           [
@@ -4199,6 +4369,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             'attemptToken',
             'runOwnerGuard',
             'onPreparedStartIdentity',
+            'onAdmittedStartIdentity',
           ].some((key) => Object.hasOwn(body, key))
         ) {
           throw new InvalidRunRequestError(
@@ -4269,8 +4440,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             body,
           );
           const childRuntime = this.#ensureRuntime();
-          if (!childRuntime.workflowIds().includes(startWorkflowId)) {
+          if (
+            startWorkflowId === DURABLE_AGENTIC_LOOP_WORKFLOW_ID ||
+            !childRuntime.workflowIds().includes(startWorkflowId)
+          ) {
             const code =
+              startWorkflowId === DURABLE_AGENTIC_LOOP_WORKFLOW_ID ||
               childEntry.versionPin === undefined
                 ? 'HOST_REFUSED'
                 : 'VERSION_UNAVAILABLE';
@@ -4299,17 +4474,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                 'child run identity does not match its reservation',
               );
             }
-            await this.#reconcileApprovalsBestEffort(
-              startWorkflowId,
+            await this.#childRunLedger().resolveStarting(
               startRunId,
-              selected.summary,
+              'admitted',
             );
-            return json(
-              await this.#withSuspensionTimers(
-                startWorkflowId,
-                selected.summary,
-              ),
-            );
+            await this.#recordChildOutcome(startWorkflowId, selected.summary);
+            return new Response(null, { status: 202 });
           }
           if (selected?.kind === 'initial') throw new RunStartPendingError();
           child = await this.#childAdmission(childEntry);
@@ -4348,10 +4518,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         });
         // Only this local preflight can release the captured claim. Admission
         // and proof binding belong to Runtime after durable preparation.
+        let startEpoch = mutationEpoch;
         try {
           const startFence = await this.#readExecutionFence();
           if (!admitsRunStart(startFence, idempotencyKey))
             throw new ExecutionFencedError(startFence.state, 'run start');
+          if (childStart) startEpoch = startFence.mutationEpoch;
         } catch (error) {
           if (startReservation) {
             try {
@@ -4424,8 +4596,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         const frameKey = this.#inFlightKey(startWorkflowId, startRunId);
         this.#startsInFlight.set(frameKey, frame);
         const startRunRequester = child ? child.runRequester : runRequester;
-        const startEpoch = child ? child.mutationEpoch : mutationEpoch;
         const childOptions: StartRunOptions['child'] = child;
+        const startPrincipal = child?.owner ?? principal;
+        let receiptAttempted = false;
+        const recordStartReceipt = async (execution: RunExecutionIdentity) => {
+          if (receiptAttempted || !startPrincipal || scheduleId !== undefined)
+            return;
+          receiptAttempted = true;
+          await this.#recordStartPrincipal(execution, owner, startPrincipal);
+        };
         try {
           await this.#armRunOwnerRecovery(recovery);
           await this.#reserveRunOwner(startRunId, owner, recovery.token);
@@ -4475,6 +4654,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                     }
                     recovery = await this.#prepareRunOwner(recovery, execution);
                   },
+                  onAdmittedStartIdentity: async (execution) => {
+                    await recordStartReceipt(execution);
+                    if (childEntry) {
+                      try {
+                        await this.#childRunLedger().resolveStarting(
+                          startRunId,
+                          'admitted',
+                        );
+                      } catch (error) {
+                        console.error(
+                          'child admission could not update its ledger',
+                          error,
+                        );
+                      }
+                      acknowledge?.();
+                    }
+                  },
                   ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
                   ...(deadlineMs === undefined
                     ? {}
@@ -4487,19 +4683,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           }
           summary = await this.#finishRunOwner(recovery, summary);
           const preparedExecution = preparedRunExecution(recovery);
-          if (principal && scheduleId === undefined && preparedExecution)
-            await this.#recordStartPrincipal(
-              preparedExecution,
-              owner,
-              principal,
-            );
-          if (childEntry)
+          if (preparedExecution) await recordStartReceipt(preparedExecution);
+          if (childEntry) {
             await this.#reconcileApprovalsBestEffort(
               startWorkflowId,
               startRunId,
               summary,
             );
+          }
           this.#broadcastRunSummary(summary);
+          if (childEntry) return new Response(null, { status: 202 });
           return json(
             await this.#withSuspensionTimers(startWorkflowId, summary),
           );
@@ -4519,12 +4712,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                 error,
               );
               if (recovered) {
-                if (childEntry)
+                if (childEntry) {
                   await this.#reconcileApprovalsBestEffort(
                     startWorkflowId,
                     startRunId,
                     recovered,
                   );
+                  return new Response(null, { status: 202 });
+                }
                 return json(
                   await this.#withSuspensionTimers(startWorkflowId, recovered),
                 );
@@ -4540,11 +4735,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             this.#startsInFlight.delete(frameKey);
         }
       });
+      if (!admission) return operation;
+      this.state?.waitUntil?.(
+        operation.catch((error) => {
+          if (acknowledged) console.error('child start leg failed', error);
+        }),
+      );
+      return Promise.race([admission, operation]);
     }
-    // The liveness probe, answered OUTSIDE #withOperationLock on purpose: the
-    // start it is asking about holds that lock for the whole first leg, so a
-    // probe that queued behind it would block for exactly as long as the run it
-    // was trying to describe — and time out reporting nothing.
     if (
       request.method === 'POST' &&
       segments.length === 4 &&
@@ -4567,6 +4765,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         this.#queueChildAwait(workflowId, runId);
       return new Response(null, { status: 204 });
     }
+    // The liveness probe, answered OUTSIDE #withOperationLock on purpose: the
+    // start it is asking about holds that lock for the whole first leg, so a
+    // probe that queued behind it would block for exactly as long as the run it
+    // was trying to describe — and time out reporting nothing.
     if (
       request.method === 'GET' &&
       segments.length === 4 &&
@@ -4586,7 +4788,19 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     ) {
       if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
         return json({ error: 'run not found' }, 404);
-      return this.#startPrincipalReceipt(workflowId, runId);
+      const receipt = await this.#readStartPrincipalReceipt(workflowId, runId);
+      return receipt ? json(receipt) : json({ error: 'run not found' }, 404);
+    }
+    if (
+      request.method === 'POST' &&
+      segments.length === 4 &&
+      action === 'resolve-child-start' &&
+      isPathSafeId(workflowId) &&
+      isPathSafeId(runId)
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      await this.#resolveChildStart(workflowId, runId);
+      return new Response(null, { status: 204 });
     }
     if (
       request.method === 'GET' &&
@@ -4788,16 +5002,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           invocation.settlementOutcome === 'applied'
         ) {
           if (!owner) {
-            const receipt = await this.#startPrincipalReceipt(
+            const receipt = await this.#readStartPrincipalReceipt(
               workflowId,
               runId,
             );
-            if (receipt.status !== 200)
-              return json({ error: 'run not found' }, 404);
-            const value = (await receipt.json()) as {
-              principal: ExecutionPrincipal;
-            };
-            if (!samePrincipal(value.principal, principal))
+            if (!receipt || !samePrincipal(receipt.principal, principal))
               return json({ error: 'run not found' }, 404);
           }
           return json({ kind: 'already-applied', invocationId });

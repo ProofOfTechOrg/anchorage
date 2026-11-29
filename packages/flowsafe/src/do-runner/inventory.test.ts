@@ -1280,6 +1280,11 @@ describe('deployment drain inventory', () => {
       '["child-started"]',
       '["child-starting"]',
     ]);
+
+    await ledger.resolveStarting('child-starting', 'absent');
+    await ledger.settle('child-started', { status: 'success' });
+    await ledger.settle('child-indeterminate', { status: 'timed_out' });
+    expect(await drain(inventory, 'child-runs', 1)).toEqual([]);
   });
 
   it('reads a table that was never created as an EMPTY category, not a fault', async () => {
