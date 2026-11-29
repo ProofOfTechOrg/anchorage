@@ -168,6 +168,7 @@ function captureInitialProvenance(value: unknown) {
     attemptToken,
     requestedBy,
     requestedByKind,
+    runRequester: rawRequester,
     resumeCounts,
     mutationEpoch,
     startIdentity: rawIdentity,
@@ -182,6 +183,8 @@ function captureInitialProvenance(value: unknown) {
     rawAgent === undefined
       ? undefined
       : { threaded: record(rawAgent).threaded };
+  const runRequester =
+    rawRequester === undefined ? undefined : record(rawRequester);
   // Caller accessors run before the stored-data decoder's error translation.
   const captured = {
     version,
@@ -189,6 +192,10 @@ function captureInitialProvenance(value: unknown) {
     attemptToken,
     requestedBy,
     requestedByKind,
+    runRequester:
+      runRequester === undefined
+        ? undefined
+        : { id: runRequester.id, kind: runRequester.kind },
     resumeCounts: [],
     mutationEpoch,
     startIdentity,
