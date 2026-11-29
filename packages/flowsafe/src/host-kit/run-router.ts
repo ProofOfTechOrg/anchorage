@@ -55,7 +55,7 @@ export type RunRequesterResolver = (
   context: ActorContext,
   request: Request,
   target: { readonly workflowId: string },
-) => RunRequester | undefined | Promise<RunRequester | undefined>;
+) => RunRequester | null | undefined | Promise<RunRequester | null | undefined>;
 
 export interface RunRouterOptions {
   /**
@@ -98,7 +98,7 @@ export interface RunRouterOptions {
    * fall back to guessing.
    */
   startIdempotency: RunRouterStartIdempotency;
-  /** Host topology: in-process runtime, or a DO stub fetch. */
+  /** Start through an in-process runtime or a DO stub and preserve any supplied runRequester in the summary. */
   start: (input: RunStartInput) => Promise<RunSummary>;
   status: (
     workflowId: string,
@@ -118,7 +118,11 @@ export interface RunRouterOptions {
     principal: ExecutionPrincipal,
     replayOnly: boolean,
   ) => Promise<RunSummary>;
-  /** Derive the requester from host-authenticated identity after body parsing. */
+  /**
+   * Derive the requester from host-authenticated identity after body parsing.
+   * Return null or undefined to start without a requester. Throws, including
+   * RunRouteError, return HTTP 503. Use beforeStart for caller-safe refusals.
+   */
   resolveRunRequester?: RunRequesterResolver;
   /** Roles that may start with a resolved requester. Defaults to admin and operator. */
   runRequesterRoles?: readonly ApprovalRole[];
@@ -541,7 +545,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         body.requestContext = requestContext;
         let runRequester: RunRequester | undefined;
         if (resolveRunRequester) {
-          let resolvedRequester: RunRequester | undefined;
+          let resolvedRequester: RunRequester | null | undefined;
           try {
             resolvedRequester = await resolveRunRequester(context, request, {
               workflowId: startTarget,
@@ -549,7 +553,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           } catch (error) {
             return internalErrorResponse('run-requester-resolver', error, 503);
           }
-          if (resolvedRequester !== undefined) {
+          if (resolvedRequester !== null && resolvedRequester !== undefined) {
             if (!runRequesterRoles.has(actor.role)) {
               return json(
                 { error: 'forbidden', reason: 'run-requester-not-permitted' },
@@ -603,6 +607,22 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 body.idempotencyKey,
                 request.signal,
               );
+        if (
+          !replayed &&
+          runRequester !== undefined &&
+          (summary.runRequester?.id !== runRequester.id ||
+            summary.runRequester?.kind !== runRequester.kind)
+        ) {
+          const reason = 'run-requester-not-recorded';
+          console.error(
+            JSON.stringify({
+              type: reason,
+              workflowId: startTarget,
+              runId: summary.runId,
+            }),
+          );
+          return json({ error: 'internal error', reason }, 500);
+        }
         if (summary.status !== 'suspended') return json(summary);
         if (replayed) {
           // A replay answers with the run's persisted state and files nothing.

@@ -66,13 +66,15 @@ Do not derive a workflow suspension's `connectors` array from workflow input, mo
 
 ### Start a run on behalf of a human
 
-Set `resolveRunRequester` on `createRunRouter` when a host starts a workflow with its own credential on behalf of an authenticated human. Return `{ id, kind: 'human' }` using the human’s identity from the host’s authentication system. Keep workflow input and caller-supplied metadata out of this identity lookup.
+Set `resolveRunRequester` on `createRunRouter` or `createFlowsafeWorker` when a host starts a workflow with its own credential on behalf of an authenticated human. Return `{ id, kind: 'human' }` using the human’s identity from the host’s authentication system. Keep workflow input and caller-supplied metadata out of this identity lookup.
 
 The router authenticates the actor, checks start permissions, and reads the body before calling the resolver. Use the parsed `workflowId` in the target argument. The router calls `beforeStart` after it resolves the requester. `POST /runs` returns `400` if its body includes `runRequester`, `requestedBy`, or `requestedByKind`.
 
-`runRequesterRoles` defaults to `admin` and `operator`. A resolver that returns a requester for an actor outside this list causes every such start to return `403` with `run-requester-not-permitted`. Return `undefined` when a start has no on-behalf requester. An invalid result returns `500` with `run-requester-invalid`, and a thrown error returns `503`.
+`runRequesterRoles` defaults to `admin` and `operator`. A resolver that returns a requester for an actor outside this list causes every such start to return `403` with `run-requester-not-permitted`. Return `null` or `undefined` when a start has no on-behalf requester. An invalid result returns `500` with `run-requester-invalid`, and a thrown error returns `503`.
 
 A retry with an idempotency key uses the original run’s recorded requester when it replays that run. The starting principal owns the run. If you validate run summaries against a strict schema, allow the optional `runRequester` field before enabling the resolver.
+
+Enable the resolver in a separate deploy after the upgrade reaches every Worker and run object. Older code can file approvals without `onBehalfOf`, which stays absent for the life of the record.
 
 ## Derive grants from stored decisions
 

@@ -1546,6 +1546,28 @@ describe('createRunRouter — POST /runs', () => {
     expect(started).toEqual([]);
   });
 
+  it.each([
+    null,
+    undefined,
+  ])('starts without a requester when a builder resolves %s', async (requester) => {
+    const start = vi.fn<RunRouterOptions['start']>(async ({ runId }) => ({
+      runId,
+      status: 'success',
+    }));
+    const { handle } = makeHarness({
+      resolveRunRequester: () => requester,
+      start,
+    });
+
+    const response = await handle(
+      req('/runs', { actor: BUILDER, body: { workflowId: OPEN_FLOW.id } }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls[0]?.[0]).not.toHaveProperty('runRequester');
+  });
+
   it('allows a configured builder to resolve a requester after body parsing and before start policy', async () => {
     const resolveRunRequester = vi.fn<
       NonNullable<RunRouterOptions['resolveRunRequester']>
@@ -1598,6 +1620,35 @@ describe('createRunRouter — POST /runs', () => {
         expect.stringContaining('run-requester-invalid'),
         expect.any(Error),
       );
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('returns a fixed 500 and skips initial filing when start drops the requester', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { handle, store } = makeHarness({
+        resolveRunRequester: () => RUN_REQUESTER,
+        start: async ({ runId }) => suspendedSummary(runId),
+      });
+
+      const response = await handle(
+        req('/runs', { body: { workflowId: OPEN_FLOW.id } }),
+      );
+
+      expect(response?.status).toBe(500);
+      expect(await response?.json()).toEqual({
+        error: 'internal error',
+        reason: 'run-requester-not-recorded',
+      });
+      expect(await store.list({ status: 'pending' })).toEqual([]);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(expect.any(String));
+      expect(JSON.parse(String(logged.mock.calls[0]?.[0]))).toEqual({
+        type: 'run-requester-not-recorded',
+        workflowId: 'open-flow',
+        runId: 'generated-run-id',
+      });
     } finally {
       logged.mockRestore();
     }

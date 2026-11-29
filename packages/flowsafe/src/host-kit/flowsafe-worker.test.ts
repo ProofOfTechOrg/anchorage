@@ -29,6 +29,10 @@ import {
   startIdempotencyFor,
 } from '../do-runner/index.js';
 import {
+  decodeRunRequester,
+  RUN_REQUESTER_HEADER,
+} from '../do-runner/run-requester.js';
+import {
   createScheduleRouter,
   createScheduleTargetPolicy,
   D1SchedulesStorage,
@@ -1401,6 +1405,52 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(forwarded.requestContext).toEqual(requestContext);
     expect(Object.hasOwn(forwarded, 'requestContext')).toBe(
       requestContext !== undefined,
+    );
+  });
+
+  it('records a resolved requester on a composed Worker start for a configured role', async () => {
+    const { env, ctx, flush } = makeEnv();
+    const resolveRunRequester = vi.fn<
+      NonNullable<
+        FlowsafeWorkerConfig<FlowsafeWorkerEnv>['resolveRunRequester']
+      >
+    >(() => ({ id: 'human-1', kind: 'human' }));
+    const worker = makeWorker({
+      buildVerifier: () =>
+        staticTokenVerifier(
+          new Map([['tok-ada', { id: 'ada', role: 'builder' } as const]]),
+        ),
+      resolveRunRequester,
+      runRequesterRoles: ['builder'],
+    });
+    const transport: RunnerStubLike['fetch'] = async (_url, init) => {
+      const { runId } = JSON.parse(init?.body ?? '{}') as { runId: string };
+      const runRequester = decodeRunRequester(
+        init?.headers?.[RUN_REQUESTER_HEADER] ?? '',
+      );
+      return Response.json({ ...successSummary(runId), runRequester });
+    };
+    env.RUNNER = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: transport }),
+    };
+    const request = authed('http://host/runs', {
+      method: 'POST',
+      body: JSON.stringify({ workflowId: 'wf' }),
+    });
+
+    const response = await worker.fetch(request, env, ctx);
+    await flush();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      runRequester: { id: 'human-1', kind: 'human' },
+    });
+    expect(resolveRunRequester).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ actor: { id: 'ada', role: 'builder' } }),
+      env,
+      request,
+      { workflowId: 'wf' },
     );
   });
 
