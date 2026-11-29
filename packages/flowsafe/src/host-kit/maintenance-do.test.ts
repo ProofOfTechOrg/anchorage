@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { withDeepValue } from '../../test-support/deep-json.js';
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
 import {
   deploymentIdentityHeaders,
@@ -853,6 +854,36 @@ describe('alarm-driven deployment maintenance', () => {
     expect(await storage.get('flowsafe:maintenance-nonces:v1')).toBeUndefined();
   });
 
+  it('reports the legacy deadline count for the configured prefix in maintenance status', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const { env, instance, internalRequest } = harness({
+      config: { storageTablePrefix: 'host_' },
+    });
+    await createRetentionSnapshots(env, 'host_');
+    const iso = new Date(NOW).toISOString();
+    const snapshot = withDeepValue({
+      status: 'suspended',
+      requestContext: {
+        'flowsafe.runLifecycle': { version: 1, revision: 1, deadlineAt: NOW },
+      },
+    });
+    await env.DB.prepare(
+      `INSERT INTO host_mastra_workflow_snapshot
+       (workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt)
+       VALUES ('wf', 'legacy', NULL, ?, ?, ?)`,
+    )
+      .bind(JSON.stringify(snapshot), iso, iso)
+      .run();
+
+    const response = await instance.fetch(internalRequest('/status', 'GET'));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      unreadableExpiredRunDeadlines: { count: 1 },
+    });
+  });
+
   it('self-arms, persists health, and runs one tied duty per alarm in deterministic order', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
@@ -985,6 +1016,63 @@ describe('alarm-driven deployment maintenance', () => {
       workflowId: 'wf',
       runId: 'eligible',
       deadlineAt: NOW - 1,
+    });
+  });
+
+  it('preserves the saved unreadable cursor when the readable pass advances', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { env, instance, storage, internalRequest } = harness();
+    await createRetentionSnapshots(env);
+    const snapshot = {
+      status: 'suspended',
+      requestContext: {
+        'flowsafe.runLifecycle': { version: 1, revision: 1, deadlineAt: NOW },
+      },
+    };
+    const iso = new Date(NOW).toISOString();
+    for (const [runId, state] of [
+      ['readable', snapshot],
+      ['legacy-before', withDeepValue(snapshot)],
+      ['legacy-later', withDeepValue(snapshot)],
+    ] as const) {
+      await env.DB.prepare(
+        `INSERT INTO mastra_workflow_snapshot
+         (workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt)
+         VALUES ('wf', ?, NULL, ?, ?, ?)`,
+      )
+        .bind(runId, JSON.stringify(state), iso, iso)
+        .run();
+    }
+    const readableKey = 'flowsafe:maintenance-deadline-cursor:v1';
+    const unreadableKey = 'flowsafe:maintenance-deadline-unreadable-cursor:v1';
+    const saved = { workflowId: 'wf', runId: 'legacy-between' };
+    await storage.put(unreadableKey, saved);
+    const calls: string[] = [];
+    let cursorAtLegacyTransition: unknown;
+    env.RUNNER = {
+      idFromName: (name: string) => name,
+      get: (id: unknown) => ({
+        fetch: async () => {
+          const runId = String(id).split(':').at(-1) as string;
+          calls.push(runId);
+          if (runId === 'legacy-later')
+            cursorAtLegacyTransition = await storage.get(unreadableKey);
+          return Response.json({ runId, status: 'timed_out' });
+        },
+      }),
+    };
+
+    await instance.fetch(internalRequest('/ensure', 'POST'));
+    await instance.alarm();
+
+    expect(calls).toEqual(['readable', 'legacy-later']);
+    expect(cursorAtLegacyTransition).toEqual(saved);
+    expect(await storage.get(readableKey)).toEqual({
+      workflowId: 'wf',
+      runId: 'readable',
+      deadlineAt: NOW,
     });
   });
 

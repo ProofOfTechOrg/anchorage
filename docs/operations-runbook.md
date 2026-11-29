@@ -100,7 +100,11 @@ wrangler d1 execute <database> --remote --config wrangler.jsonc \
 
 After a rollback, check each agent run started in the hour before it: one that read `StartOutcomeUnknown` and later reads another status lost its repair; terminate it if it is suspended, and check the agent's external effects.
 
-A flowsafe version earlier than 0.26.0 stored run snapshots nested past SQLite's JSON depth limit. The deadline sweep, retention and the drain inventory cannot read such a row, so the run has no deadline, is never purged, and keeps a drain proof non-empty. List them in each database after the upgrade, with the deployment's `tablePrefix` in front of the table name (for example `flsmastra_workflow_snapshot` for the prefix `fls`):
+A flowsafe version earlier than 0.26.0 stored run snapshots nested past SQLite's JSON depth limit. After upgrading, the first maintenance passes time out eligible legacy runs whose deadlines have passed, scanning up to 10 legacy rows per pass. The sweep skips non-JSON bytes and logs a `deadline-sweep-unreadable-lifecycle` count if it cannot evaluate a lifecycle because of its depth. An older version ignores the separate scan cursor on rollback.
+
+Before deploying the upgrade, use the newer package's read-only `countUnreadableExpiredRunDeadlines(db, { tablePrefix, now })` from `@proofoftech/flowsafe/do-runner` against each deployment's database. Use one fixed `now` across calls, pass the returned `nextCursor` as `cursor` on the next call, and sum `count` until there is no next cursor. On a host running the upgrade, `GET /admin/maintenance-status` reports the first page in `unreadableExpiredRunDeadlines`.
+
+Retention and the drain inventory still cannot read such a row, so it is never purged and keeps a drain proof non-empty. List these rows in each database after the upgrade, with the deployment's `tablePrefix` in front of the table name (for example `flsmastra_workflow_snapshot` for the prefix `fls`):
 
 ```bash
 wrangler d1 execute <database> --remote --config wrangler.jsonc \

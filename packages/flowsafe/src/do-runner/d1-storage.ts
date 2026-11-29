@@ -23,6 +23,7 @@ import {
   notificationTimestampSql,
 } from './notification-predicate.js';
 import { isPathSafeId } from './path-safe-id.js';
+import { RUN_LIFECYCLE_CONTEXT_KEY } from './run-lifecycle.js';
 import {
   decodeRunStartIdentity,
   runExecutionIdentityFor,
@@ -40,6 +41,7 @@ import {
 import { validateTablePrefix } from './table-prefix.js';
 import {
   decodeRawWorkflowSnapshotResult,
+  parseSnapshotObject,
   prepareRawWorkflowSnapshotRead,
   type RawWorkflowSnapshot,
   RUN_TERMINAL_SNAPSHOT_SQL,
@@ -152,6 +154,38 @@ const DEADLINE_LIVE_STATUSES = [
   'retry_wait',
   'suspended',
 ] as const;
+const DEADLINE_LIVE_PLACEHOLDERS = DEADLINE_LIVE_STATUSES.map(() => '?').join(
+  ', ',
+);
+const DEADLINE_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
+const UNREADABLE_DEADLINE_PAGE_SIZE = 10;
+
+function deadlineCandidateSql(column: string): string {
+  return `json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.deadlineAt') <= ?
+    AND NOT EXISTS (
+      SELECT 1 FROM json_each(${column}, '${DEADLINE_LIFECYCLE_PATH}.economicOperations') AS operation
+      WHERE json_extract(operation.value, '$.settlementState') = 'disputed'
+    )
+    AND (
+      json_extract(${column}, '$.status') IN (${DEADLINE_LIVE_PLACEHOLDERS})
+      OR (
+        json_extract(${column}, '$.status') = 'timed_out'
+        AND json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.terminal.cleanupCompletedAt') IS NULL
+      )
+      OR (
+        json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.status') = 'timed_out'
+        AND json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.terminal') IS NULL
+      )
+    )`;
+}
+
+function deadlineRevisionSql(column: string): string {
+  return `CASE
+    WHEN json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.status') = 'timed_out'
+    THEN json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.expectedRevision')
+    ELSE json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.revision')
+  END`;
+}
 
 export interface RunDeadlineCandidate {
   workflowId: string;
@@ -167,8 +201,14 @@ export interface RunDeadlineCursor {
   deadlineAt: number;
 }
 
+/** Keyset position for the scan of snapshots SQLite cannot parse. */
+export interface UnreadableRunDeadlineCursor {
+  workflowId: string;
+  runId: string;
+}
+
 export interface SweepExpiredRunDeadlinesOptions {
-  /** Bounded rows per duty pass. Default 100. */
+  /** Bound for snapshots SQLite can parse. Default 100. */
   limit?: number;
   /** Must satisfy createD1Storage's max-39 tablePrefix contract. */
   tablePrefix?: string;
@@ -177,8 +217,165 @@ export interface SweepExpiredRunDeadlinesOptions {
   cursor?: RunDeadlineCursor;
   /** Persists progress after every selected row, including failed rows. */
   advanceCursor?(cursor: RunDeadlineCursor): Promise<void>;
+  unreadableCursor?: UnreadableRunDeadlineCursor;
+  /** An undefined cursor restarts the legacy scan at the next pass. */
+  advanceUnreadableCursor?(
+    cursor: UnreadableRunDeadlineCursor | undefined,
+  ): Promise<void>;
   /** Routes the CAS through the run's owner Durable Object. */
   transition(candidate: RunDeadlineCandidate, now: number): Promise<void>;
+}
+
+interface DeadlineRowKey {
+  workflow_name: string;
+  run_id: string;
+}
+
+interface DeadlineRow extends DeadlineRowKey {
+  revision: number;
+  deadline_at: number;
+}
+
+interface UnreadableDeadlineRow extends DeadlineRowKey {
+  snapshot: string;
+}
+
+function unreadableDeadlinePosition(
+  row: DeadlineRowKey,
+): UnreadableRunDeadlineCursor {
+  return { workflowId: row.workflow_name, runId: row.run_id };
+}
+
+function validateUnreadableDeadlineCursor(
+  cursor: UnreadableRunDeadlineCursor | undefined,
+): void {
+  if (
+    cursor !== undefined &&
+    (typeof cursor?.workflowId !== 'string' || typeof cursor?.runId !== 'string')
+  ) {
+    throw new Error('unreadable deadline cursor is malformed');
+  }
+}
+
+async function readUnreadableDeadlinePage(
+  db: SnapshotDatabase,
+  prefix: string,
+  cursor: UnreadableRunDeadlineCursor | undefined,
+): Promise<UnreadableDeadlineRow[]> {
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT workflow_name, run_id, snapshot FROM ${prefix}mastra_workflow_snapshot
+         WHERE NOT json_valid(snapshot)
+           ${cursor ? 'AND (workflow_name, run_id) > (?, ?)' : ''}
+         ORDER BY workflow_name, run_id
+         LIMIT ${UNREADABLE_DEADLINE_PAGE_SIZE}`,
+      )
+      .bind(...(cursor ? [cursor.workflowId, cursor.runId] : []))
+      .all<UnreadableDeadlineRow>();
+    return results;
+  } catch (error) {
+    if (isMissingTable(error, `${prefix}mastra_workflow_snapshot`)) return [];
+    throw error;
+  }
+}
+
+// Null marks a projection that exceeds SQLite's JSON depth limit.
+async function unreadableDeadlineCandidate(
+  db: SnapshotDatabase,
+  row: UnreadableDeadlineRow,
+  now: number,
+): Promise<DeadlineRow | null | undefined> {
+  const snapshot = parseSnapshotObject(row.snapshot);
+  const context = snapshot?.requestContext;
+  if (
+    !snapshot ||
+    !context ||
+    typeof context !== 'object' ||
+    !Object.hasOwn(context, RUN_LIFECYCLE_CONTEXT_KEY)
+  ) {
+    return undefined;
+  }
+  let projection: string;
+  try {
+    projection = JSON.stringify({
+      status: snapshot.status,
+      requestContext: {
+        [RUN_LIFECYCLE_CONTEXT_KEY]: (context as Record<string, unknown>)[
+          RUN_LIFECYCLE_CONTEXT_KEY
+        ],
+      },
+    });
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT CASE WHEN json_valid(?1) THEN (${deadlineCandidateSql('?1')}) IS TRUE END AS eligible,
+              CASE WHEN json_valid(?1) THEN ${deadlineRevisionSql('?1')} END AS revision,
+              CASE WHEN json_valid(?1) THEN json_extract(?1, '${DEADLINE_LIFECYCLE_PATH}.deadlineAt') END AS deadline_at`,
+    )
+    .bind(projection, now, ...DEADLINE_LIVE_STATUSES)
+    .all<{ eligible: number | null; revision: number; deadline_at: number }>();
+  const verdict = results[0];
+  if (verdict?.eligible === null) return null;
+  if (verdict?.eligible !== 1) return undefined;
+  return {
+    workflow_name: row.workflow_name,
+    run_id: row.run_id,
+    revision: verdict.revision,
+    deadline_at: verdict.deadline_at,
+  };
+}
+
+function deadlineTransitionCandidate(
+  row: DeadlineRow,
+): RunDeadlineCandidate | undefined {
+  if (
+    !isPathSafeId(row.workflow_name) ||
+    !isPathSafeId(row.run_id) ||
+    !Number.isSafeInteger(row.revision) ||
+    row.revision < 1 ||
+    !Number.isSafeInteger(row.deadline_at) ||
+    row.deadline_at < 0
+  ) {
+    return undefined;
+  }
+  return {
+    workflowId: row.workflow_name,
+    runId: row.run_id,
+    revision: row.revision,
+    deadlineAt: row.deadline_at,
+  };
+}
+
+/**
+ * Count eligible deadlines in a read-only page of legacy snapshots. Pass
+ * `nextCursor` as `cursor` and sum the counts until no cursor is returned.
+ */
+export async function countUnreadableExpiredRunDeadlines(
+  db: SnapshotDatabase,
+  options: {
+    tablePrefix?: string;
+    now?: () => number;
+    cursor?: UnreadableRunDeadlineCursor;
+  } = {},
+): Promise<{ count: number; nextCursor?: UnreadableRunDeadlineCursor }> {
+  const prefix = validateTablePrefix(options.tablePrefix) ?? '';
+  const now = (options.now ?? Date.now)();
+  const cursor = options.cursor;
+  validateUnreadableDeadlineCursor(cursor);
+  const rows = await readUnreadableDeadlinePage(db, prefix, cursor);
+  let count = 0;
+  for (const row of rows) {
+    const candidate = await unreadableDeadlineCandidate(db, row, now);
+    if (candidate && deadlineTransitionCandidate(candidate)) count += 1;
+  }
+  const last = rows.at(-1);
+  return last && rows.length === UNREADABLE_DEADLINE_PAGE_SIZE
+    ? { count, nextCursor: unreadableDeadlinePosition(last) }
+    : { count };
 }
 
 /**
@@ -207,7 +404,13 @@ export async function sweepExpiredRunDeadlines(
   ) {
     throw new Error('deadline sweep cursor is malformed');
   }
-  const livePlaceholders = DEADLINE_LIVE_STATUSES.map(() => '?').join(', ');
+  const unreadableCursor = options.unreadableCursor;
+  if (unreadableCursor !== undefined && !options.advanceUnreadableCursor) {
+    throw new Error(
+      'unreadable deadline cursor requires advanceUnreadableCursor',
+    );
+  }
+  validateUnreadableDeadlineCursor(unreadableCursor);
   const cursorOrder = cursor
     ? `CASE WHEN (
          deadline_at > ?
@@ -225,47 +428,16 @@ export async function sweepExpiredRunDeadlines(
         cursor.runId,
       ]
     : [];
-  let rows: Array<{
-    workflow_name: string;
-    run_id: string;
-    revision: number;
-    deadline_at: number;
-  }>;
+  let rows: DeadlineRow[];
   try {
     ({ results: rows } = await db
       .prepare(
         `WITH deadline_candidates AS (
          SELECT workflow_name, run_id,
-                CASE
-                  WHEN json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".transitionIntent.status') = 'timed_out'
-                  THEN json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".transitionIntent.expectedRevision')
-                  ELSE json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".revision')
-                END AS revision,
-                json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".deadlineAt') AS deadline_at
+                ${deadlineRevisionSql('snapshot')} AS revision,
+                json_extract(snapshot, '${DEADLINE_LIFECYCLE_PATH}.deadlineAt') AS deadline_at
          FROM ${prefix}mastra_workflow_snapshot
-         WHERE CASE WHEN json_valid(snapshot) THEN
-           (
-             json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".deadlineAt') <= ?
-             AND NOT EXISTS (
-               SELECT 1
-               FROM json_each(
-                 snapshot,
-                 '$.requestContext."flowsafe.runLifecycle".economicOperations'
-               ) AS operation
-               WHERE json_extract(operation.value, '$.settlementState') = 'disputed'
-             )
-             AND (
-               json_extract(snapshot, '$.status') IN (${livePlaceholders})
-               OR (
-                 json_extract(snapshot, '$.status') = 'timed_out'
-                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal.cleanupCompletedAt') IS NULL
-               )
-               OR (
-                 json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".transitionIntent.status') = 'timed_out'
-                 AND json_extract(snapshot, '$.requestContext."flowsafe.runLifecycle".terminal') IS NULL
-               )
-             )
-           ) ELSE 0 END
+         WHERE CASE WHEN json_valid(snapshot) THEN (${deadlineCandidateSql('snapshot')}) ELSE 0 END
          )
          SELECT workflow_name, run_id, revision, deadline_at
          FROM deadline_candidates
@@ -273,12 +445,7 @@ export async function sweepExpiredRunDeadlines(
          LIMIT ?`,
       )
       .bind(now, ...DEADLINE_LIVE_STATUSES, ...cursorBindings, limit)
-      .all<{
-        workflow_name: string;
-        run_id: string;
-        revision: number;
-        deadline_at: number;
-      }>());
+      .all<DeadlineRow>());
   } catch (error) {
     if (!isMissingTable(error, `${prefix}mastra_workflow_snapshot`))
       throw error;
@@ -286,38 +453,24 @@ export async function sweepExpiredRunDeadlines(
   }
   const failures: string[] = [];
   let processed = 0;
+  const transition = async (row: DeadlineRow) => {
+    const candidate = deadlineTransitionCandidate(row);
+    if (!candidate) throw new Error('malformed deadline');
+    await options.transition(candidate, now);
+    processed += 1;
+  };
   for (const row of rows) {
     const rowCursor = {
       workflowId: row.workflow_name,
       runId: row.run_id,
       deadlineAt: row.deadline_at,
     };
-    const malformed =
-      !isPathSafeId(row.workflow_name) ||
-      !isPathSafeId(row.run_id) ||
-      !Number.isSafeInteger(row.revision) ||
-      row.revision < 1 ||
-      !Number.isSafeInteger(row.deadline_at) ||
-      row.deadline_at < 0;
-    if (malformed) {
-      failures.push(`${row.workflow_name}/${row.run_id}: malformed deadline`);
-    } else {
-      try {
-        await options.transition(
-          {
-            workflowId: row.workflow_name,
-            runId: row.run_id,
-            revision: row.revision,
-            deadlineAt: row.deadline_at,
-          },
-          now,
-        );
-        processed += 1;
-      } catch (error) {
-        failures.push(
-          `${row.workflow_name}/${row.run_id}: ${errorMessageOf(error)}`,
-        );
-      }
+    try {
+      await transition(row);
+    } catch (error) {
+      failures.push(
+        `${row.workflow_name}/${row.run_id}: ${errorMessageOf(error)}`,
+      );
     }
     try {
       await options.advanceCursor?.(rowCursor);
@@ -327,9 +480,45 @@ export async function sweepExpiredRunDeadlines(
       );
     }
   }
+  const unreadableRows = await readUnreadableDeadlinePage(
+    db,
+    prefix,
+    unreadableCursor,
+  );
+  let unreadableLifecycles = 0;
+  for (const row of unreadableRows) {
+    const address = `${row.workflow_name}/${row.run_id}`;
+    try {
+      const candidate = await unreadableDeadlineCandidate(db, row, now);
+      if (candidate === null) unreadableLifecycles += 1;
+      else if (candidate) await transition(candidate);
+    } catch (error) {
+      failures.push(`${address}: ${errorMessageOf(error)}`);
+    }
+    try {
+      await options.advanceUnreadableCursor?.(unreadableDeadlinePosition(row));
+    } catch (error) {
+      failures.push(`${address}: unreadable cursor ${errorMessageOf(error)}`);
+    }
+  }
+  if (unreadableRows.length < UNREADABLE_DEADLINE_PAGE_SIZE) {
+    try {
+      await options.advanceUnreadableCursor?.(undefined);
+    } catch (error) {
+      failures.push(`unreadable cursor reset: ${errorMessageOf(error)}`);
+    }
+  }
+  if (unreadableLifecycles > 0) {
+    console.warn(
+      JSON.stringify({
+        type: 'deadline-sweep-unreadable-lifecycle',
+        count: unreadableLifecycles,
+      }),
+    );
+  }
   if (failures.length > 0) {
     throw new Error(
-      `sweepExpiredRunDeadlines: ${failures.length} of ${rows.length} run(s) failed (${failures.join('; ')})`,
+      `sweepExpiredRunDeadlines: ${failures.length} of ${rows.length + unreadableRows.length} run(s) failed (${failures.join('; ')})`,
     );
   }
   return processed;
