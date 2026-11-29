@@ -449,6 +449,22 @@ Runtime workflow and execution values overwrite sanitized context. The exact-leg
 
 Schedules are standing configuration and have no TTL. Trigger history has an opt-in retention duty.
 
+### Control overlapping schedule runs
+
+Use `overlapPolicy` on a workflow or threadless agent cron schedule to control what happens while its previous run is active. Set the tick’s `defaultOverlapPolicy` to apply a policy to those schedules that have no stored value. The default is `allow`. One-off schedules fire independently, and threaded agent schedules follow their thread’s `ifActive` policy.
+
+- `allow` starts the occurrence without checking the previous run.
+- `skip` advances to the next occurrence and records a skipped trigger with reason `overlap`.
+- `queue_one` holds one occurrence while the previous run is active and skips further overlaps. Due schedules take priority over held occurrences in each pass.
+
+The tick uses the run authority’s status. An unresolved dispatch, an unknown or missing status on a returned run, or a failed lookup counts as active. A terminal status or an `undefined` result lets the occurrence proceed. Return `undefined` when your authority confirms the run is absent. The overlap lookup uses `statusTimeoutMs`, which defaults to 5,000 milliseconds and can be shortened by the configured admission pass budget.
+
+The held occurrence keeps its original scheduled time and passes target preflight and admission before it starts. A target preflight refusal records a failed trigger. An admission refusal clears the hold and records a skipped trigger. `pause: true` still pauses the schedule, and `retryAt` has no effect on the held occurrence.
+
+The D1 schedules store keeps the last published dispatch reference with the schedule so the tick can check the run after trigger history expires. It adds the nullable column on first use. A legacy published trigger without a dispatch reference cannot identify the previous run and lets the occurrence proceed.
+
+For custom stores, implement `latestDispatchedTrigger` and preserve the latest published dispatch reference across trigger-history expiry. Compare `expectedLastRunId` during `claimScheduleFire` when the tick supplies it, and implement `skipScheduleFire` to record overlap skips. For `queue_one`, also implement `holdScheduleFire`, `listHeldSchedules`, held claims, and held admission refusals. When the tick needs an unsupported overlap operation, it audits `overlap-unsupported` and leaves the occurrence eligible for another pass.
+
 ## Add background tasks
 
 `createBackgroundTaskD1Domains()` supplies the serialized workflow adapter and deployment task storage. Host one singleton `BackgroundTaskHost` Durable Object and expose its routes with `createBackgroundTaskRoutes()`.

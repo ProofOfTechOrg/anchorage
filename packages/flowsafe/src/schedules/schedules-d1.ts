@@ -96,6 +96,8 @@ export interface ScheduleFireClaim extends MutationEpochContext {
   scheduleId: string;
   /** For a held claim, the expected value comes from `heldFireAt`. */
   expectedNextFireAt: number;
+  /** Compare `lastRunId` so held and due claims cannot race an overlap check. */
+  expectedLastRunId?: string | null;
   newNextFireAt: number;
   actualFireAt: number;
   runId: string;
@@ -281,6 +283,7 @@ const SCHEDULE_ADDED_COLUMNS = {
   nominalFireAt: 'INTEGER',
   fireStateNextFireAt: 'INTEGER',
   firePolicy: 'TEXT',
+  lastPublishedDispatch: 'TEXT',
 };
 
 type ScheduleMutationOperation =
@@ -1481,6 +1484,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     const {
       scheduleId,
       expectedNextFireAt,
+      expectedLastRunId,
       newNextFireAt,
       actualFireAt,
       runId,
@@ -1515,6 +1519,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
       },
       trigger,
       actualFireAt,
+      expectedLastRunId,
     );
   }
 
@@ -1587,6 +1592,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     patch: Partial<ScheduleRow>,
     trigger?: ScheduleTrigger & { id: string },
     actualFireAt: number | null = null,
+    expectedLastRunId?: string | null,
   ): Promise<boolean> {
     const triggerId = trigger?.id;
     const triggerActualFireAt = trigger?.actualFireAt;
@@ -1631,9 +1637,20 @@ export class D1SchedulesStorage extends SchedulesStorage {
       skip: '',
     }[operation];
     const requiresDue = operation !== 'held' && operation !== 'hold';
-    const dueGuard = requiresDue
-      ? ` AND nextFireAt <= ?${fields.length + 15}`
-      : '';
+    const guards: string[] = [];
+    const guardBindings: (number | string | null | undefined)[] = [];
+    if (requiresDue) {
+      guards.push(` AND nextFireAt <= ?${fields.length + 15}`);
+      guardBindings.push(
+        operation === 'skip' ? triggerActualFireAt : actualFireAt,
+      );
+    }
+    if (expectedLastRunId !== undefined) {
+      guards.push(
+        ` AND lastRunId IS ?${fields.length + guardBindings.length + 15}`,
+      );
+      guardBindings.push(expectedLastRunId);
+    }
     const prepared = await this.#prepareMutation(epoch, 'fire');
     const results = await this.#executeMutation(
       prepared,
@@ -1643,7 +1660,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
           .prepare(
             `UPDATE ${this.#schedules} SET ${sets.join(', ')}
          WHERE id = ?13 AND ${fireColumn} = ?14 AND status = 'active'
-           AND deletionRequestedAt IS NULL${phaseGuard}${dueGuard}
+           AND deletionRequestedAt IS NULL${phaseGuard}${guards.join('')}
            AND ${scheduleMutationGuard(prepared)}
          RETURNING id`,
           )
@@ -1652,9 +1669,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
             scheduleId,
             expectedFireAt,
             ...fields.map(([, value]) => value),
-            ...(requiresDue
-              ? [operation === 'skip' ? triggerActualFireAt : actualFireAt]
-              : []),
+            ...guardBindings,
           ),
         ...(triggerValues
           ? [
@@ -2026,7 +2041,21 @@ export class D1SchedulesStorage extends SchedulesStorage {
 
   async recordTrigger(trigger: ScheduleTrigger): Promise<void> {
     const id = trigger.id ?? crypto.randomUUID();
-    await this.#settleTrigger(trigger.scheduleId, () =>
+    const dispatchRef = trigger.metadata?.dispatchRef;
+    const publishedDispatch =
+      trigger.outcome === 'published' && dispatchRef !== undefined
+        ? JSON.stringify({
+            id,
+            scheduleId: trigger.scheduleId,
+            runId: trigger.runId,
+            scheduledFireAt: trigger.scheduledFireAt,
+            actualFireAt: trigger.actualFireAt,
+            outcome: trigger.outcome,
+            triggerKind: trigger.triggerKind ?? 'schedule-fire',
+            metadata: { dispatchRef },
+          })
+        : undefined;
+    const writeTrigger = () =>
       this.#db
         .prepare(
           `INSERT OR REPLACE INTO ${this.#triggers} (
@@ -2059,11 +2088,32 @@ export class D1SchedulesStorage extends SchedulesStorage {
           trigger.triggerKind ?? 'schedule-fire',
           trigger.parentTriggerId ?? null,
           jsonOrNull(trigger.metadata),
-        ),
+        );
+    await this.#settleTrigger(
+      trigger.scheduleId,
+      writeTrigger,
+      publishedDispatch === undefined
+        ? undefined
+        : () =>
+            this.#db
+              .prepare(
+                `UPDATE ${this.#schedules} SET lastPublishedDispatch = ?1
+                 WHERE id = ?2 AND (lastPublishedDispatch IS NULL
+                   OR json_extract(lastPublishedDispatch, '$.actualFireAt') <= ?3)`,
+              )
+              .bind(
+                publishedDispatch,
+                trigger.scheduleId,
+                trigger.actualFireAt,
+              ),
     );
   }
 
-  async #settleTrigger(scheduleId: string, build: () => ScheduleStatement) {
+  async #settleTrigger(
+    scheduleId: string,
+    build: () => ScheduleStatement,
+    rememberDispatch?: () => ScheduleStatement,
+  ) {
     await this.#ensureSchema();
     const batch = this.#db.batch?.bind(this.#db);
     if (!batch) {
@@ -2073,6 +2123,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     }
     return batch([
       build(),
+      ...(rememberDispatch ? [rememberDispatch()] : []),
       ...this.#completePendingDeletionStatements(scheduleId),
     ]);
   }
@@ -2223,13 +2274,33 @@ export class D1SchedulesStorage extends SchedulesStorage {
     await this.#ensureSchema();
     const row = await this.#db
       .prepare(
-        `SELECT * FROM ${this.#triggers}
-         WHERE scheduleId = ? AND outcome IN ('published', 'deferred')
-         ORDER BY actualFireAt DESC, rowid DESC LIMIT 1`,
+        `SELECT schedules.lastPublishedDispatch, triggers.*
+         FROM ${this.#schedules} AS schedules
+         LEFT JOIN ${this.#triggers} AS triggers ON triggers.rowid = (
+           SELECT rowid FROM ${this.#triggers}
+           WHERE scheduleId = schedules.id AND outcome IN ('published', 'deferred')
+           ORDER BY actualFireAt DESC, rowid DESC LIMIT 1
+         )
+         WHERE schedules.id = ?`,
       )
       .bind(scheduleId)
-      .first<ScheduleTriggerRow>();
-    return row ? rowToTrigger(row) : null;
+      .first<
+        { lastPublishedDispatch: string | null } & (
+          | ScheduleTriggerRow
+          | { id: null }
+        )
+      >();
+    if (!row) return null;
+    const retained = parseJsonOrUndefined<ScheduleTrigger>(
+      row.lastPublishedDispatch,
+    );
+    if (
+      row.id !== null &&
+      (!retained || row.actualFireAt >= retained.actualFireAt)
+    ) {
+      return rowToTrigger(row);
+    }
+    return retained ?? null;
   }
 
   async listDeferredTriggers(limit = 100): Promise<ScheduleTrigger[]> {

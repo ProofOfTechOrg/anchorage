@@ -14,6 +14,7 @@ import {
   type ExecutionFenceDatabase,
   ExecutionFenceStore,
   InvalidRunRequestError,
+  purgeExpiredScheduleTriggers,
   RESERVED_EXECUTION_CONTEXT_KEYS,
   UnknownWorkflowError,
 } from '../do-runner/index.js';
@@ -24,6 +25,7 @@ import {
 import type {
   FlowsafeSchedule,
   ScheduleOrigin,
+  ScheduleOverlapPolicy,
 } from './schedule-extensions.js';
 import {
   createScheduleAgentDispatchReceipt,
@@ -46,6 +48,7 @@ import {
   type ScheduleTickAuditEvent,
   type ScheduleTickOptions,
   type ScheduleTickSignalAgentInput,
+  type ScheduleTickStatus,
   type ScheduleTickStore,
   stripReservedScheduleContext,
 } from './tick.js';
@@ -3131,17 +3134,17 @@ describe('createScheduleTick', () => {
   });
 });
 
-describe('schedule admission', () => {
-  async function seededStore(...schedules: FlowsafeSchedule[]) {
-    const store = new D1SchedulesStorage(
-      sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
-    );
-    for (const schedule of schedules) {
-      await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
-    }
-    return store;
+async function seededStore(...schedules: FlowsafeSchedule[]) {
+  const store = new D1SchedulesStorage(
+    sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
+  );
+  for (const schedule of schedules) {
+    await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
   }
+  return store;
+}
 
+describe('schedule admission', () => {
   it('skips a refused cron occurrence and lets the next occurrence start', async () => {
     const schedule = workflowSchedule({ metadata: { tag: 'batch' } });
     const store = await seededStore(schedule);
@@ -3791,6 +3794,634 @@ describe('schedule admission', () => {
       'admission-refused:blocked',
       'lost: concurrent-claim',
     ]);
+    expect(start).not.toHaveBeenCalled();
+  });
+});
+
+describe('schedule overlap policy', () => {
+  const scheduledFireAt = NOW - 1_000;
+  const successor = NOW + 60_000;
+  const heldAt = NOW - 60_000;
+
+  const previousDispatch = (scheduleId: string): ScheduleTrigger => ({
+    id: `${scheduleId}-dispatch`,
+    scheduleId,
+    runId: `${scheduleId}-run`,
+    scheduledFireAt: heldAt - 60_000,
+    actualFireAt: heldAt - 60_000,
+    outcome: 'published',
+    metadata: {
+      dispatchRef: {
+        scheduleId,
+        dispatchId: `${scheduleId}-dispatch`,
+        runId: `${scheduleId}-run`,
+        target: 'workflow',
+        workflowId: 'wf',
+        workflowTarget: { type: 'workflow', workflowId: 'wf' },
+      },
+    },
+  });
+
+  it.each<{
+    label: string;
+    summary: Awaited<ReturnType<ScheduleTickStatus>>;
+    active: boolean;
+  }>([
+    { label: 'running', summary: { status: 'running' }, active: true },
+    {
+      label: 'waiting_callback',
+      summary: { status: 'waiting_callback' },
+      active: true,
+    },
+    {
+      label: 'waiting_signal',
+      summary: { status: 'waiting_signal' },
+      active: true,
+    },
+    { label: 'retry_wait', summary: { status: 'retry_wait' }, active: true },
+    {
+      label: 'unknown status',
+      summary: { status: 'new-status' },
+      active: true,
+    },
+    { label: 'missing status', summary: {}, active: true },
+    { label: 'success', summary: { status: 'success' }, active: false },
+    { label: 'failed', summary: { status: 'failed' }, active: false },
+    { label: 'missing run', summary: undefined, active: false },
+  ])('applies skip given previous-run status $label', async ({
+    summary,
+    active,
+  }) => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    const previous = previousDispatch(schedule.id);
+    await store.recordTrigger(previous);
+    const status = vi.fn<ScheduleTickStatus>().mockResolvedValue(summary);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockReturnValue({ admit: true });
+    const audit = vi.fn();
+    const tick = createScheduleTick({
+      store,
+      status,
+      start,
+      admit,
+      audit,
+      now: () => NOW,
+    });
+
+    expect(await tick()).toMatchObject(
+      active ? { fired: 0, skipped: 1 } : { fired: 1, skipped: 0 },
+    );
+    expect(status).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        runId: previous.runId,
+        dispatchId: previous.id,
+      }),
+    );
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: successor,
+    });
+    if (active) {
+      expect(start).not.toHaveBeenCalled();
+      expect(admit).not.toHaveBeenCalled();
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'skipped', reason: 'overlap' }),
+      );
+      expect(await store.listTriggers(schedule.id)).toContainEqual(
+        expect.objectContaining({
+          outcome: 'skipped',
+          runId: null,
+          scheduledFireAt,
+          metadata: expect.objectContaining({ reason: 'overlap' }),
+        }),
+      );
+    } else {
+      expect(start).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('counts an unresolved deferred dispatch as active', async () => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger({
+      ...previousDispatch(schedule.id),
+      outcome: 'deferred',
+    });
+    vi.spyOn(store, 'listDeferredTriggers').mockResolvedValue([]);
+    const status = vi.fn<ScheduleTickStatus>();
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+
+    expect(
+      await createScheduleTick({ store, status, start, now: () => NOW })(),
+    ).toMatchObject({ skipped: 1 });
+    expect(status).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('starts when a legacy publish has no stored dispatch reference', async () => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger({
+      ...previousDispatch(schedule.id),
+      metadata: {},
+    });
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+
+    expect(
+      await createScheduleTick({ store, status, start, now: () => NOW })(),
+    ).toMatchObject({ fired: 1 });
+    expect(status).not.toHaveBeenCalled();
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('counts a failed status lookup as active', async () => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockRejectedValue(new Error('unavailable'));
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+
+    expect(
+      await createScheduleTick({ store, status, start, now: () => NOW })(),
+    ).toMatchObject({ skipped: 1 });
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    5_000, 750,
+  ])('counts a hanging status lookup as active after %i ms', async (statusTimeoutMs) => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi.fn<ScheduleTickStatus>(
+      () => new Promise<never>(() => undefined),
+    );
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    const tick = createScheduleTick({
+      store,
+      status,
+      start,
+      audit,
+      now: () => NOW,
+      ...(statusTimeoutMs === 5_000 ? {} : { statusTimeoutMs }),
+    });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const pending = tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(statusTimeoutMs - 1);
+      expect(audit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ skipped: 1, fired: 0 });
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves an occurrence due when the pass budget cuts short its status lookup', async () => {
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi.fn<ScheduleTickStatus>(
+      () => new Promise<never>(() => undefined),
+    );
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockReturnValue({ admit: true });
+    const audit = vi.fn();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const tick = createScheduleTick({
+      store,
+      status,
+      start,
+      audit,
+      admit,
+      passBudgetMs: 250,
+      now: () => NOW,
+    });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const pending = tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await pending).toEqual({ ...IDLE_TALLY, due: 1 });
+      expect(loggedTypes(warn.mock.calls)).toContain(
+        'schedule-tick-pass-budget-spent',
+      );
+      expect(await store.getSchedule(schedule.id)).toMatchObject({
+        nextFireAt: scheduledFireAt,
+      });
+      expect(await store.listTriggers(schedule.id)).toHaveLength(1);
+      expect(audit).not.toHaveBeenCalled();
+      expect(admit).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+    }
+  });
+
+  it('holds one occurrence, skips further overlaps, and fires the held time once', async () => {
+    const schedule = workflowSchedule({ overlapPolicy: 'queue_one' });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    let at = NOW;
+    const tick = createScheduleTick({ store, status, start, now: () => at });
+
+    expect(await tick()).toEqual({ ...IDLE_TALLY, due: 1 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      heldFireAt: scheduledFireAt,
+      nextFireAt: successor,
+    });
+    expect(await store.listTriggers(schedule.id)).toHaveLength(1);
+
+    at = successor;
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      heldFireAt: scheduledFireAt,
+      nextFireAt: NOW + 120_000,
+    });
+    expect(await store.listTriggers(schedule.id)).toContainEqual(
+      expect.objectContaining({
+        scheduledFireAt: successor,
+        outcome: 'skipped',
+        metadata: expect.objectContaining({ reason: 'overlap' }),
+      }),
+    );
+
+    at += 1;
+    expect(await tick()).toEqual({ ...IDLE_TALLY, due: 1 });
+    expect(start).not.toHaveBeenCalled();
+
+    status.mockResolvedValue({ status: 'success' });
+    const results = await Promise.all([tick(), tick()]);
+    expect(results.map(({ fired }) => fired).sort()).toEqual([0, 1]);
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.getSchedule(schedule.id)).not.toHaveProperty(
+      'heldFireAt',
+    );
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW + 120_000,
+    });
+    expect(await store.listTriggers(schedule.id)).toContainEqual(
+      expect.objectContaining({
+        scheduledFireAt,
+        outcome: 'published',
+        metadata: expect.objectContaining({ heldFrom: scheduledFireAt }),
+      }),
+    );
+  });
+
+  it.each([
+    'allow',
+    'skip',
+    'queue_one',
+  ] satisfies ScheduleOverlapPolicy[])('claims the same due occurrence once under %s', async (overlapPolicy) => {
+    const schedule = workflowSchedule({ overlapPolicy });
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({ store, start, now: () => NOW });
+
+    const results = await Promise.all([tick(), tick()]);
+    expect(results.map(({ fired }) => fired).sort()).toEqual([0, 1]);
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { scheduledFireAt, outcome: 'published' },
+    ]);
+  });
+
+  it('rejects a stale due claim after a concurrent held claim starts', async () => {
+    const schedule = workflowSchedule({
+      overlapPolicy: 'queue_one',
+      heldFireAt: heldAt,
+      nextFireAt: NOW,
+    });
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    let dueAtHook!: () => void;
+    let releaseDue!: () => void;
+    const dueEntered = new Promise<void>((resolve) => {
+      dueAtHook = resolve;
+    });
+    const holdDue = new Promise<void>((resolve) => {
+      releaseDue = resolve;
+    });
+    const admit: ScheduleAdmissionHook = async (input) => {
+      if (input.schedule.scheduledFireAt === NOW) {
+        dueAtHook();
+        await holdDue;
+      }
+      return { admit: true };
+    };
+    const dueTick = createScheduleTick({ store, start, admit, now: () => NOW });
+    const heldTick = createScheduleTick({
+      store,
+      start,
+      admit,
+      now: () => NOW - 1,
+    });
+
+    const pendingDue = dueTick();
+    await dueEntered;
+    try {
+      expect(await heldTick()).toMatchObject({ fired: 1 });
+    } finally {
+      releaseDue();
+    }
+    expect(await pendingDue).toMatchObject({ fired: 0, lost: 1 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW,
+    });
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { scheduledFireAt: heldAt, outcome: 'published' },
+    ]);
+  });
+
+  it.each([
+    'refused',
+    'paused',
+    'unavailable',
+  ] as const)('clears an admission-%s held occurrence and leaves its successor armed', async (mode) => {
+    const schedule = workflowSchedule({
+      overlapPolicy: 'queue_one',
+      heldFireAt: heldAt,
+      nextFireAt: successor,
+    });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'success' });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const runCap = vi.fn(() => true);
+    const admit = vi.fn<ScheduleAdmissionHook>(() => {
+      if (mode === 'unavailable') throw new Error('unavailable');
+      return {
+        admit: false,
+        reason: 'policy:blocked',
+        pause: mode === 'paused',
+        retryAt: NOW + 30_000,
+      };
+    });
+    const tick = createScheduleTick({
+      store,
+      status,
+      start,
+      admit,
+      runCap,
+      now: () => NOW,
+    });
+
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(admit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        schedule: expect.objectContaining({ scheduledFireAt: heldAt }),
+      }),
+    );
+    expect(start).not.toHaveBeenCalled();
+    expect(runCap).not.toHaveBeenCalled();
+    const stored = await store.getSchedule(schedule.id);
+    expect(stored).not.toHaveProperty('heldFireAt');
+    expect(stored).toMatchObject({
+      nextFireAt: successor,
+      status: mode === 'paused' ? 'paused' : 'active',
+    });
+    const triggers = await store.listTriggers(schedule.id);
+    expect(triggers[0]).toMatchObject({
+      scheduledFireAt: heldAt,
+      outcome: 'skipped',
+      metadata: {
+        heldFrom: heldAt,
+        reason:
+          mode === 'unavailable'
+            ? 'admission-unavailable'
+            : 'admission-refused',
+      },
+    });
+    expect(triggers[0]?.metadata).not.toHaveProperty('retryAt');
+  });
+
+  it('claims and fails a held occurrence refused by target preflight', async () => {
+    const schedule = workflowSchedule({
+      overlapPolicy: 'queue_one',
+      heldFireAt: heldAt,
+      nextFireAt: successor,
+      target: { type: 'workflow', workflowId: 'unknown' },
+    });
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockReturnValue({ admit: true });
+
+    expect(
+      await createScheduleTick({ store, start, admit, now: () => NOW })(),
+    ).toMatchObject({ failed: 1, fired: 0 });
+    expect(await store.getSchedule(schedule.id)).not.toHaveProperty(
+      'heldFireAt',
+    );
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        scheduledFireAt: heldAt,
+        outcome: 'failed',
+        metadata: { heldFrom: heldAt, reason: 'unknown-target' },
+      },
+    ]);
+    expect(admit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('processes a due occurrence ahead of 50 held schedules', async () => {
+    const due = workflowSchedule({ id: 'due' });
+    const held = Array.from({ length: 50 }, (_, index) =>
+      workflowSchedule({
+        id: `held_${index}`,
+        overlapPolicy: 'queue_one',
+        heldFireAt: heldAt,
+        nextFireAt: successor,
+      }),
+    );
+    const store = await seededStore(...held, due);
+    for (const schedule of held)
+      await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+
+    expect(
+      await createScheduleTick({
+        store,
+        status,
+        start,
+        limit: 51,
+        now: () => NOW,
+      })(),
+    ).toEqual({ ...IDLE_TALLY, due: 51, fired: 1 });
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ scheduleId: due.id }),
+    );
+    expect(status).toHaveBeenCalledTimes(50);
+    expect(start.mock.invocationCallOrder[0]).toBeLessThan(
+      status.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it.each([
+    {
+      label: 'inherits skip',
+      row: workflowSchedule(),
+      useDefault: true,
+      fired: false,
+    },
+    {
+      label: 'stored allow overrides skip',
+      row: workflowSchedule({ overlapPolicy: 'allow' }),
+      useDefault: true,
+      fired: true,
+    },
+    {
+      label: 'no default allows overlap',
+      row: workflowSchedule(),
+      useDefault: false,
+      fired: true,
+    },
+    {
+      label: 'one-off ignores skip',
+      row: workflowSchedule({ at: scheduledFireAt, cron: '' }),
+      useDefault: true,
+      fired: true,
+    },
+    {
+      label: 'threaded target ignores skip',
+      row: threadedSchedule(),
+      useDefault: true,
+      fired: true,
+    },
+  ])('$label', async ({ row, useDefault, fired }) => {
+    const store = await seededStore(row);
+    await store.recordTrigger(previousDispatch(row.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const signalAgent = vi.fn(async () =>
+      createScheduleAgentDispatchReceipt('wake'),
+    );
+    const tick = createScheduleTick({
+      store,
+      status,
+      start,
+      signalAgent,
+      now: () => NOW,
+      ...(useDefault ? { defaultOverlapPolicy: 'skip' } : {}),
+    });
+
+    expect(await tick()).toMatchObject(
+      fired ? { fired: 1, skipped: 0 } : { fired: 0, skipped: 1 },
+    );
+    expect(status).toHaveBeenCalledTimes(fired ? 0 : 1);
+    expect(
+      row.target.type === 'agent' ? signalAgent : start,
+    ).toHaveBeenCalledTimes(fired ? 1 : 0);
+  });
+
+  it('checks a threadless agent run after its published trigger expires', async () => {
+    const database = sqliteUnitDatabase(openSqlite());
+    const store = new D1SchedulesStorage(database);
+    const schedule = {
+      ...threadlessSchedule(),
+      overlapPolicy: 'skip',
+    } as const;
+    await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const startAgent = vi.fn<NonNullable<ScheduleTickOptions['startAgent']>>(
+      async ({ runId }) => ({ runId }),
+    );
+    let at = NOW;
+    const tick = createScheduleTick({
+      store,
+      status,
+      startAgent,
+      start: vi.fn(),
+      now: () => at,
+    });
+    expect(await tick()).toMatchObject({ fired: 1 });
+    const first = startAgent.mock.calls[0]?.[0];
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'published',
+        metadata: {
+          dispatchRef: { target: 'agent', mode: 'start', runId: first?.runId },
+        },
+      },
+    ]);
+
+    at = successor;
+    expect(
+      await purgeExpiredScheduleTriggers(database, {
+        ttlMs: 30_000,
+        now: () => at,
+      }),
+    ).toBe(1);
+    expect(await store.listTriggers(schedule.id)).toEqual([]);
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(status).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        target: 'agent',
+        mode: 'start',
+        runId: first?.runId,
+        threadId: first?.topologyThreadId,
+      }),
+    );
+    expect(startAgent).toHaveBeenCalledOnce();
+
+    at += 60_000;
+    status.mockResolvedValue({ status: 'success' });
+    expect(await tick()).toMatchObject({ fired: 1 });
+    expect(startAgent).toHaveBeenCalledTimes(2);
+  });
+
+  it('audits an unsupported overlap store and leaves the fire due', async () => {
+    const store = new FakeStore();
+    const schedule = workflowSchedule({ overlapPolicy: 'skip' });
+    store.seed(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+
+    expect(
+      await createScheduleTick({ store, start, audit, now: () => NOW })(),
+    ).toMatchObject({ skipped: 1 });
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: 'skipped',
+        reason: 'overlap-unsupported',
+      }),
+    );
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: scheduledFireAt,
+    });
     expect(start).not.toHaveBeenCalled();
   });
 });
