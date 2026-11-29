@@ -2393,27 +2393,48 @@ describe('createScheduleTick', () => {
   });
 
   it.each([
-    {
-      label: 'a run-capped fire whose trigger write fails',
-      schedule: workflowSchedule(),
-      capped: true,
-      auditFails: false,
-      overrides: (store: FakeStore): Partial<ScheduleTickStore> => ({
+    ['the run cap throws', 'run-cap-error'],
+    ['the capped skip write throws', 'post-claim-error'],
+  ])('settles the claim once when %s', async (_scenario, reason) => {
+    const store = new FakeStore();
+    const schedule = workflowSchedule();
+    store.seed(schedule);
+    const start = vi.fn();
+    const audit = vi.fn<NonNullable<ScheduleTickOptions['audit']>>();
+    const tick = createScheduleTick({
+      store: forwardingStore(store, {
         recordTrigger: async (trigger) => {
-          if (trigger.outcome === 'skipped') {
-            throw new Error('D1 write failed');
-          }
+          if (trigger.outcome === 'skipped')
+            throw new Error('skip write failed');
           await store.recordTrigger(trigger);
         },
       }),
-      tally: { deferred: 1 },
-      triggers: [
-        expect.objectContaining({
-          outcome: 'deferred',
-          metadata: expect.objectContaining({ reason: 'dispatch-preparing' }),
-        }),
-      ],
-    },
+      start,
+      audit,
+      runCap: async () => {
+        if (reason === 'run-cap-error') throw new Error('run cap unavailable');
+        return false;
+      },
+      now: () => NOW,
+    });
+
+    expect(await tick()).toEqual({ ...IDLE_TALLY, due: 1, failed: 1 });
+    expect(await tick()).toEqual(IDLE_TALLY);
+    expect(store.triggers).toMatchObject([
+      { outcome: 'failed', metadata: { reason } },
+    ]);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: 'schedule.fire',
+        scheduleId: schedule.id,
+        outcome: 'failed',
+        reason,
+      }),
+    );
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([
     {
       label: 'a run-capped fire whose audit fails',
       schedule: workflowSchedule(),
@@ -2463,7 +2484,7 @@ describe('createScheduleTick', () => {
     // #when the tick runs
     try {
       const result = await createScheduleTick({
-        store: forwardingStore(store, overrides(store)),
+        store: forwardingStore(store, overrides()),
         start: vi.fn(),
         ...(capped ? { runCap: () => false } : {}),
         ...(auditFails
@@ -3053,8 +3074,10 @@ describe('createScheduleTick', () => {
     // failed outcome (which would slander a run that actually ran)
     expect(start).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ fired: 0, deferred: 1, failed: 0 });
-    expect(events.some((e) => e.reason === 'start-error')).toBe(false);
-    expect(events.some((e) => e.outcome === 'failed')).toBe(false);
+    expect(store.triggers).toMatchObject([
+      { outcome: 'deferred', metadata: { dispatchState: 'prepared' } },
+    ]);
+    expect(events).toEqual([]);
   });
 
   it('counts a threaded fire whose receipt cannot be recorded as still deferred', async () => {
@@ -3104,6 +3127,34 @@ describe('createScheduleTick', () => {
     }
   });
 
+  it('settles the claim once when the claim write commits and then throws', async () => {
+    const schedule = workflowSchedule();
+    const store = await seededStore(schedule);
+    const claimScheduleFire = store.claimScheduleFire.bind(store);
+    vi.spyOn(store, 'claimScheduleFire').mockImplementation(async (claim) => {
+      await claimScheduleFire(claim);
+      throw new Error('claim response lost');
+    });
+    const start = vi.fn();
+    const audit = vi.fn<NonNullable<ScheduleTickOptions['audit']>>();
+    const tick = createScheduleTick({ store, start, audit, now: () => NOW });
+
+    expect(await tick()).toEqual({ ...IDLE_TALLY, due: 1, failed: 1 });
+    expect(await tick()).toEqual(IDLE_TALLY);
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { outcome: 'failed', metadata: { reason: 'post-claim-error' } },
+    ]);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: 'schedule.fire',
+        scheduleId: schedule.id,
+        outcome: 'failed',
+        reason: 'post-claim-error',
+      }),
+    );
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it('an unexpected fireOne throw is contained per-schedule (the pass still finishes)', async () => {
     // #given two due schedules; the CAS claim throws for the FIRST fire only (a
     // throw OUTSIDE fireOne's inner start-error catch, so it hits the loop's
@@ -3130,7 +3181,7 @@ describe('createScheduleTick', () => {
 
     // #then both due schedules were CONSIDERED; the first threw at claim time and
     // was contained; the second still fired + recorded a trigger (isolation)
-    expect(result.due).toBe(2);
+    expect(result).toEqual({ ...IDLE_TALLY, due: 2, failed: 1, fired: 1 });
     expect(start).toHaveBeenCalledTimes(1);
     expect(store.triggers).toHaveLength(1);
     expect(store.triggers[0]?.outcome).toBe('published');
