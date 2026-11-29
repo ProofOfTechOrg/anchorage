@@ -276,7 +276,9 @@ Read the approved object at `result.object` on a successful run. The workflow sk
 
 If an executing leg stops before the success snapshot is written, the run object's alarm settles it as failed with `INTERRUPTED` and no stored object. An allowed `agent.output.object` audit event with digests may already exist. To retry, start a new run.
 
-Upgrade Breakwater and Flowsafe together before registering this workflow. Older Breakwater releases lack the structured-output option, and older Flowsafe agent hosts refuse protocol version 2. This workflow has no suspension to resume during a downgrade. Its terminal runs remain readable as ordinary workflow runs.
+Upgrade Breakwater and Flowsafe together before registering this workflow. Older Breakwater releases lack the structured-output option, and older Flowsafe agent hosts refuse protocol version 2.
+
+Stop starting this workflow and let active runs finish before downgrading Flowsafe to a version that lacks `createGuardedObjectWorkflow()`. That version cannot register the workflow, so reads fail with an unknown workflow error even for finished runs. The same lookup prevents the alarm from settling a run interrupted by the downgrade. Its stored status stays `running` after the alarm drops the leg marker.
 
 ## Create and protect memory identities
 

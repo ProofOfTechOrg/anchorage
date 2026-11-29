@@ -15,7 +15,12 @@ const STEP_ID = 'generate-guarded-object';
 const inputSchema = z.strictObject({ messages: z.json() });
 const outputSchema = z.object({ object: z.unknown() });
 
-/** Build a run-object workflow that persists a policy-approved object on success. */
+/**
+ * Build a run-object workflow that persists a policy-approved object on success.
+ * As with durable agent runs, the run row stores caller-supplied messages before
+ * Breakwater evaluates its input policies. Refused input stays in the run row
+ * until retention removes it.
+ */
 export function createGuardedObjectWorkflow<T>({
   workflowId,
   agentId,
