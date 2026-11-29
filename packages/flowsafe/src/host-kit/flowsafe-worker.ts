@@ -2088,8 +2088,8 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
             executionFence: executionFenceForEnv(env),
           },
           resolveRunRequester: resolveRunRequester
-            ? (context, request, target) =>
-                resolveRunRequester(context, env, request, target)
+            ? (resolveContext, request, target) =>
+                resolveRunRequester(resolveContext, env, request, target)
             : undefined,
           runRequesterRoles: config.runRequesterRoles,
           beforeStart: beforeStart
