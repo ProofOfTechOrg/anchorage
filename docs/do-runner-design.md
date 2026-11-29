@@ -261,7 +261,7 @@ The child inherits the parent's registered owner and the root's stored `runReque
 
 #### Await child outcomes
 
-Pass the payload from `awaitChildren()` to the step's `suspend()` function. Use the same keys you passed to `start()`. The wait accepts 1 to 16 keys and follows the [suspension deadline limits](#per-suspension-deadlines). A child that finished before the step suspended can satisfy the wait immediately.
+Pass the payload from `awaitChildren()` to a top-level step's `suspend()` function. Use the same keys you passed to `start()`. The wait accepts 1 to 16 keys and follows the [suspension deadline limits](#per-suspension-deadlines). Flowsafe fails the run with `INVALID_CHILD_AWAIT` if the step submits a malformed descriptor or an await that cannot arm a deadline, including inside a nested workflow.
 
 ```typescript
 if (!resumeData) {
@@ -272,11 +272,17 @@ if (!resumeData) {
 }
 ```
 
-Use `all` to wait for every named child or `any` to wait for the first terminal outcome. A failed child also counts as terminal. The resumed step receives `flowsafe.children` with `mode` and an `outcomes` map keyed by child key. On expiry, resume data also includes `flowsafe.suspensionTimeout` and the map contains the outcomes available at that time.
+Use `all` to wait for every named child to finish, or `any` to wait for the next undelivered outcome. Both modes require at least one undelivered outcome for an early resume. A failed child counts as terminal. A child that finished before the step suspended can satisfy the wait immediately if Flowsafe has yet to deliver its outcome.
 
-An outcome whose result exceeds 16 KiB in JSON includes `resultOmitted: 'too-large'` and `resultBytes`. Flowsafe truncates error messages longer than 4,096 UTF-16 code units in the outcome. Call `childRuns().result(key)` from the resumed step to read the full result or error. If the step declares suspend and resume schemas, let them preserve the Flowsafe payload and envelopes.
+The resumed step receives `flowsafe.children` with `mode` and a cumulative `outcomes` map keyed by child key. To process children as they finish, use `any`, handle keys you have yet to process, and await the same keys again while children remain outstanding. A timeout resume also includes `flowsafe.suspensionTimeout` and carries the outcomes recorded when Flowsafe evaluates the wait.
 
-Custom approval bridges must skip steps marked `children` in `RunSummary.suspensionKinds`. A custom child topology can implement `notifyChildSettled` to wake the parent as soon as the child finishes. Flowsafe also checks the ledger when the parent suspends and when its alarm fires. Before downgrading, let these waits finish or expire, or terminate the waiting runs.
+An outcome whose result exceeds 16 KiB in JSON includes `resultOmitted: 'too-large'`. A result nested more than 256 levels includes `resultOmitted: 'too-deep'`. Both omissions carry the JSON size in `resultBytes`. Flowsafe truncates error messages at a code-point boundary within 4,096 UTF-16 code units. Call `childRuns().result(key)` from the resumed step to read the full result or error.
+
+If the step declares suspend and resume schemas, let them preserve the Flowsafe payload and envelopes. If the resume schema rejects a child resume, Flowsafe fails the run with `CHILD_AWAIT_RESUME_FAILED`. Other resume failures back off within the suspension's attempt budget. A deployment fence that stays closed through the final attempt leaves the run suspended for an authorized resume or termination.
+
+Custom approval bridges must skip steps marked `children` in `RunSummary.suspensionKinds`. As with timer and question waits, an authorized public `/resume` or a decision on an approval filed for the wait can end it without child outcomes.
+
+A custom child topology can implement `notifyChildSettled` to wake the parent as soon as the child finishes. Flowsafe also checks the ledger when the parent suspends and when the await deadline alarm fires. Without a settlement wake, a child that finishes during the wait can go undelivered until that deadline. Before downgrading, let these waits finish or expire, or terminate the waiting runs.
 
 ## Durable state
 
@@ -624,7 +630,9 @@ interface RunSummary {
       | 'TIMED_OUT'
       | 'INTERRUPTED'
       | 'RUN_STATE_NOT_STORABLE'
-      | 'QUESTION_RESUME_FAILED';
+      | 'QUESTION_RESUME_FAILED'
+      | 'INVALID_CHILD_AWAIT'
+      | 'CHILD_AWAIT_RESUME_FAILED';
     message: string;
   };
   deadlineAt?: number;

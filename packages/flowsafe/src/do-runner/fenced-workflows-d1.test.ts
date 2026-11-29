@@ -3588,6 +3588,14 @@ describe('settled-row guard on unscoped persistence', () => {
       lifecycle: { version: 1, revision: 3, questionResumeFailedAt: 100 },
       changes: [{ questionResumeFailedAt: 101 }],
     },
+    invalidChildAwaitAt: {
+      lifecycle: { version: 1, revision: 3, invalidChildAwaitAt: 100 },
+      changes: [{ invalidChildAwaitAt: 101 }],
+    },
+    childAwaitResumeFailedAt: {
+      lifecycle: { version: 1, revision: 3, childAwaitResumeFailedAt: 100 },
+      changes: [{ childAwaitResumeFailedAt: 101 }],
+    },
   };
 
   function snapshot(
@@ -4844,6 +4852,8 @@ describe('run lifecycle patch', () => {
     startOutcomeUnknownAt: { startOutcomeUnknownAt: 100 },
     stateNotStorableAt: { stateNotStorableAt: 100 },
     questionResumeFailedAt: { questionResumeFailedAt: 100 },
+    invalidChildAwaitAt: { invalidChildAwaitAt: 100 },
+    childAwaitResumeFailedAt: { childAwaitResumeFailedAt: 100 },
   } as const satisfies Record<
     (typeof RUN_SETTLING_MARKERS)[number],
     Record<string, unknown>

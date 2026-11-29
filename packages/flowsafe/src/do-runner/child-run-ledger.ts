@@ -6,6 +6,7 @@ import type {
   ChildRunRefusalCode,
   ChildRunTerminalStatus,
 } from './child-runs.js';
+import { exceedsRunInputDepth } from './run-input-depth.js';
 import type { RunTerminalErrorEnvelope } from './run-lifecycle.js';
 import type { RunStatus } from './run-terminal-state.js';
 import {
@@ -91,6 +92,13 @@ const MAX_CHILD_RESULT_BYTES = 16_384;
 const MAX_CHILD_ERROR_MESSAGE_LENGTH = 4_096;
 const encoder = new TextEncoder();
 
+function boundedErrorMessage(message: string): string {
+  if (message.length <= MAX_CHILD_ERROR_MESSAGE_LENGTH) return message;
+  const end = MAX_CHILD_ERROR_MESSAGE_LENGTH - 1;
+  const last = message.charCodeAt(end - 1);
+  return `${message.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end)}…`;
+}
+
 function entryFromRow(row: ChildRunLedgerRow): ChildRunLedgerEntry {
   return {
     parentWorkflowId: row.parent_workflow_id,
@@ -126,7 +134,18 @@ function ledgerOutcome(row: ChildRunLedgerRow): {
   if (row.state === 'starting' || row.state === 'indeterminate')
     return { dispatchDigest: value.dispatchDigest };
   if (row.state === 'refused') return { refusalCode: value.refusalCode };
-  return { outcome: value };
+  const outcome: ChildRunOutcome = value;
+  if ('result' in outcome && exceedsRunInputDepth(outcome.result)) {
+    const { result, ...rest } = outcome;
+    return {
+      outcome: {
+        ...rest,
+        resultOmitted: 'too-deep',
+        resultBytes: encoder.encode(JSON.stringify(result)).length,
+      },
+    };
+  }
+  return { outcome };
 }
 
 const PARENT_MATCH = 'parent_workflow_id = ? AND parent_run_id = ?';
@@ -324,25 +343,27 @@ export class ChildRunLedger {
     const { result, error, errorEnvelope } = summary;
     const errorDetails =
       errorEnvelope ?? (error === undefined ? undefined : { message: error });
-    const envelope =
-      errorDetails &&
-      errorDetails.message.length > MAX_CHILD_ERROR_MESSAGE_LENGTH
-        ? {
-            ...errorDetails,
-            message: `${errorDetails.message.slice(0, MAX_CHILD_ERROR_MESSAGE_LENGTH - 1)}…`,
-          }
-        : errorDetails;
+    const envelope = errorDetails && {
+      ...errorDetails,
+      message: boundedErrorMessage(errorDetails.message),
+    };
     const resultJson = JSON.stringify(result);
     const resultBytes =
       resultJson === undefined ? 0 : encoder.encode(resultJson).length;
+    const parsedResult: unknown =
+      resultJson === undefined || resultBytes > MAX_CHILD_RESULT_BYTES
+        ? undefined
+        : JSON.parse(resultJson);
     const outcome: ChildRunOutcome = {
       status,
       ...(envelope === undefined ? {} : { errorEnvelope: envelope }),
       ...(resultBytes > MAX_CHILD_RESULT_BYTES
         ? { resultOmitted: 'too-large', resultBytes }
-        : resultJson === undefined
-          ? {}
-          : { result: JSON.parse(resultJson) }),
+        : exceedsRunInputDepth(parsedResult)
+          ? { resultOmitted: 'too-deep', resultBytes }
+          : parsedResult === undefined
+            ? {}
+            : { result: parsedResult }),
     };
     return this.#update(
       childRunId,
@@ -352,13 +373,20 @@ export class ChildRunLedger {
     );
   }
 
-  markDelivered(childRunId: string, now = Date.now()): Promise<boolean> {
-    return this.#update(
-      childRunId,
-      'delivered_at = ?',
-      [now],
-      "state = 'terminal' AND delivered_at IS NULL",
-    );
+  async markDelivered(
+    childRunIds: readonly string[],
+    now = Date.now(),
+  ): Promise<void> {
+    if (childRunIds.length === 0) return;
+    await this.initialize();
+    await this.#db
+      .prepare(
+        `UPDATE ${CHILD_RUNS_TABLE} SET delivered_at = ?
+         WHERE child_run_id IN (${childRunIds.map(() => '?').join(', ')})
+           AND state = 'terminal' AND delivered_at IS NULL`,
+      )
+      .bind(now, ...childRunIds)
+      .run();
   }
 
   async #update(

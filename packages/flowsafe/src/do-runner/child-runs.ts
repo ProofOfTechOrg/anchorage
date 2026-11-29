@@ -69,7 +69,7 @@ export type ChildRunOutcome = {
   errorEnvelope?: { code?: RunTerminalErrorEnvelope['code']; message: string };
 } & (
   | { result?: unknown }
-  | { resultOmitted: 'too-large'; resultBytes: number }
+  | { resultOmitted: 'too-large' | 'too-deep'; resultBytes: number }
 );
 
 export type ChildrenResumeData = {

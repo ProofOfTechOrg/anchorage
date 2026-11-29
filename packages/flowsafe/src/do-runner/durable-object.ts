@@ -130,6 +130,7 @@ import {
 import {
   type AuthoritativeStartState,
   assertRunInputDepth,
+  ChildAwaitResumeSchemaError,
   type ChildRunParent,
   currentWorkflowLeg,
   type InterruptedRunSettlement,
@@ -163,6 +164,7 @@ import {
 } from './start-reservation-contract.js';
 import {
   dueSuspensionDeadline,
+  hasInvalidChildAwait,
   isReadableRunSummary,
   isSuspensionDeadlineDue,
   MAX_SUSPENSION_DEADLINE_ATTEMPTS,
@@ -968,26 +970,38 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     summary: RunSummary,
   ): Promise<void> {
     if (!summary.parentRunId || !isTerminalRunStatus(summary.status)) return;
-    const entry = await this.#childRunLedger().getByRunId(summary.runId);
-    if (!entry || entry.state === 'terminal' || entry.state === 'refused')
-      return;
-    const runtime = this.#ensureRuntime();
-    const selected = await runtime.authoritativeStartState(
-      workflowId,
-      summary.runId,
-    );
-    if (selected?.kind !== 'result')
-      throw new RunStateUnreadableError(workflowId, summary.runId);
-    const lifecycle = lifecycleFromRequestContext(
-      selected.snapshot.requestContext,
-    );
-    if (
-      lifecycle?.transitionIntent ||
-      (lifecycle?.terminal && !terminalCleanupFor(lifecycle)?.cleanupCompleted)
-    )
-      return;
-    await this.#stageParentNotice(workflowId, summary.runId);
-    await this.#settleChildOutcome(entry, selected);
+    try {
+      const entry = await this.#childRunLedger().getByRunId(summary.runId);
+      if (!entry || entry.state === 'terminal' || entry.state === 'refused')
+        return;
+      const selected = await this.#ensureRuntime().authoritativeStartState(
+        workflowId,
+        summary.runId,
+      );
+      if (selected?.kind !== 'result')
+        throw new RunStateUnreadableError(workflowId, summary.runId);
+      const lifecycle = lifecycleFromRequestContext(
+        selected.snapshot.requestContext,
+      );
+      if (
+        lifecycle?.transitionIntent ||
+        (lifecycle?.terminal &&
+          !terminalCleanupFor(lifecycle)?.cleanupCompleted)
+      )
+        return;
+      await this.#stageParentNotice(workflowId, summary.runId);
+      await this.#settleChildOutcome(entry, selected);
+    } catch (error) {
+      console.error('child outcome recording failed', error);
+      // Managed terminal cleanup stages its own notice before completion.
+      if (summary.status === 'cancelled' || summary.status === 'timed_out')
+        return;
+      try {
+        await this.#stageParentNotice(workflowId, summary.runId);
+      } catch (noticeError) {
+        console.error('child outcome recovery could not be armed', noticeError);
+      }
+    }
   }
 
   async #settleChildOutcome(
@@ -1116,15 +1130,21 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       NonNullable<ChildRunLedgerEntry['outcome']>
     >();
     let finishedOnTime = 0;
+    let newlyFinishedOnTime = false;
     for (const row of rows) {
       if (!row.outcome) continue;
-      childRunIds.push(row.childRunId);
+      const undelivered = row.deliveredAt === undefined;
+      if (undelivered) childRunIds.push(row.childRunId);
       outcomes.set(row.childKey, row.outcome);
-      if (row.updatedAt <= entry.deadlineAt) finishedOnTime++;
+      if (row.updatedAt <= entry.deadlineAt) {
+        finishedOnTime++;
+        if (undelivered) newlyFinishedOnTime = true;
+      }
     }
     return {
       ready:
-        mode === 'all' ? finishedOnTime === keys.length : finishedOnTime > 0,
+        newlyFinishedOnTime &&
+        (mode === 'any' || finishedOnTime === keys.length),
       childRunIds,
       resumeData: {
         [CHILDREN_RESUME_KEY]: { mode, outcomes: Object.fromEntries(outcomes) },
@@ -1164,26 +1184,118 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
               : {}),
         }),
       armed,
+      false,
     );
     if (this.#suspensionFenceMatches(next, entry))
       throw new Error('child await resume outcome is unresolved');
     try {
-      const ledger = this.#childRunLedger();
-      await Promise.all(
-        delivery.childRunIds.map((id) => ledger.markDelivered(id)),
-      );
+      await this.#childRunLedger().markDelivered(delivery.childRunIds);
+      if (hasChildAwait(next)) this.#queueChildAwait(workflowId, runId);
     } catch (error) {
       console.error('child await delivery bookkeeping failed', error);
     }
     return next;
   }
 
+  async #attemptChildAwait(
+    runtime: RunnerRuntime,
+    summary: RunSummary,
+    stored: SuspensionDeadlineRecord,
+    entry: SuspensionDeadlineEntry,
+    armed: boolean,
+    now: number,
+  ): Promise<RunSummary | null | undefined> {
+    const { workflowId, runId } = stored;
+    const attempts = (entry.attempts ?? 0) + 1;
+    const exhausted = attempts >= MAX_SUSPENSION_DEADLINE_ATTEMPTS;
+    let settling = entry.childRetry === 'settle';
+    let failure: unknown;
+    if (!settling) {
+      try {
+        const delivery = await this.#readChildAwait(workflowId, summary, entry);
+        if (!delivery) return undefined;
+        if (!delivery.ready && now < entry.deadlineAt) {
+          if (entry.childRetry === undefined) return undefined;
+          await this.#writeSuspensionDeadlines(workflowId, runId, stored, [
+            ...entriesWithoutStep(stored.entries, entry.step),
+            { ...entry, nextAttemptAt: entry.deadlineAt },
+          ]);
+          return null;
+        }
+        await runtime.assertExistingRunAllowed(workflowId, runId);
+        return await this.#resumeChildAwait(
+          runtime,
+          workflowId,
+          summary,
+          entry,
+          delivery,
+          armed,
+          delivery.ready ? undefined : suspensionTimeoutResumeData(entry, now),
+        );
+      } catch (error) {
+        failure = error;
+        settling =
+          error instanceof ChildAwaitResumeSchemaError ||
+          (exhausted && !isExecutionFenceRefusal(error));
+      }
+    }
+    if (settling) {
+      try {
+        const failed = await runtime.failChildAwaitResume(
+          workflowId,
+          runId,
+          entry,
+        );
+        if (failed) {
+          try {
+            await this.#reconcileQuestions(workflowId, failed);
+          } catch (error) {
+            console.error(
+              'child await failure question reconciliation failed',
+              error,
+            );
+          }
+          await this.#recordChildOutcome(workflowId, failed);
+          await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
+        }
+        return failed ?? (await runtime.authoritativeStatus(workflowId, runId));
+      } catch (error) {
+        failure = error;
+      }
+    }
+    console.error(
+      exhausted
+        ? 'child await retry budget exhausted'
+        : 'child await resume will retry',
+      { workflowId, runId, step: entry.step, attempts, error: failure },
+    );
+    const retryAt =
+      Date.now() + SUSPENSION_DEADLINE_RETRY_MS * 2 ** (attempts - 1);
+    await this.#writeSuspensionDeadlines(workflowId, runId, stored, [
+      ...entriesWithoutStep(stored.entries, entry.step),
+      exhausted
+        ? tombstoned(entry)
+        : {
+            ...entry,
+            attempts,
+            childRetry: settling ? 'settle' : 'resume',
+            // Keep one attempt for the deadline after pre-deadline failures.
+            nextAttemptAt:
+              !settling && attempts === MAX_SUSPENSION_DEADLINE_ATTEMPTS - 1
+                ? Math.max(retryAt, entry.deadlineAt)
+                : retryAt,
+          },
+    ]);
+    return null;
+  }
+
   async #resumeReadyChildAwait(
     workflowId: string,
     runId: string,
     armed: boolean,
+    stored?: SuspensionDeadlineRecord | null,
   ): Promise<
-    { summary: RunSummary; ended: SuspensionDeadlineEntry } | undefined
+    { summary: RunSummary; ended: SuspensionDeadlineEntry } | null | undefined
   > {
     const runtime = this.#ensureRuntime();
     const selected = await runtime.authoritativeStartState(workflowId, runId, {
@@ -1196,19 +1308,32 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     )
       return undefined;
     const { summary } = selected;
-    for (const entry of suspensionDeadlinesOf(summary).entries) {
-      if (entry.deadlineAt <= Date.now()) continue;
-      const delivery = await this.#readChildAwait(workflowId, summary, entry);
-      if (!delivery?.ready) continue;
-      const next = await this.#resumeChildAwait(
+    if (hasInvalidChildAwait(summary)) return undefined;
+    const previous =
+      stored === undefined
+        ? await this.#readSuspensionDeadlines()
+        : (stored ?? undefined);
+    const record: SuspensionDeadlineRecord = {
+      version: 1,
+      workflowId,
+      runId,
+      entries: mergeSuspensionDeadlines(
+        ownSuspensionDeadlines(previous, workflowId, runId),
+        suspensionDeadlinesOf(summary).entries,
+      ),
+    };
+    for (const entry of record.entries) {
+      const now = Date.now();
+      if (entry.deadlineAt <= now || entry.attempts !== undefined) continue;
+      const next = await this.#attemptChildAwait(
         runtime,
-        workflowId,
         summary,
+        record,
         entry,
-        delivery,
         armed,
+        now,
       );
-      return { summary: next, ended: entry };
+      if (next !== undefined) return next && { summary: next, ended: entry };
     }
     return undefined;
   }
@@ -1248,7 +1373,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   async #publishChildAwaitResume(
     workflowId: string,
     summary: RunSummary,
-    ended: SuspensionDeadlineEntry,
+    ended?: SuspensionDeadlineEntry,
   ): Promise<void> {
     try {
       this.#broadcastRunSummary(summary);
@@ -1261,6 +1386,24 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       summary,
       ended,
     );
+  }
+
+  async #rejectInvalidChildAwait(
+    workflowId: string,
+    summary: RunSummary,
+  ): Promise<RunSummary> {
+    if (!hasInvalidChildAwait(summary)) return summary;
+    const failed = await this.#ensureRuntime().failInvalidChildAwait(
+      workflowId,
+      summary.runId,
+      hasInvalidChildAwait,
+    );
+    if (failed)
+      await this.#settleClosedRunInvocationsBestEffort(
+        workflowId,
+        summary.runId,
+      );
+    return failed ?? summary;
   }
 
   async #childStartEntry(
@@ -3145,44 +3288,63 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       await this.#reconcileApprovalsBestEffort(workflowId, runId, summary);
       return;
     }
-    const children = await this.#readChildAwait(workflowId, summary, entry);
-    const next = children
-      ? await this.#resumeChildAwait(
-          runtime,
-          workflowId,
-          summary,
-          entry,
-          children,
-          true,
-          children.ready ? undefined : suspensionTimeoutResumeData(entry, now),
-        )
-      : await this.#withLeg(
+    if (hasInvalidChildAwait(summary)) {
+      const failed = await this.#rejectInvalidChildAwait(workflowId, summary);
+      await this.#recordChildOutcome(workflowId, failed);
+      await this.#reconcileSuspensionDeadlinesBestEffort(
+        workflowId,
+        runId,
+        failed,
+      );
+      await this.#publishChildAwaitResume(workflowId, failed, entry);
+      return;
+    }
+    if (childAwaitForStep(summary, entry.step)) {
+      const resumed = await this.#attemptChildAwait(
+        runtime,
+        summary,
+        stored,
+        entry,
+        true,
+        now,
+      );
+      if (resumed) {
+        await this.#reconcileSuspensionDeadlinesBestEffort(
           workflowId,
           runId,
-          'deadline',
-          () =>
-            runtime.resume(workflowId, runId, {
-              step: [entry.step],
-              resumeData: suspensionTimeoutResumeData(entry, now),
-              // A timeout is no principal's action, so the run keeps its recorded
-              // requester and the next gate is filed against them: the runtime
-              // inherits a complete pair. Legacy provenance without a kind takes
-              // the approval bridge's legacy default, which the runtime will not
-              // infer, and a run without a requester resumes under the reserved id.
-              ...(summary.requestedBy === undefined
-                ? {
-                    requestedBy: SUSPENSION_DEADLINE_PRINCIPAL_ID,
-                    requestedByKind: 'system' as const,
-                  }
-                : summary.requestedByKind === undefined
-                  ? {
-                      requestedBy: summary.requestedBy,
-                      requestedByKind: 'human' as const,
-                    }
-                  : {}),
-            }),
-          true,
+          resumed,
         );
+        await this.#publishChildAwaitResume(workflowId, resumed, entry);
+      }
+      return;
+    }
+    const next = await this.#withLeg(
+      workflowId,
+      runId,
+      'deadline',
+      () =>
+        runtime.resume(workflowId, runId, {
+          step: [entry.step],
+          resumeData: suspensionTimeoutResumeData(entry, now),
+          // A timeout is no principal's action, so the run keeps its recorded
+          // requester and the next gate is filed against them: the runtime
+          // inherits a complete pair. Legacy provenance without a kind takes
+          // the approval bridge's legacy default, which the runtime will not
+          // infer, and a run without a requester resumes under the reserved id.
+          ...(summary.requestedBy === undefined
+            ? {
+                requestedBy: SUSPENSION_DEADLINE_PRINCIPAL_ID,
+                requestedByKind: 'system' as const,
+              }
+            : summary.requestedByKind === undefined
+              ? {
+                  requestedBy: summary.requestedBy,
+                  requestedByKind: 'human' as const,
+                }
+              : {}),
+        }),
+      true,
+    );
     // EVERYTHING after this point is best effort, because the resume has
     // already run the step: charging a bookkeeping failure to the retry ledger
     // would record a failed resume that in fact succeeded, and could resume the
@@ -3293,16 +3455,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       return;
     }
+    const checked = await this.#rejectInvalidChildAwait(workflowId, summary);
     const recovered = await this.#recoverQuestionResumes(
       runtime,
       workflowId,
-      summary,
+      checked,
       true,
     );
     await this.#recordChildOutcome(workflowId, recovered);
     const resumed = hasChildAwait(recovered)
-      ? await this.#resumeReadyChildAwait(workflowId, runId, true)
+      ? await this.#resumeReadyChildAwait(
+          workflowId,
+          runId,
+          true,
+          stored ?? null,
+        )
       : undefined;
+    if (resumed === null) return;
     await this.#reconcileSuspensionDeadlines(
       workflowId,
       runId,
@@ -3315,6 +3484,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         resumed.summary,
         resumed.ended,
       );
+    else if (checked !== summary)
+      await this.#publishChildAwaitResume(workflowId, checked);
   }
 
   /**
@@ -3681,6 +3852,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     trigger: RunLegTrigger,
     body: () => Promise<RunSummary>,
     armed: boolean,
+    queueChildAwait = true,
   ): Promise<RunSummary> {
     const runtime = this.#ensureRuntime();
     const frame: RunLegFrame = {
@@ -3688,19 +3860,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       startedAt: Date.now(),
     };
     this.#legs.add(frame);
-    const clearIfDurable = async (summary: RunSummary | null) => {
+    const clearIfDurable = async (
+      summary: RunSummary | null,
+      completed: boolean,
+    ) => {
       try {
         if (summary && isDurableRunStatus(summary.status)) {
           const current =
             currentQuestions(workflowId, summary).length > 0
               ? await runtime.authoritativeStatus(workflowId, runId)
               : summary;
-          if (!current) return;
+          if (!current || (!completed && hasInvalidChildAwait(current))) return;
           await this.#reconcileQuestions(workflowId, current);
           if (trigger !== 'start')
             await this.#recordChildOutcome(workflowId, current);
-          if (hasChildAwait(current)) this.#queueChildAwait(workflowId, runId);
           await this.#clearLegMarker(frame.token);
+          if (completed && queueChildAwait && hasChildAwait(current))
+            this.#queueChildAwait(workflowId, runId);
         }
       } catch (error) {
         console.error('run leg finalization failed', error);
@@ -3731,6 +3907,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           },
           body,
         );
+        summary = await this.#rejectInvalidChildAwait(workflowId, summary);
       } catch (error) {
         let current: RunSummary | null = null;
         try {
@@ -3738,10 +3915,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         } catch {
           // Unreadable: the marker stays for the next wake.
         }
-        await clearIfDurable(current);
+        await clearIfDurable(current, false);
         throw error;
       }
-      await clearIfDurable(summary);
+      await clearIfDurable(summary, true);
       return summary;
     } finally {
       this.#legs.delete(frame);

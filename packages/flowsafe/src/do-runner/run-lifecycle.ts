@@ -96,6 +96,8 @@ const RUN_TERMINAL_ERROR_CODES = [
   'INTERRUPTED',
   'RUN_STATE_NOT_STORABLE',
   'QUESTION_RESUME_FAILED',
+  'INVALID_CHILD_AWAIT',
+  'CHILD_AWAIT_RESUME_FAILED',
 ] as const;
 
 export interface RunTerminalErrorEnvelope {
@@ -215,6 +217,8 @@ export interface RunLifecycleState {
    */
   stateNotStorableAt?: number;
   questionResumeFailedAt?: number;
+  invalidChildAwaitAt?: number;
+  childAwaitResumeFailedAt?: number;
   economicOperations?: RunEconomicOperation[];
   scheduleDispatch?: RunScheduleDispatch;
   pause?: {
@@ -256,6 +260,8 @@ export const RUN_SETTLING_MARKERS = [
   'startOutcomeUnknownAt',
   'stateNotStorableAt',
   'questionResumeFailedAt',
+  'invalidChildAwaitAt',
+  'childAwaitResumeFailedAt',
 ] as const satisfies readonly (keyof RunLifecycleState)[];
 
 type SettlingTimeMarker = Exclude<
@@ -292,6 +298,21 @@ export const RUN_FAILURE_MARKERS = {
     envelope: {
       code: 'QUESTION_RESUME_FAILED',
       message: 'The question could not resume after repeated attempts.',
+    },
+  },
+  invalidChildAwaitAt: {
+    errorName: 'InvalidChildAwaitError',
+    envelope: {
+      code: 'INVALID_CHILD_AWAIT',
+      message:
+        'A children wait requires a valid descriptor and an armable top-level suspension.',
+    },
+  },
+  childAwaitResumeFailedAt: {
+    errorName: 'ChildAwaitResumeFailedError',
+    envelope: {
+      code: 'CHILD_AWAIT_RESUME_FAILED',
+      message: 'The children wait could not resume.',
     },
   },
 } as const satisfies Partial<
