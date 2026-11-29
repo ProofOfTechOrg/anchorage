@@ -158,7 +158,8 @@ for (const name of ['@mastra/core', '@mastra/cloudflare-d1', 'jose']) {
 const constants = await import('@proofoftech/flowsafe/do-runner/constants');
 const testing = await import('@proofoftech/flowsafe/do-runner/testing');
 assert.deepEqual(Object.keys(constants).sort(), [
-  'APPROVAL_ANSWERS_RESUME_KEY', 'SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY',
+  'APPROVAL_ANSWERS_RESUME_KEY', 'CHILDREN_RESUME_KEY',
+  'SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY',
   'isArmableSuspensionDeadlineMs', 'isSuspensionTimeoutResumeData',
   'MAX_SUSPENSION_DEADLINE_MS', 'MIN_SUSPENSION_DEADLINE_MS',
   'SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY', 'SUSPENSION_DEADLINE_PAYLOAD_KEY',
