@@ -165,6 +165,7 @@ const DEADLINE_LIVE_PLACEHOLDERS = DEADLINE_LIVE_STATUSES.map(() => '?').join(
 );
 const DEADLINE_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
 const UNREADABLE_DEADLINE_PAGE_SIZE = 10;
+const DEADLINE_TRANSITION_CONCURRENCY = 8;
 
 function deadlineCandidateSql(column: string): string {
   return `json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.deadlineAt') <= ?
@@ -473,27 +474,50 @@ export async function sweepExpiredRunDeadlines(
     await options.transition(candidate, now);
     processed += 1;
   };
-  for (const row of rows) {
-    const rowCursor = {
-      workflowId: row.workflow_name,
-      runId: row.run_id,
-      deadlineAt: row.deadline_at,
-    };
-    try {
-      await transition(row);
-    } catch (error) {
-      failures.push(
-        `${row.workflow_name}/${row.run_id}: ${errorMessageOf(error)}`,
-      );
+  const runPage = async <Row extends DeadlineRowKey>(
+    page: readonly Row[],
+    attempt: (row: Row) => Promise<void>,
+    advance: (row: Row) => Promise<void> | undefined,
+    cursorLabel: string,
+  ) => {
+    for (
+      let offset = 0;
+      offset < page.length;
+      offset += DEADLINE_TRANSITION_CONCURRENCY
+    ) {
+      const batch = page
+        .slice(offset, offset + DEADLINE_TRANSITION_CONCURRENCY)
+        .map((row) => ({
+          row,
+          failure: attempt(row).then(
+            () => undefined,
+            (error: unknown) => errorMessageOf(error),
+          ),
+        }));
+      // Advance in scan order so an interrupted pass cannot skip an unfinished row.
+      for (const { row, failure } of batch) {
+        const address = `${row.workflow_name}/${row.run_id}`;
+        const message = await failure;
+        if (message !== undefined) failures.push(`${address}: ${message}`);
+        try {
+          await advance(row);
+        } catch (error) {
+          failures.push(`${address}: ${cursorLabel} ${errorMessageOf(error)}`);
+        }
+      }
     }
-    try {
-      await options.advanceCursor?.(rowCursor);
-    } catch (error) {
-      failures.push(
-        `${row.workflow_name}/${row.run_id}: cursor ${errorMessageOf(error)}`,
-      );
-    }
-  }
+  };
+  await runPage(
+    rows,
+    transition,
+    (row) =>
+      options.advanceCursor?.({
+        workflowId: row.workflow_name,
+        runId: row.run_id,
+        deadlineAt: row.deadline_at,
+      }),
+    'cursor',
+  );
   const prefixKey = prefix.toLowerCase();
   const after = advanceUnreadableCursor
     ? unreadableCursor
@@ -509,21 +533,16 @@ export async function sweepExpiredRunDeadlines(
     );
   }
   let unreadableLifecycles = 0;
-  for (const row of unreadableRows) {
-    const address = `${row.workflow_name}/${row.run_id}`;
-    try {
+  await runPage(
+    unreadableRows,
+    async (row) => {
       const candidate = await unreadableDeadlineCandidate(db, row, now);
       if (candidate === null) unreadableLifecycles += 1;
       else if (candidate) await transition(candidate);
-    } catch (error) {
-      failures.push(`${address}: ${errorMessageOf(error)}`);
-    }
-    try {
-      await options.advanceUnreadableCursor?.(unreadableDeadlinePosition(row));
-    } catch (error) {
-      failures.push(`${address}: unreadable cursor ${errorMessageOf(error)}`);
-    }
-  }
+    },
+    (row) => advanceUnreadableCursor?.(unreadableDeadlinePosition(row)),
+    'unreadable cursor',
+  );
   if (!advanceUnreadableCursor) {
     const cursors = unreadableDeadlineCursors.get(db);
     // An overlapping sweep may already have advanced this scan.

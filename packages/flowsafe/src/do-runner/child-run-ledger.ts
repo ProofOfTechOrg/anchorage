@@ -247,14 +247,21 @@ export class ChildRunLedger {
 
   async requestCancellation(
     parent: ChildRunParentAddress,
+    childRunIds: readonly string[],
     now = Date.now(),
   ): Promise<ChildRunLedgerEntry[]> {
     const { results } = await this.#db
       .prepare(
         `UPDATE ${CHILD_RUNS_TABLE} SET cancel_requested_at = COALESCE(cancel_requested_at, ?)
-         WHERE ${PARENT_MATCH} AND ${UNRESOLVED_CHILD_RUNS_SQL} RETURNING *`,
+         WHERE ${PARENT_MATCH} AND ${UNRESOLVED_CHILD_RUNS_SQL}
+           AND child_run_id IN (SELECT value FROM json_each(?)) RETURNING *`,
       )
-      .bind(now, parent.parentWorkflowId, parent.parentRunId)
+      .bind(
+        now,
+        parent.parentWorkflowId,
+        parent.parentRunId,
+        JSON.stringify(childRunIds),
+      )
       .all<ChildRunLedgerRow>();
     return results.map(entryFromRow);
   }

@@ -346,6 +346,9 @@ interface ChildCascade {
   startedAt: number;
   nextAttemptAt: number;
   attempts: number;
+  childRunIds?: string[];
+  pendingCommit?: true;
+  retryChildren?: false;
 }
 
 interface ChildAwaitDelivery {
@@ -840,6 +843,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const ledger = this.#childRunLedger();
     const topology = this.childRunTopology(this.env);
     if (!topology) throw new ChildRunRefusedError('HOST_REFUSED');
+    if (typeof topology.cascadeTerminate !== 'function')
+      throw new ChildRunRefusedError('CHILD_CASCADE_UNAVAILABLE');
     const address = {
       parentWorkflowId: workflowId,
       parentRunId: runId,
@@ -936,11 +941,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     workflowId: string,
     runId: string,
     status: RunTerminalStatus,
-    afterRunEnd = false,
+    commitIntent?: () => Promise<void>,
   ): Promise<void> {
     if (!hasDatabaseBinding(this.env)) return;
     const parent = { parentWorkflowId: workflowId, parentRunId: runId };
     const rows = await this.#childRunLedger().listUnresolved(parent);
+    if (rows.length === 0) return;
+    const topology = this.childRunTopology(this.env);
+    if (commitIntent && typeof topology?.cascadeTerminate !== 'function')
+      throw new ChildRunRefusedError('CHILD_CASCADE_UNAVAILABLE');
     if (
       !rows.some(
         (row) =>
@@ -948,7 +957,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       )
     )
       return;
-    if (afterRunEnd) {
+    if (!commitIntent) {
       const selected = await this.#ensureRuntime().authoritativeStartState(
         workflowId,
         runId,
@@ -968,20 +977,27 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (!storage) throw new Error('child cascade requires durable storage');
     const previous = await storage.get<ChildCascade>(CHILD_CASCADE_KEY);
     const now = Date.now();
-    const cascade: ChildCascade = previous ?? {
+    const prior = previous?.status === status ? previous : undefined;
+    const cascade: ChildCascade = {
       ...parent,
       status,
-      startedAt: now,
-      nextAttemptAt: now,
-      attempts: 0,
+      startedAt: prior?.startedAt ?? now,
+      nextAttemptAt: prior?.nextAttemptAt ?? now,
+      attempts: prior?.attempts ?? 0,
+      childRunIds: rows.map((row) => row.childRunId),
+      ...(commitIntent ? { pendingCommit: true } : {}),
     };
-    // The alarm must survive a stop between stamping the ledger and calling a child.
+    // The alarm can finish a committed intent if the request stops before its terminal write.
     await this.#armNextAlarm(now + SUSPENSION_DEADLINE_RETRY_MS);
     await storage.put(CHILD_CASCADE_KEY, cascade);
-    await this.#runChildCascade(cascade);
+    await commitIntent?.();
+    await this.#runChildCascade(cascade, topology);
   }
 
-  async #runChildCascade(cascade: ChildCascade): Promise<void> {
+  async #runChildCascade(
+    cascade: ChildCascade,
+    topology: ChildRunTopology | undefined,
+  ): Promise<void> {
     const storage = this.state?.storage;
     if (!storage) return;
     const { parentWorkflowId, parentRunId, status, attempts } = cascade;
@@ -990,82 +1006,75 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const ledger = this.#childRunLedger();
     const now = Date.now();
     let nextExpiry = Infinity;
-    try {
-      const rows = await ledger.requestCancellation(parent, now);
-      const outcomes = await Promise.allSettled(
-        rows.map(async (row) => {
-          const expiresAt =
-            row.state === 'indeterminate'
-              ? row.updatedAt + CHILD_RUN_RETRY_LIMIT_MS
-              : Infinity;
-          const remaining = expiresAt - Date.now();
-          if (remaining <= 0) {
-            if (cascade.nextAttemptAt <= expiresAt)
-              logChildRunRetryAbandoned(row.childWorkflowId, row.childRunId);
-            return;
-          }
-          try {
-            const topology = this.childRunTopology(this.env);
-            if (!topology?.cascadeTerminate)
-              throw new ChildRunRefusedError('HOST_REFUSED');
-            const signal = AbortSignal.timeout(
-              Math.min(CHILD_RUN_CALL_TIMEOUT_MS, remaining),
-            );
-            await waitForChildCall(
-              topology.cascadeTerminate(
-                row.childWorkflowId,
-                row.childRunId,
-                parent,
-                signal,
-              ),
+    const rows = cascade.childRunIds
+      ? await ledger.requestCancellation(parent, cascade.childRunIds, now)
+      : (await ledger.listUnresolved(parent)).filter(
+          (row) => row.cancelRequestedAt !== undefined,
+        );
+    const outcomes = await Promise.allSettled(
+      rows.map(async (row) => {
+        const expiresAt =
+          row.state === 'indeterminate'
+            ? row.updatedAt + CHILD_RUN_RETRY_LIMIT_MS
+            : Infinity;
+        const remaining = expiresAt - Date.now();
+        if (remaining <= 0) {
+          if (cascade.nextAttemptAt <= expiresAt)
+            logChildRunRetryAbandoned(row.childWorkflowId, row.childRunId);
+          return;
+        }
+        try {
+          if (typeof topology?.cascadeTerminate !== 'function')
+            throw new ChildRunRefusedError('CHILD_CASCADE_UNAVAILABLE');
+          const signal = AbortSignal.timeout(
+            Math.min(CHILD_RUN_CALL_TIMEOUT_MS, remaining),
+          );
+          await waitForChildCall(
+            topology.cascadeTerminate(
+              row.childWorkflowId,
+              row.childRunId,
+              parent,
               signal,
+            ),
+            signal,
+          );
+          const settled = await ledger.getByRunId(row.childRunId);
+          if (settled?.state !== 'terminal' && settled?.state !== 'refused')
+            throw new RunStateUnreadableError(
+              row.childWorkflowId,
+              row.childRunId,
             );
-            const settled = await ledger.getByRunId(row.childRunId);
-            if (settled?.state !== 'terminal' && settled?.state !== 'refused')
-              throw new RunStateUnreadableError(
-                row.childWorkflowId,
-                row.childRunId,
-              );
-          } catch (error) {
-            await ledger.markIndeterminate(row.childRunId);
-            const unresolved = await ledger.getByRunId(row.childRunId);
-            if (
-              !unresolved ||
-              unresolved.state === 'starting' ||
-              unresolved.state === 'started'
-            )
-              throw new RunStateUnreadableError(
-                row.childWorkflowId,
-                row.childRunId,
-              );
-            if (unresolved.state === 'indeterminate') {
-              console.error('child cascade failed', error);
-              return unresolved.updatedAt + CHILD_RUN_RETRY_LIMIT_MS;
-            }
+        } catch (error) {
+          await ledger.markIndeterminate(row.childRunId);
+          const unresolved = await ledger.getByRunId(row.childRunId);
+          if (
+            !unresolved ||
+            unresolved.state === 'starting' ||
+            unresolved.state === 'started'
+          )
+            throw new RunStateUnreadableError(
+              row.childWorkflowId,
+              row.childRunId,
+            );
+          if (unresolved.state === 'indeterminate') {
+            console.error('child cascade failed', error);
+            return unresolved.updatedAt + CHILD_RUN_RETRY_LIMIT_MS;
           }
-        }),
-      );
-      for (const outcome of outcomes) {
-        if (outcome.status === 'rejected') throw outcome.reason;
-        if (outcome.value !== undefined)
-          nextExpiry = Math.min(nextExpiry, outcome.value);
-      }
-    } catch (error) {
-      const expiresAt = cascade.startedAt + CHILD_RUN_RETRY_LIMIT_MS;
-      if (Date.now() >= expiresAt) {
-        logChildRunRetryAbandoned(parentWorkflowId, parentRunId);
-        await storage.delete(CHILD_CASCADE_KEY);
-      } else {
-        await storage.put<ChildCascade>(CHILD_CASCADE_KEY, {
-          ...cascade,
-          attempts: attempts + 1,
-          nextAttemptAt: childRunRetryAt(Date.now(), attempts + 1, expiresAt),
-        });
-      }
-      throw error;
+        }
+      }),
+    );
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') throw outcome.reason;
+      if (outcome.value !== undefined)
+        nextExpiry = Math.min(nextExpiry, outcome.value);
     }
     if (nextExpiry === Infinity) {
-      await storage.delete(CHILD_CASCADE_KEY);
+      if (cascade.pendingCommit)
+        await storage.put<ChildCascade>(CHILD_CASCADE_KEY, {
+          ...cascade,
+          retryChildren: false,
+        });
+      else await storage.delete(CHILD_CASCADE_KEY);
       return;
     }
     await storage.put<ChildCascade>(CHILD_CASCADE_KEY, {
@@ -1080,7 +1089,98 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     summary: RunSummary,
   ): Promise<void> {
     if (isTerminalRunStatus(summary.status))
-      await this.#cascadeChildren(workflowId, summary.runId, 'cancelled', true);
+      await this.#cascadeChildren(workflowId, summary.runId, 'cancelled');
+  }
+
+  async #completeChildCascade(): Promise<void> {
+    const storage = this.state?.storage;
+    const cascade = await storage?.get<ChildCascade>(CHILD_CASCADE_KEY);
+    if (!storage || !cascade?.pendingCommit) return;
+    if (cascade.retryChildren === false) {
+      await storage.delete(CHILD_CASCADE_KEY);
+    } else {
+      const { pendingCommit: _pendingCommit, ...retry } = cascade;
+      await storage.put(CHILD_CASCADE_KEY, retry);
+    }
+  }
+
+  async #retryChildCascade(): Promise<void> {
+    const storage = this.state?.storage;
+    const cascade = await storage?.get<ChildCascade>(CHILD_CASCADE_KEY);
+    if (!storage || !cascade || cascade.nextAttemptAt > Date.now()) return;
+    const {
+      parentWorkflowId: workflowId,
+      parentRunId: runId,
+      status,
+    } = cascade;
+    try {
+      this.#assertRunIdentity(workflowId, runId);
+      const runtime = this.#ensureRuntime();
+      const current = await runtime.authoritativeStartState(workflowId, runId, {
+        includeLegacy: true,
+      });
+      const lifecycle = lifecycleFromRequestContext(
+        current?.snapshot.requestContext,
+      );
+      const intent = lifecycle?.transitionIntent;
+      const terminal = lifecycle?.terminal;
+      const terminalStatus =
+        !intent && isTerminalRunStatus(current?.summary?.status)
+          ? (terminal?.status ?? 'cancelled')
+          : undefined;
+      const pendingTransition =
+        (intent?.childCascadeStarted && intent.status === status
+          ? intent
+          : undefined) ??
+        (terminalStatus === status && terminal?.cleanupCompletedAt === undefined
+          ? terminal
+          : undefined);
+      if (cascade.pendingCommit && pendingTransition) {
+        const [principal] = pendingTransition.replayPrincipals;
+        if (!principal) throw new RunStateUnreadableError(workflowId, runId);
+        const owner =
+          (await this.runOwnership(this.env).owner('run', runId)) ?? principal;
+        const result = await runtime.cascadeTerminateAsPrincipal(
+          workflowId,
+          runId,
+          status,
+          owner,
+          (nextStatus, commitIntent) =>
+            this.#cascadeChildren(workflowId, runId, nextStatus, commitIntent),
+          { recordedIntentOnly: true },
+        );
+        await this.#finalizeAndPublishTerminal(
+          runtime,
+          workflowId,
+          runId,
+          owner,
+          result,
+        );
+      } else if (terminalStatus === status && cascade.retryChildren !== false) {
+        await this.#runChildCascade(cascade, this.childRunTopology(this.env));
+      } else {
+        await storage.delete(CHILD_CASCADE_KEY);
+      }
+    } catch (error) {
+      const pending = await storage.get<ChildCascade>(CHILD_CASCADE_KEY);
+      if (!pending) throw error;
+      const expiresAt = pending.startedAt + CHILD_RUN_RETRY_LIMIT_MS;
+      if (Date.now() >= expiresAt) {
+        logChildRunRetryAbandoned(workflowId, runId);
+        await storage.delete(CHILD_CASCADE_KEY);
+      } else {
+        await storage.put<ChildCascade>(CHILD_CASCADE_KEY, {
+          ...pending,
+          attempts: pending.attempts + 1,
+          nextAttemptAt: childRunRetryAt(
+            Date.now(),
+            pending.attempts + 1,
+            expiresAt,
+          ),
+        });
+      }
+      throw error;
+    }
   }
 
   async #childResult(
@@ -1272,8 +1372,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         runId,
         currentLifecycle?.transitionIntent?.status ?? status,
         currentOwner,
-        (terminalStatus) =>
-          this.#cascadeChildren(workflowId, runId, terminalStatus),
+        (terminalStatus, commitIntent) =>
+          this.#cascadeChildren(
+            workflowId,
+            runId,
+            terminalStatus,
+            commitIntent,
+          ),
       );
       await this.#finalizeAndPublishTerminal(
         runtime,
@@ -2331,6 +2436,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     await this.#reconcileQuestions(workflowId, result.summary);
     if (result.cleanup.cleanupCompleted) {
       await this.#recordChildOutcome(workflowId, result.summary);
+      await this.#completeChildCascade();
       return result.summary;
     }
     const hooks = this.runLifecycle(this.env);
@@ -2374,6 +2480,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     );
     if (validate) await validate();
     await this.#recordChildOutcome(workflowId, summary);
+    await this.#completeChildCascade();
     return summary;
   }
 
@@ -4154,7 +4261,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         workflowId,
         runId,
         undefined,
-        (status) => this.#cascadeChildren(workflowId, runId, status),
+        (status, commitIntent) =>
+          this.#cascadeChildren(workflowId, runId, status, commitIntent),
       );
     } catch (error) {
       if (await dropIfStale(error)) return;
@@ -4248,6 +4356,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('interrupted run leg settlement failed', error);
       }
+      try {
+        await this.#retryChildCascade();
+      } catch (error) {
+        console.error('child cascade recovery failed', error);
+      }
       let recoveryError: unknown;
       try {
         const recovered = await this.#recoverPendingRunOwner();
@@ -4265,14 +4378,6 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         await this.#sendParentNotice();
       } catch (error) {
         console.error('child settlement notice recovery failed', error);
-      }
-      try {
-        const cascade =
-          await this.state?.storage?.get<ChildCascade>(CHILD_CASCADE_KEY);
-        if (cascade && cascade.nextAttemptAt <= Date.now())
-          await this.#runChildCascade(cascade);
-      } catch (error) {
-        console.error('child cascade recovery failed', error);
       }
       const converged = await this.#runDueSuspensionDeadline(Date.now());
       // A duty that converged nothing has no arm to compute: the watchdog set
@@ -5297,7 +5402,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           principal,
           owner ?? principal,
           undefined,
-          (status) => this.#cascadeChildren(workflowId, runId, status),
+          (status, commitIntent) =>
+            this.#cascadeChildren(workflowId, runId, status, commitIntent),
         );
         const summary = await this.#finalizeAndPublishTerminal(
           runtime,
@@ -5356,7 +5462,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           principal,
           owner ?? principal,
           undefined,
-          (status) => this.#cascadeChildren(workflowId, runId, status),
+          (status, commitIntent) =>
+            this.#cascadeChildren(workflowId, runId, status, commitIntent),
         );
         if (!result.casMatched || result.cleanup.cleanupCompleted) {
           // The only terminal path that returns without finalizing, so it is

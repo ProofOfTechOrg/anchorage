@@ -29,9 +29,11 @@ import { ChildRunLedger } from './child-run-ledger.js';
 import {
   ChildRunRefusedError,
   type ChildRunStartRequest,
+  type ChildRunTopology,
   type ChildrenResumeData,
   childRuns,
 } from './child-runs.js';
+import { createD1Storage, sweepExpiredRunDeadlines } from './d1-storage.js';
 import {
   type BeforeStartChild,
   DurableObjectRunner,
@@ -39,7 +41,11 @@ import {
 } from './durable-object.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
-import { RUN_LIFECYCLE_CONTEXT_KEY } from './run-lifecycle.js';
+import {
+  lifecycleFromRequestContext,
+  RUN_LIFECYCLE_CONTEXT_KEY,
+  RunSettledConflictError,
+} from './run-lifecycle.js';
 import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 import { encodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import type {
@@ -80,6 +86,9 @@ function fixture(options: {
   beforeStartChild?: BeforeStartChild;
   workflowVersion?: WorkflowVersion;
   requestContextForRun?: RequestContextProvider;
+  childRunTopology?: (
+    topology: ChildRunTopology,
+  ) => ChildRunTopology | undefined;
   forwardChildStart?: (request: Request) => Promise<void> | void;
   forwardChildNotice?: () => Response | undefined;
   forwardChildCascade?: (
@@ -98,6 +107,12 @@ function fixture(options: {
   class Runner extends DurableObjectRunner<FlowsafeWorkerEnv> {
     protected runOwnership() {
       return owners;
+    }
+
+    protected childRunTopology(runnerEnv: FlowsafeWorkerEnv) {
+      return options.childRunTopology
+        ? options.childRunTopology(topology)
+        : super.childRunTopology(runnerEnv);
     }
 
     protected runLifecycle(runnerEnv: FlowsafeWorkerEnv) {
@@ -223,6 +238,8 @@ function fixture(options: {
     topology,
     approvals: approvalStoreFactoryFor(db).store(),
     evictParent: () => objects.delete(`parent:${ROOT_RUN_ID}`),
+    storageFor: (workflowId: string, runId: string) =>
+      objectStates.get(`${workflowId}:${runId}`)?.storage,
     alarmAt: (workflowId: string, runId: string) =>
       objectStates.get(`${workflowId}:${runId}`)?.storage.getAlarm?.(),
     wake: (workflowId: string, runId: string) =>
@@ -236,10 +253,11 @@ function fixture(options: {
         deadlineMs?: number;
         runRequester?: typeof HUMAN_REQUESTER;
       } = {},
+      runId = ROOT_RUN_ID,
     ) =>
       topology.start({
         workflowId: 'parent',
-        runId: ROOT_RUN_ID,
+        runId,
         inputData: {},
         principal: OWNER,
         ...startOptions,
@@ -818,6 +836,216 @@ describe('child run cascades', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('refuses termination when a host removes the topology for unfinished children', async () => {
+    let enabled = true;
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+      childRunTopology: (topology) => (enabled ? topology : undefined),
+    });
+    await h.startParent();
+    await h.flushQueued();
+    const child = await childId(h, 'work');
+    enabled = false;
+
+    await expect(
+      h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'CHILD_CASCADE_UNAVAILABLE' },
+    });
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({ status: 'suspended' });
+    await expect(h.ledger.getByRunId(child)).resolves.toMatchObject({
+      state: 'started',
+    });
+  });
+
+  it('fences a competing leg snapshot before sending descendant cancellations', async () => {
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+      forwardChildCascade: async (_runId, forward) => {
+        const workflows = await createD1Storage({ binding: h.db }).getStore(
+          'workflows',
+        );
+        const address = { workflowName: 'parent', runId: ROOT_RUN_ID };
+        const snapshot = await workflows?.loadWorkflowSnapshot(address);
+        const lifecycle = lifecycleFromRequestContext(snapshot?.requestContext);
+        if (!workflows || !snapshot || !lifecycle?.transitionIntent)
+          throw new Error('missing parent transition intent');
+        await expect(
+          workflows.persistWorkflowSnapshot({
+            ...address,
+            snapshot: {
+              ...snapshot,
+              requestContext: {
+                ...snapshot.requestContext,
+                [RUN_LIFECYCLE_CONTEXT_KEY]: {
+                  version: 1,
+                  revision: lifecycle.revision,
+                  economicOperations: [
+                    { id: 'payment', settlementState: 'disputed' },
+                  ],
+                },
+              },
+            },
+          }),
+        ).rejects.toBeInstanceOf(RunSettledConflictError);
+        return forward();
+      },
+    });
+    await h.startParent();
+    await h.flushQueued();
+
+    await expect(
+      h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+    await expect(
+      h.ledger.getByRunId(await childId(h, 'work')),
+    ).resolves.toMatchObject({
+      state: 'terminal',
+      terminalStatus: 'cancelled',
+    });
+  });
+
+  it('finishes a committed intent after a terminal write fails and the object is evicted', async () => {
+    const forwardChildCascade = vi.fn(
+      async (_runId: string, forward: () => Promise<Response>) => forward(),
+    );
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+      forwardChildCascade,
+    });
+    await h.startParent();
+    await h.flushQueued();
+    await h.db
+      .prepare(
+        `CREATE TRIGGER refuse_parent_terminal
+       BEFORE UPDATE ON mastra_workflow_snapshot
+       WHEN NEW.workflow_name = 'parent'
+         AND json_extract(NEW.snapshot, '$.status') = 'cancelled'
+       BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END`,
+      )
+      .run();
+
+    await expect(
+      h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+    ).rejects.toMatchObject({ status: 500 });
+    await h.db.prepare('DROP TRIGGER refuse_parent_terminal').run();
+
+    h.evictParent();
+    await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+    expect(forwardChildCascade).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a stale cascade retry when the parent can still run', async () => {
+    const forwardChildCascade = vi.fn(
+      async () => new Response(null, { status: 204 }),
+    );
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+      forwardChildCascade,
+    });
+    await h.startParent();
+    await h.flushQueued();
+    const child = await childId(h, 'work');
+    const storage = h.storageFor('parent', ROOT_RUN_ID);
+    if (!storage) throw new Error('missing parent storage');
+    await storage.put('flowsafe:child-cascade:v1', {
+      ...PARENT_ADDRESS,
+      status: 'cancelled',
+      startedAt: Date.now(),
+      nextAttemptAt: Date.now(),
+      attempts: 1,
+      childRunIds: [child],
+    });
+
+    await h.wake('parent', ROOT_RUN_ID);
+
+    expect(forwardChildCascade).not.toHaveBeenCalled();
+    await expect(
+      storage.get('flowsafe:child-cascade:v1'),
+    ).resolves.toBeUndefined();
+    const row = await h.ledger.getByRunId(child);
+    expect(row?.state).toBe('started');
+    expect(row?.cancelRequestedAt).toBeUndefined();
+  });
+
+  it('keeps the direct terminate caller authorized to replay after a parent cascade', async () => {
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+    });
+    await h.startParent();
+    await h.flushQueued();
+    const child = await childId(h, 'work');
+    await h.db
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = json_set(snapshot, ?, json(?)) WHERE workflow_name = ? AND run_id = ?',
+      )
+      .bind(
+        `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`,
+        JSON.stringify({
+          version: 1,
+          revision: 1,
+          transitionIntent: {
+            status: 'cancelled',
+            requestedAt: Date.now(),
+            replayPrincipals: [OPERATOR, OWNER],
+          },
+        }),
+        'child',
+        child,
+      )
+      .run();
+
+    await h.topology.terminate('parent', ROOT_RUN_ID, OWNER);
+
+    await expect(
+      h.topology.terminate('child', child, OPERATOR, true),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+  });
+
+  it('dispatches expired runs in bounded batches and advances the cursor in sweep order', async () => {
+    const h = fixture({ parent: async ({ suspend }) => suspend() });
+    const runIds = Array.from({ length: 9 }, (_, index) => `due-${index}`);
+    for (const runId of runIds) await h.startParent({ deadlineMs: 1 }, runId);
+    vi.setSystemTime(Date.now() + 1);
+    const release = deferred<void>();
+    const first = deferred<void>();
+    const started: string[] = [];
+    const advanced: string[] = [];
+    const sweep = sweepExpiredRunDeadlines(h.db, {
+      transition: async ({ runId }) => {
+        started.push(runId);
+        if (runId === 'due-0') {
+          first.resolve();
+          await release.promise;
+        }
+      },
+      advanceCursor: async ({ runId }) => {
+        advanced.push(runId);
+      },
+    });
+    await first.promise;
+    try {
+      expect(started).toEqual(runIds.slice(0, 8));
+      expect(advanced).toEqual([]);
+    } finally {
+      release.resolve();
+      await sweep;
+    }
+    await expect(sweep).resolves.toBe(9);
+    expect(advanced).toEqual(runIds);
   });
 
   it('cascades a matched parent deadline through descendants with clamped deadlines', async () => {

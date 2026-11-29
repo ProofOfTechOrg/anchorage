@@ -167,7 +167,7 @@ export function createDoRunTopology<Id>(
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology &
   ChildRunTopology &
-  Required<Pick<ChildRunTopology, 'cascadeTerminate' | 'notifyChildSettled'>> &
+  Required<Pick<ChildRunTopology, 'notifyChildSettled'>> &
   Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
     questions: Required<NonNullable<RunRouterOptions['questions']>>;
     authoritativeStatus(

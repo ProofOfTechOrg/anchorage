@@ -232,6 +232,7 @@ export interface RunLifecycleState {
     replayPrincipals: RunLifecyclePrincipal[];
     expectedRevision?: number;
     expectedDeadlineAt?: number;
+    childCascadeStarted?: true;
   };
   terminal?: {
     status: RunTerminalStatus;
@@ -535,6 +536,8 @@ function transitionIntent(
     (stored.status !== 'cancelled' && stored.status !== 'timed_out') ||
     !validTime(stored.requestedAt) ||
     !Array.isArray(stored.replayPrincipals) ||
+    (stored.childCascadeStarted !== undefined &&
+      stored.childCascadeStarted !== true) ||
     (stored.expectedRevision !== undefined &&
       (!Number.isSafeInteger(stored.expectedRevision) ||
         (stored.expectedRevision as number) < 1)) ||
@@ -550,6 +553,9 @@ function transitionIntent(
     status: stored.status,
     requestedAt: stored.requestedAt,
     replayPrincipals,
+    ...(stored.childCascadeStarted === true
+      ? { childCascadeStarted: true }
+      : {}),
     ...(stored.expectedRevision === undefined
       ? {}
       : { expectedRevision: stored.expectedRevision as number }),

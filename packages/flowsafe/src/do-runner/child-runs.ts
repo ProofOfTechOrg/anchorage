@@ -50,7 +50,7 @@ export interface ChildRunStartDispatch {
 export interface ChildRunTopology {
   startChild(input: ChildRunStartDispatch): Promise<RunSummary>;
   status(workflowId: string, runId: string): Promise<RunSummary | undefined>;
-  cascadeTerminate?(
+  cascadeTerminate(
     workflowId: string,
     runId: string,
     parent: {
@@ -105,6 +105,7 @@ export type ChildRunRefusalCode =
   | 'DEPTH_EXCEEDED'
   | 'CHILD_LIMIT_EXCEEDED'
   | 'HOST_REFUSED'
+  | 'CHILD_CASCADE_UNAVAILABLE'
   | 'VERSION_UNAVAILABLE'
   | 'CHILD_KEY_CONFLICT';
 
@@ -112,6 +113,7 @@ const REFUSALS: Record<ChildRunRefusalCode, string> = {
   DEPTH_EXCEEDED: 'child run depth limit exceeded',
   CHILD_LIMIT_EXCEEDED: 'child run limit for this parent exceeded',
   HOST_REFUSED: 'child workflow start refused',
+  CHILD_CASCADE_UNAVAILABLE: 'child run topology requires cascadeTerminate',
   VERSION_UNAVAILABLE: 'requested child workflow version is unavailable',
   CHILD_KEY_CONFLICT: 'child run key is already bound to another request',
 };

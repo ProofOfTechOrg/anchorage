@@ -1546,6 +1546,7 @@ function effectiveLifecycle(
 ): RunLifecycleState | undefined {
   if (!persisted) return active;
   if (!active) return persisted;
+  if (persisted.transitionIntent?.childCascadeStarted) return persisted;
   // As lifecycleMergeSql decides: a stored intent never joins a lifecycle it
   // was not checked against.
   if (persisted.transitionIntent && hasDisputedSettlement(active))
@@ -1666,7 +1667,12 @@ type TerminalTransitionOptions = {
   cas?: RunLifecycleCas;
   replayPrincipals?: readonly RunLifecyclePrincipal[];
   replayingPrincipal?: RunLifecyclePrincipal;
-  beforeCommit?: (status: RunTerminalStatus) => Promise<void>;
+  fallbackReplayPrincipal?: RunLifecyclePrincipal;
+  recordedIntentOnly?: boolean;
+  beforeCommit?: (
+    status: RunTerminalStatus,
+    commitIntent: () => Promise<void>,
+  ) => Promise<void>;
 };
 
 type TransitionRead = {
@@ -3045,10 +3051,10 @@ export class RunnerRuntime {
           )
             throw read;
         }
-        const cancelTarget = () => {
+        const cancelTarget = (status = intendedStatus) => {
           if (!active?.run) return undefined;
-          this.#terminalAbortIntents.set(key, intendedStatus);
-          return { run: active.run, legAbort: active.legAbort, key };
+          this.#terminalAbortIntents.set(key, status);
+          return { run: active.run, legAbort: active.legAbort, key, status };
         };
         const lifecycle = effectiveLifecycle(
           read instanceof UnknownRunError
@@ -3075,6 +3081,16 @@ export class RunnerRuntime {
         }
         const { state, row } = read;
         const existingIntent = lifecycle?.transitionIntent;
+        if (existingIntent?.childCascadeStarted) {
+          if (
+            cas &&
+            (existingIntent.status !== intendedStatus ||
+              existingIntent.expectedRevision !== cas.expectedRevision ||
+              existingIntent.expectedDeadlineAt !== cas.expectedDeadlineAt)
+          )
+            return undefined;
+          return cancelTarget(existingIntent.status);
+        }
         if (
           existingIntent?.status === intendedStatus &&
           (cas === undefined ||
@@ -3155,7 +3171,7 @@ export class RunnerRuntime {
     }
     // After `run.cancel()` has aborted the engine run, so the engine's
     // cancellation precedes any abort error from a call in flight.
-    prepared.legAbort?.abort(terminalLegAbortReason(intendedStatus));
+    prepared.legAbort?.abort(terminalLegAbortReason(prepared.status));
     return true;
   }
 
@@ -3166,18 +3182,16 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
-    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
-    return this.#transitionTerminal(
-      workflowId,
-      runId,
-      'cancelled',
-      now,
-      undefined,
-      [principal, owner],
-      principal,
+    return this.#transitionTerminal(workflowId, runId, 'cancelled', now, {
+      replayPrincipals: [principal, owner],
+      replayingPrincipal: principal,
       beforeCommit,
-    );
+    });
   }
 
   /** CAS-guarded deadline transition driven through the owner Durable Object. */
@@ -3198,7 +3212,9 @@ export class RunnerRuntime {
     ) {
       throw new InvalidRunRequestError('deadline transition CAS is malformed');
     }
-    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, cas);
+    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, {
+      cas,
+    });
   }
 
   /** Trusted host deadline transition with retry principals persisted atomically. */
@@ -3209,18 +3225,17 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
-    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
-    return this.#transitionTerminal(
-      workflowId,
-      runId,
-      'timed_out',
-      now,
+    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, {
       cas,
-      [principal, owner],
-      principal,
+      replayPrincipals: [principal, owner],
+      replayingPrincipal: principal,
       beforeCommit,
-    );
+    });
   }
 
   /** @internal A verified parent cascade can end a child before its own deadline. */
@@ -3229,18 +3244,17 @@ export class RunnerRuntime {
     runId: string,
     status: RunTerminalStatus,
     owner: RunLifecyclePrincipal,
-    beforeCommit: (status: RunTerminalStatus) => Promise<void>,
+    beforeCommit: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
+    { recordedIntentOnly = false }: { recordedIntentOnly?: boolean } = {},
   ): Promise<RunLifecycleTransitionResult> {
-    return this.#transitionTerminal(
-      workflowId,
-      runId,
-      status,
-      Date.now(),
-      undefined,
-      [owner],
-      undefined,
+    return this.#transitionTerminal(workflowId, runId, status, Date.now(), {
       beforeCommit,
-    );
+      fallbackReplayPrincipal: owner,
+      recordedIntentOnly,
+    });
   }
 
   async #transitionTerminal(
@@ -3248,10 +3262,7 @@ export class RunnerRuntime {
     runId: string,
     status: RunTerminalStatus,
     now: number,
-    cas?: RunLifecycleCas,
-    replayPrincipals?: readonly RunLifecyclePrincipal[],
-    replayingPrincipal?: RunLifecyclePrincipal,
-    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
+    options: TerminalTransitionOptions = {},
   ): Promise<RunLifecycleTransitionResult> {
     this.#getWorkflow(workflowId);
     return this.#withRunLock(workflowId, runId, async () => {
@@ -3263,7 +3274,7 @@ export class RunnerRuntime {
             runId,
             status,
             now,
-            { cas, replayPrincipals, replayingPrincipal, beforeCommit },
+            options,
             source,
             await this.#readForTransition(source, workflowId, runId),
           ),
@@ -3286,12 +3297,15 @@ export class RunnerRuntime {
       cas,
       replayPrincipals,
       replayingPrincipal,
+      fallbackReplayPrincipal,
+      recordedIntentOnly,
       beforeCommit,
     }: TerminalTransitionOptions,
     source: CapturedWorkflowStorage,
-    { state, row }: TransitionRead,
+    read: TransitionRead,
   ): Promise<RunLifecycleTransitionResult> {
-    const lifecycle = lifecycleFromRequestContext(state.requestContext);
+    let { state, row } = read;
+    let lifecycle = lifecycleFromRequestContext(state.requestContext);
     if (lifecycle?.terminal) {
       if (
         replayingPrincipal &&
@@ -3319,6 +3333,19 @@ export class RunnerRuntime {
       };
     }
     const transitionIntent = lifecycle?.transitionIntent;
+    if (
+      recordedIntentOnly &&
+      (!transitionIntent?.childCascadeStarted ||
+        transitionIntent.status !== status)
+    ) {
+      throw new RunTerminalConflictError(
+        workflowId,
+        runId,
+        state.status as RunStatus,
+      );
+    }
+    if (transitionIntent?.childCascadeStarted && cas === undefined)
+      status = transitionIntent.status;
     const intentMatchesTransition =
       transitionIntent?.status === status &&
       (cas === undefined ||
@@ -3359,6 +3386,8 @@ export class RunnerRuntime {
           'run termination is blocked while an economic operation is disputed',
       });
     }
+    if (transitionIntent?.childCascadeStarted && !beforeCommit)
+      throw new RunStateUnreadableError(workflowId, runId);
     const currentStatus = state.status as RunStatus;
     const abortIntent = this.#terminalAbortIntents.get(
       this.#runKey(workflowId, runId),
@@ -3378,18 +3407,58 @@ export class RunnerRuntime {
     }
     const provenance = runProvenance(state);
     const fallbackPrincipal: RunLifecyclePrincipal =
-      provenance?.requestedBy && provenance.requestedByKind
+      fallbackReplayPrincipal ??
+      (provenance?.requestedBy && provenance.requestedByKind
         ? {
             kind: provenance.requestedByKind,
             id: provenance.requestedBy,
           }
-        : { kind: 'system', id: 'flowsafe-system' };
+        : { kind: 'system', id: 'flowsafe-system' });
     const principals = canonicalReplayPrincipals(
-      replayPrincipals ??
-        transitionIntent?.replayPrincipals ?? [fallbackPrincipal],
+      (transitionIntent?.childCascadeStarted
+        ? transitionIntent.replayPrincipals
+        : (replayPrincipals ?? transitionIntent?.replayPrincipals)) ?? [
+        fallbackPrincipal,
+      ],
     );
     if (beforeCommit) {
-      await beforeCommit(status);
+      await beforeCommit(status, async () => {
+        if (!row) throw new RunStateUnreadableError(workflowId, runId);
+        if (lifecycle?.transitionIntent?.childCascadeStarted) return;
+        // The exact-row write decides whether the intent may fence the leg.
+        // No child receives cancellation until that write succeeds.
+        const existing = intentMatchesTransition ? transitionIntent : undefined;
+        const intent = advanceLifecycle(lifecycle, {
+          transitionIntent: {
+            ...existing,
+            status,
+            requestedAt: existing?.requestedAt ?? now,
+            replayPrincipals: principals,
+            ...(cas
+              ? {
+                  expectedRevision: cas.expectedRevision,
+                  expectedDeadlineAt: cas.expectedDeadlineAt,
+                }
+              : {}),
+            childCascadeStarted: true,
+          },
+        });
+        state = await this.#persistLifecycle(
+          workflowId,
+          runId,
+          state,
+          intent,
+          now,
+          source,
+          row,
+        );
+        row = {
+          ...row,
+          snapshot: JSON.stringify(state),
+          updatedAt: new Date(now).toISOString(),
+        };
+        lifecycle = intent;
+      });
       now = Date.now();
     }
     const next = projectTerminalLifecycle(lifecycle, status, now, principals);
@@ -3955,13 +4024,15 @@ export class RunnerRuntime {
           }
           let selected = state;
           let transitioned = false;
-          let cleanup = terminalCleanupFor(
-            lifecycleFromRequestContext(state.snapshot.requestContext),
+          const lifecycle = lifecycleFromRequestContext(
+            state.snapshot.requestContext,
           );
+          let cleanup = terminalCleanupFor(lifecycle);
           if (state.kind === 'initial') {
             if (
               !this.#executionFence ||
               state.storage !== 'd1' ||
+              lifecycle?.transitionIntent?.childCascadeStarted ||
               state.provenance.initialAdmission !== true ||
               state.provenance.attemptToken !== attemptToken ||
               state.provenance.resumeCounts.length !== 0
@@ -4278,7 +4349,10 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     now = Date.now(),
-    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<InterruptedRunSettlement> {
     this.#getWorkflow(workflowId);
     // Checked before queueing: a live leg holds the run lock for its whole
@@ -4314,32 +4388,33 @@ export class RunnerRuntime {
         // The write replaces the silent row, so it is built from that row; one
         // that moved since the decision above waits for the next wake.
         const current = snapshotOfRow(silent);
+        const currentLifecycle = lifecycleFromRequestContext(
+          current.requestContext,
+        );
         try {
-          if (recorded)
+          if (
+            current.status !== state.status ||
+            currentLifecycle?.revision !== lifecycle?.revision
+          )
+            return { kind: 'live' };
+          const currentRecorded =
+            currentLifecycle?.terminal ?? currentLifecycle?.transitionIntent;
+          if (recorded && !currentRecorded) return { kind: 'live' };
+          if (currentRecorded)
             return {
               kind: 'transition',
-              replayPrincipal: recorded
+              replayPrincipal: currentRecorded
                 .replayPrincipals[0] as RunLifecyclePrincipal,
               transition: await this.#transitionTerminalLocked(
                 workflowId,
                 runId,
-                recorded.status,
+                currentRecorded.status,
                 now,
                 { beforeCommit },
                 source,
                 { state: current, row: silent },
               ),
             };
-          const currentLifecycle = lifecycleFromRequestContext(
-            current.requestContext,
-          );
-          if (
-            current.status !== state.status ||
-            currentLifecycle?.revision !== lifecycle?.revision ||
-            currentLifecycle?.terminal ||
-            currentLifecycle?.transitionIntent
-          )
-            return { kind: 'live' };
           const restartAttempt = currentLifecycle?.pause?.restartAttemptToken;
           if (restartAttempt !== undefined) {
             const summary = await this.#restorePausedRestart(
