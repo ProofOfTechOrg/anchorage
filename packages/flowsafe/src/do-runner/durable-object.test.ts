@@ -3633,11 +3633,11 @@ describe('DurableObjectRunner.fetch', () => {
         {
           idFromName: (name) => name,
           get: (name) => ({
-            fetch: (url, init) =>
+            fetch: (url, requestInit) =>
               (name === `${workflowId}:${runId}`
                 ? runner
                 : new TestRunner(undefined, { ...env, runtime })
-              ).fetch(new Request(url, init)),
+              ).fetch(new Request(url, requestInit)),
           }),
         },
         TEST_DEPLOYMENT_IDENTITY_SECRET,

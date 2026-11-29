@@ -1950,7 +1950,7 @@ export class RunnerRuntime {
                 }
                 active.run = run;
                 engineEntered = true;
-                const executionPromise = run.start({
+                const startPromise = run.start({
                   inputData: options.inputData,
                   initialState: options.initialState,
                   requestContext,
@@ -1964,11 +1964,11 @@ export class RunnerRuntime {
                   // Run.cancel reads storage before aborting, while start
                   // can enter its first step during that read.
                   run.abortController.abort();
-                  void executionPromise.catch(() => undefined);
+                  void startPromise.catch(() => undefined);
                   await run.cancel();
                   active.legAbort?.abort(terminalLegAbortReason(pending));
                 }
-                return { executionPromise };
+                return { executionPromise: startPromise };
               },
             );
             const result = await executionPromise;
