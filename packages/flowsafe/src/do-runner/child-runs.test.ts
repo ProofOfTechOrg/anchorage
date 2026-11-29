@@ -13,7 +13,6 @@ import {
   ApprovalService,
   D1ResourceOwnershipStore,
   type ExecutionPrincipal,
-  encodeExecutionPrincipal,
 } from '../approval-api/index.js';
 import { DURABLE_AGENTIC_LOOP_WORKFLOW_ID } from '../durable-agent-workflow-id.js';
 import { reconcileApprovalsForSummary } from '../host-kit/approval-bridge.js';
@@ -44,7 +43,6 @@ import {
 } from './durable-object.js';
 import { RunStartPendingError } from './execution-admission.js';
 import { executionFenceFor } from './execution-fence.js';
-import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
 import { RUN_LIFECYCLE_CONTEXT_KEY } from './run-lifecycle.js';
 import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
@@ -285,10 +283,14 @@ function fixture(options: {
           {
             method: 'POST',
             headers: {
-              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(OPERATOR),
+              'content-type': 'application/json',
               [RUN_REQUESTER_HEADER]: extraHeader,
             },
-            body: JSON.stringify({ resumeData: { approved: true } }),
+            body: JSON.stringify({
+              resumeData: { approved: true },
+              requestedBy: OPERATOR.id,
+              requestedByKind: OPERATOR.kind,
+            }),
           },
         ),
       );
