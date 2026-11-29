@@ -302,6 +302,7 @@ export { resolveScheduleStartOwner } from './schedule-source.js';
 // with them because — unlike the fence's — this table is created by the store
 // itself, so there is only ever one definition of it to import.
 export type {
+  BoundReservationSettlementCursor,
   IdempotentStartDecision,
   IdempotentStartSurface,
   PersistedStartResult,

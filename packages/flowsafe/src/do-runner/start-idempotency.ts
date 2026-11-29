@@ -389,7 +389,10 @@ const BOUND_SETTLEMENT_MAX_PAGES = 4;
 const BOUND_SETTLEMENT_CANDIDATE_SQL = `state = 'started' AND start_token <> ''
   AND start_workflow_id IS NOT NULL`;
 
-/** @internal */
+/**
+ * Position of the bound-reservation settlement pass: the `(updated_at, key)` of the
+ * last candidate it examined, which maintenance stores between passes.
+ */
 export interface BoundReservationSettlementCursor {
   readonly updatedAt: number;
   readonly key: string;
