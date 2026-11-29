@@ -95,6 +95,11 @@ import {
   positiveSafeInteger,
 } from '../numeric-config.js';
 import {
+  previewScheduleFires,
+  SCHEDULE_PREVIEW_MAX_COUNT,
+  type ScheduleFirePreview,
+} from './fire-plan.js';
+import {
   FENCED_SCHEDULE_STORAGE,
   type FencedScheduleMutationCapability,
   ScheduleMutationConflictError,
@@ -104,6 +109,10 @@ import {
   type FlowsafeSchedule,
   type FlowsafeScheduleUpdate,
   SCHEDULE_AT_MAX_HORIZON_MS,
+  SCHEDULE_CATCH_UP_MAX_MISSED,
+  SCHEDULE_CATCH_UP_MAX_WINDOW_MS,
+  SCHEDULE_JITTER_MAX_MS,
+  type ScheduleOverlapPolicy,
 } from './schedule-extensions.js';
 import {
   type AuthorizedSchedule,
@@ -151,6 +160,7 @@ export type ScheduleOperation =
   | 'delete'
   | 'pause'
   | 'resume'
+  | 'preview'
   | 'triggers';
 
 /** The structured audit event a mutation (and a denied read) emits. */
@@ -199,6 +209,8 @@ export interface ScheduleRouterOptions {
    * Default 60000 (1 minute).
    */
   minFireIntervalMs?: number;
+  /** Default for cron workflows and threadless agents without a stored policy. */
+  defaultOverlapPolicy?: ScheduleOverlapPolicy;
   /**
    * Max raw request-body size in bytes. Must be a nonnegative safe integer;
    * zero denies every non-empty body. Default 16384 (16 KiB).
@@ -389,23 +401,32 @@ function nextFireOrReject(
   }
 }
 
-/** Reject a cron whose interval between two consecutive fires is under the floor. */
-function checkFireRate(
+function sampleFireInterval(
   cron: string,
   timezone: string | undefined,
-  minFireIntervalMs: number,
   now: number,
-): Rejection | undefined {
+): Validated<{ nextFireAt: number; intervalMs: number }> {
   const first = nextFireOrReject(cron, timezone, now);
-  if (!first.ok) return first.error;
+  if (!first.ok) return first;
   const second = nextFireOrReject(cron, timezone, first.value);
-  if (!second.ok) return second.error;
+  if (!second.ok) return second;
+  return {
+    ok: true,
+    value: { nextFireAt: first.value, intervalMs: second.value - first.value },
+  };
+}
+
+/** Reject a cron whose sampled fire interval is under the floor. */
+function checkFireRate(
+  intervalMs: number,
+  minFireIntervalMs: number,
+): Rejection | undefined {
   // NOTE: this samples only the NEXT two fires at request
   // time. A non-uniform cron (e.g. a dense minute cluster + a long gap) can pass
   // when sampled during the gap yet still fire the dense cluster later; the
   // deployment COUNT cap and the tick's run-cap seam are the real aggregate
   // backstops. A precise cycle-wide bound is deliberately not attempted here.
-  if (second.value - first.value < minFireIntervalMs) {
+  if (intervalMs < minFireIntervalMs) {
     return reject(
       'fire-rate-too-high',
       `cron fires more often than the ${minFireIntervalMs}ms floor`,
@@ -510,7 +531,12 @@ function cronFireOrReject(
   timezone: unknown,
   now: number,
   minFireIntervalMs: number,
-): Validated<{ cron: string; timezone?: string; nextFireAt: number }> {
+): Validated<{
+  cron: string;
+  timezone?: string;
+  nextFireAt: number;
+  intervalMs: number;
+}> {
   if (!nonEmptyString(cron)) {
     return {
       ok: false,
@@ -534,16 +560,16 @@ function cronFireOrReject(
       ),
     };
   }
-  const fireRate = checkFireRate(cron, timezone, minFireIntervalMs, now);
+  const sample = sampleFireInterval(cron, timezone, now);
+  if (!sample.ok) return sample;
+  const fireRate = checkFireRate(sample.value.intervalMs, minFireIntervalMs);
   if (fireRate) return { ok: false, error: fireRate };
-  const nextFire = nextFireOrReject(cron, timezone, now);
-  if (!nextFire.ok) return nextFire;
   return {
     ok: true,
     value: {
       cron,
       ...(timezone !== undefined ? { timezone } : {}),
-      nextFireAt: nextFire.value,
+      ...sample.value,
     },
   };
 }
@@ -552,15 +578,24 @@ function cronFireOrReject(
 // 400 (defense-in-depth, the goals/signals allowlist posture). id/nextFireAt/
 // lastFireAt/lastRunId/createdAt/
 // updatedAt/ownerType/ownerId are server-owned.
+type SchedulePolicy = Pick<
+  FlowsafeSchedule,
+  'overlapPolicy' | 'catchUp' | 'jitterMs'
+>;
+type ExtensionField = 'at' | keyof SchedulePolicy;
 type WorkflowCreateField =
   | Exclude<keyof CreateWorkflowScheduleInput, 'id'>
-  | 'at';
-type AgentCreateField = Exclude<keyof CreateAgentScheduleInput, 'id'> | 'at';
+  | ExtensionField;
+type AgentCreateField =
+  | Exclude<keyof CreateAgentScheduleInput, 'id'>
+  | ExtensionField;
+const POLICY_FIELDS = ['overlapPolicy', 'catchUp', 'jitterMs'] as const;
 
 const WORKFLOW_CREATE_FIELDS = new Set<WorkflowCreateField>([
   'workflowId',
   'cron',
   'at',
+  ...POLICY_FIELDS,
   'timezone',
   'inputData',
   'initialState',
@@ -572,6 +607,7 @@ const AGENT_CREATE_FIELDS = new Set<AgentCreateField>([
   'agentId',
   'cron',
   'at',
+  ...POLICY_FIELDS,
   'prompt',
   'name',
   'timezone',
@@ -587,10 +623,11 @@ const AGENT_CREATE_FIELDS = new Set<AgentCreateField>([
   'status',
 ]);
 const WORKFLOW_UPDATE_FIELDS = new Set<
-  keyof UpdateWorkflowScheduleInput | 'at'
+  keyof UpdateWorkflowScheduleInput | ExtensionField
 >([
   'cron',
   'at',
+  ...POLICY_FIELDS,
   'timezone',
   'status',
   'inputData',
@@ -598,9 +635,12 @@ const WORKFLOW_UPDATE_FIELDS = new Set<
   'requestContext',
   'metadata',
 ]);
-const AGENT_UPDATE_FIELDS = new Set<keyof UpdateAgentScheduleInput | 'at'>([
+const AGENT_UPDATE_FIELDS = new Set<
+  keyof UpdateAgentScheduleInput | ExtensionField
+>([
   'cron',
   'at',
+  ...POLICY_FIELDS,
   'timezone',
   'status',
   'prompt',
@@ -617,11 +657,99 @@ const AGENT_UPDATE_FIELDS = new Set<keyof UpdateAgentScheduleInput | 'at'>([
 function firstUnknownField(
   body: Record<string, unknown>,
   allowed: ReadonlySet<string>,
-  oneOff: boolean,
 ): string | undefined {
-  return Object.keys(body).find(
-    (key) => !allowed.has(key) && !(oneOff && key === 'overlapPolicy'),
-  );
+  return Object.keys(body).find((key) => !allowed.has(key));
+}
+
+function parseFirePolicy(
+  body: Record<string, unknown>,
+  threaded: boolean,
+): Validated<SchedulePolicy> {
+  const { overlapPolicy, catchUp, jitterMs } = body;
+  if (
+    overlapPolicy !== undefined &&
+    overlapPolicy !== 'allow' &&
+    overlapPolicy !== 'skip' &&
+    overlapPolicy !== 'queue_one'
+  ) {
+    return {
+      ok: false,
+      error: timingReject(
+        'overlap-policy-invalid',
+        "overlapPolicy must be 'allow', 'skip', or 'queue_one'",
+      ),
+    };
+  }
+  if (threaded && overlapPolicy !== undefined && overlapPolicy !== 'allow') {
+    return {
+      ok: false,
+      error: timingReject(
+        'overlap-policy-not-applicable',
+        'threaded agent schedules only support the allow overlap policy',
+      ),
+    };
+  }
+  let parsedCatchUp: FlowsafeSchedule['catchUp'];
+  if (catchUp !== undefined) {
+    const { maxMissed, windowMs } =
+      catchUp && typeof catchUp === 'object' && !Array.isArray(catchUp)
+        ? (catchUp as Record<string, unknown>)
+        : {};
+    if (
+      typeof maxMissed !== 'number' ||
+      !Number.isInteger(maxMissed) ||
+      maxMissed < 0 ||
+      maxMissed > SCHEDULE_CATCH_UP_MAX_MISSED ||
+      typeof windowMs !== 'number' ||
+      !Number.isInteger(windowMs) ||
+      windowMs < 60_000 ||
+      windowMs > SCHEDULE_CATCH_UP_MAX_WINDOW_MS
+    ) {
+      return {
+        ok: false,
+        error: timingReject(
+          'catch-up-out-of-range',
+          `catchUp requires an integer maxMissed from 0 to ${SCHEDULE_CATCH_UP_MAX_MISSED} and an integer windowMs from 60000 to ${SCHEDULE_CATCH_UP_MAX_WINDOW_MS}`,
+        ),
+      };
+    }
+    parsedCatchUp = { maxMissed, windowMs };
+  }
+  if (
+    jitterMs !== undefined &&
+    (typeof jitterMs !== 'number' ||
+      !Number.isInteger(jitterMs) ||
+      jitterMs < 0 ||
+      jitterMs > SCHEDULE_JITTER_MAX_MS)
+  ) {
+    return {
+      ok: false,
+      error: timingReject(
+        'jitter-out-of-range',
+        `jitterMs must be an integer from 0 to ${SCHEDULE_JITTER_MAX_MS}`,
+      ),
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      ...(overlapPolicy !== undefined ? { overlapPolicy } : {}),
+      ...(parsedCatchUp !== undefined ? { catchUp: parsedCatchUp } : {}),
+      ...(jitterMs !== undefined ? { jitterMs } : {}),
+    },
+  };
+}
+
+function jitterIntervalRejection(
+  jitterMs: number | undefined,
+  intervalMs: number,
+): Rejection | undefined {
+  if (jitterMs !== undefined && jitterMs >= intervalMs) {
+    return timingReject(
+      'jitter-out-of-range',
+      'jitterMs must be below the sampled cron interval',
+    );
+  }
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -755,6 +883,16 @@ function buildCreateRow(
     ? oneOffFireOrReject(body, now, minFireIntervalMs)
     : cronFireOrReject(body.cron, body.timezone, now, minFireIntervalMs);
   if (!timing.ok) return timing;
+  const { intervalMs, ...timingFields } =
+    'intervalMs' in timing.value
+      ? timing.value
+      : { ...timing.value, intervalMs: undefined };
+  const policy = parseFirePolicy(body, hasAgent && body.threadId !== undefined);
+  if (!policy.ok) return policy;
+  if (intervalMs !== undefined) {
+    const jitter = jitterIntervalRejection(policy.value.jitterMs, intervalMs);
+    if (jitter) return { ok: false, error: jitter };
+  }
 
   const status =
     body.status === undefined ? 'active' : (body.status as Schedule['status']);
@@ -772,7 +910,8 @@ function buildCreateRow(
     clientMetadata = parsedMetadata.value;
   }
   const common = {
-    ...timing.value,
+    ...timingFields,
+    ...policy.value,
     status,
     createdAt: now,
     updatedAt: now,
@@ -780,7 +919,7 @@ function buildCreateRow(
   };
 
   if (hasWorkflow) {
-    const unknown = firstUnknownField(body, WORKFLOW_CREATE_FIELDS, oneOff);
+    const unknown = firstUnknownField(body, WORKFLOW_CREATE_FIELDS);
     if (unknown !== undefined) {
       return {
         ok: false,
@@ -825,7 +964,7 @@ function buildCreateRow(
   }
 
   // Agent schedule.
-  const unknown = firstUnknownField(body, AGENT_CREATE_FIELDS, oneOff);
+  const unknown = firstUnknownField(body, AGENT_CREATE_FIELDS);
   if (unknown !== undefined) {
     return {
       ok: false,
@@ -943,6 +1082,7 @@ export function createScheduleRouter(
     resolve,
     store,
     targetPolicy,
+    defaultOverlapPolicy = 'allow',
     audit: auditSink,
   } = options;
   const mutations = captureScheduleMutations(store, executionFence);
@@ -961,6 +1101,8 @@ export function createScheduleRouter(
   );
   const base = options.basePath ?? '/api/schedules';
   const baseSegments = base.split('/').filter(Boolean);
+  const view = (schedule: FlowsafeSchedule) =>
+    toView(schedule, defaultOverlapPolicy);
 
   return async (request) => {
     const url = new URL(request.url);
@@ -991,7 +1133,10 @@ export function createScheduleRouter(
       return json({ error: 'method not allowed' }, 405);
     }
     const isMutation =
-      operation !== 'get' && operation !== 'list' && operation !== 'triggers';
+      operation !== 'get' &&
+      operation !== 'list' &&
+      operation !== 'preview' &&
+      operation !== 'triggers';
 
     // `context` is hoisted so the audit closure can read it. It stays undefined
     // until resolve succeeds, and the closure
@@ -1091,7 +1236,7 @@ export function createScheduleRouter(
         return json({
           schedules: accessible
             .filter((entry) => entry.allowed)
-            .map((entry) => toView(entry.schedule)),
+            .map((entry) => view(entry.schedule)),
         });
       }
 
@@ -1150,7 +1295,7 @@ export function createScheduleRouter(
           );
         }
         await audit('accepted');
-        return json({ schedule: toView(created) }, 201);
+        return json({ schedule: view(created) }, 201);
       }
 
       // Everything below addresses ONE schedule by id — 404 (no oracle) on a
@@ -1208,19 +1353,54 @@ export function createScheduleRouter(
       }
 
       if (operation === 'get') {
-        return json({ schedule: toView(existing) });
+        return json({ schedule: view(existing) });
+      }
+
+      if (operation === 'preview') {
+        const rawCount = url.searchParams.get('count');
+        const count = rawCount === null ? 10 : Number(rawCount);
+        if (
+          (rawCount !== null && !/^\d+$/.test(rawCount)) ||
+          !Number.isInteger(count) ||
+          count < 1 ||
+          count > SCHEDULE_PREVIEW_MAX_COUNT
+        ) {
+          const error = timingReject(
+            'count-invalid',
+            `count must be an integer from 1 to ${SCHEDULE_PREVIEW_MAX_COUNT}`,
+          );
+          await audit('rejected', error.reason);
+          return rejectionResponse(error);
+        }
+        let fires: ScheduleFirePreview[];
+        try {
+          fires = previewScheduleFires(existing, { after: Date.now(), count });
+        } catch (error) {
+          await audit('rejected', 'cron-invalid');
+          return json(
+            { error: error instanceof Error ? error.message : 'invalid cron' },
+            400,
+          );
+        }
+        return json({
+          scheduleId,
+          status: existing.status,
+          completed: existing.completedAt !== undefined,
+          overlapPolicy: effectiveOverlapPolicy(existing, defaultOverlapPolicy),
+          fires,
+        });
       }
 
       if (operation === 'pause') {
         if (existing.status === 'paused') {
           await audit('accepted');
-          return json({ schedule: toView(existing) });
+          return json({ schedule: view(existing) });
         }
         const updated = mutations
           ? await mutations.pauseSchedule(scheduleId, mutation)
           : await store.updateSchedule(scheduleId, { status: 'paused' });
         await audit('accepted');
-        return json({ schedule: toView(updated) });
+        return json({ schedule: view(updated) });
       }
 
       if (operation === 'resume') {
@@ -1237,7 +1417,7 @@ export function createScheduleRouter(
         }
         if (existing.status === 'active') {
           await audit('accepted');
-          return json({ schedule: toView(existing) });
+          return json({ schedule: view(existing) });
         }
         // Re-activating recomputes nextFireAt from now (core's resume semantics).
         // Guarded: a legacy row with a calendrically-impossible cron would else
@@ -1270,7 +1450,7 @@ export function createScheduleRouter(
               nextFireAt,
             });
         await audit('accepted');
-        return json({ schedule: toView(updated) });
+        return json({ schedule: view(updated) });
       }
 
       // UPDATE (PATCH).
@@ -1321,7 +1501,9 @@ export function createScheduleRouter(
         );
       }
       const checksTiming =
-        patch.value.nextFireAt !== undefined || patch.value.status === 'active';
+        patch.value.nextFireAt !== undefined ||
+        patch.value.status === 'active' ||
+        POLICY_FIELDS.some((field) => patch.value[field] !== undefined);
       const updated = mutations
         ? await mutations.updateSchedule(
             scheduleId,
@@ -1335,7 +1517,7 @@ export function createScheduleRouter(
           )
         : await store.updateSchedule(scheduleId, patch.value);
       await audit('accepted');
-      return json({ schedule: toView(updated) });
+      return json({ schedule: view(updated) });
     } catch (error) {
       // A fence that could not be READ is not evidence the deployment is open,
       // so it degrades closed with its own retryable 503 rather than the
@@ -1413,6 +1595,7 @@ function resolveOperation(
   }
   if (sub === 'pause') return method === 'POST' ? 'pause' : undefined;
   if (sub === 'resume') return method === 'POST' ? 'resume' : undefined;
+  if (sub === 'preview') return method === 'GET' ? 'preview' : undefined;
   if (sub === 'triggers') return method === 'GET' ? 'triggers' : undefined;
   return null;
 }
@@ -1439,7 +1622,7 @@ function buildUpdatePatch(
     existing.target.type === 'workflow'
       ? WORKFLOW_UPDATE_FIELDS
       : AGENT_UPDATE_FIELDS;
-  const unknown = firstUnknownField(body, allowed, oneOff);
+  const unknown = firstUnknownField(body, allowed);
   if (unknown !== undefined) {
     return {
       ok: false,
@@ -1450,12 +1633,16 @@ function buildUpdatePatch(
     };
   }
 
+  const threaded =
+    existing.target.type === 'agent' && existing.target.threadId !== undefined;
+  const policy = parseFirePolicy(body, threaded);
+  if (!policy.ok) return policy;
   const patch: FlowsafeScheduleUpdate = at
-    ? { ...at.value, timezone: undefined }
-    : {};
+    ? { ...at.value, timezone: undefined, ...policy.value }
+    : { ...policy.value };
   if (at) {
     if (existing.at === undefined) {
-      patch.overlapPolicy = null;
+      patch.overlapPolicy = policy.value.overlapPolicy ?? null;
       patch.catchUp = null;
       patch.jitterMs = null;
     }
@@ -1467,10 +1654,23 @@ function buildUpdatePatch(
       minFireIntervalMs,
     );
     if (!timing.ok) return timing;
+    const jitter = jitterIntervalRejection(
+      policy.value.jitterMs ?? existing.jitterMs,
+      timing.value.intervalMs,
+    );
+    if (jitter) return { ok: false, error: jitter };
     patch.cron = timing.value.cron;
     if (body.timezone !== undefined) patch.timezone = timing.value.timezone;
     if (hasCron) patch.at = null;
     patch.nextFireAt = timing.value.nextFireAt;
+  } else if (policy.value.jitterMs !== undefined) {
+    const sample = sampleFireInterval(existing.cron, existing.timezone, now);
+    if (!sample.ok) return sample;
+    const jitter = jitterIntervalRejection(
+      policy.value.jitterMs,
+      sample.value.intervalMs,
+    );
+    if (jitter) return { ok: false, error: jitter };
   }
 
   if (body.status !== undefined) {
@@ -1605,9 +1805,23 @@ function patchTarget(
   return normalized.ok ? { ok: true, value: normalized.value } : normalized;
 }
 
+function effectiveOverlapPolicy(
+  schedule: FlowsafeSchedule,
+  defaultOverlapPolicy: ScheduleOverlapPolicy,
+): ScheduleOverlapPolicy {
+  if (
+    schedule.at !== undefined ||
+    (schedule.target.type === 'agent' && schedule.target.threadId !== undefined)
+  ) {
+    return 'allow';
+  }
+  return schedule.overlapPolicy ?? defaultOverlapPolicy;
+}
+
 function toView(
   schedule: FlowsafeSchedule,
-): AnySchedule & Pick<FlowsafeSchedule, 'at' | 'completedAt'> {
+  defaultOverlapPolicy: ScheduleOverlapPolicy,
+): AnySchedule & Pick<FlowsafeSchedule, 'at' | 'completedAt'> & SchedulePolicy {
   const view = toScheduleView(schedule);
   if (!view) {
     // Unreachable for a well-formed row; return a minimal fallback rather than
@@ -1620,6 +1834,9 @@ function toView(
     ...(schedule.completedAt === undefined
       ? {}
       : { completedAt: schedule.completedAt }),
+    overlapPolicy: effectiveOverlapPolicy(schedule, defaultOverlapPolicy),
+    ...(schedule.catchUp === undefined ? {} : { catchUp: schedule.catchUp }),
+    ...(schedule.jitterMs === undefined ? {} : { jitterMs: schedule.jitterMs }),
   };
 }
 

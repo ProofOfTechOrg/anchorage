@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 export {
+  planScheduleFire,
+  previewScheduleFires,
+  type ScheduleFirePlan,
+  type ScheduleFirePreview,
+  scheduleJitterOffset,
+} from './fire-plan.js';
+export {
   FENCED_SCHEDULE_STORAGE,
   type FencedScheduleMutationCapability,
   ScheduleMutationConflictError,
