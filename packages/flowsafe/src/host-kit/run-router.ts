@@ -26,6 +26,7 @@ import {
 import {
   beginIdempotentStart,
   type ExecutionFenceWiring,
+  isPathSafeId,
   type PersistedStartResult,
   type RunSummary,
   requireStartIdempotency,
@@ -628,10 +629,16 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           ) {
             throw error;
           }
-          // Ownership is deliberately gone after terminal cleanup. Only the
-          // owner DO may authorize this replay against persisted exact
-          // principals; every other case remains the same opaque 404.
-          replayOnly = true;
+          // The start can commit its owner between the first read and the
+          // reserved-owner read.
+          replayOnly =
+            !isPathSafeId(runId) ||
+            (!(await context.canAccessReservedResource?.(
+              'run',
+              runId,
+              'write',
+            )) &&
+              !(await context.canAccessResource('run', runId, 'write')));
         }
       }
 

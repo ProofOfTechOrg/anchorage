@@ -260,21 +260,23 @@ const RUN_CONFLICT_CONDITIONS = {
  */
 export class RunTerminalConflictError extends Error {
   readonly status = 409;
+  readonly reason: {
+    readonly code: 'RUN_TERMINAL_CONFLICT';
+    readonly conflict: keyof typeof RUN_CONFLICT_CONDITIONS;
+    readonly runStatus: RunStatus;
+  };
 
   constructor(
     workflowId: string,
     runId: string,
     runStatus: RunStatus,
-    conflict:
-      | 'terminal'
-      | 'ending'
-      | 'leg-running'
-      | 'no-terminal-transition' = 'terminal',
+    conflict: keyof typeof RUN_CONFLICT_CONDITIONS = 'terminal',
   ) {
     super(
       `run '${runId}' of workflow '${workflowId}' ${RUN_CONFLICT_CONDITIONS[conflict]} with status '${runStatus}'`,
     );
     this.name = 'RunTerminalConflictError';
+    this.reason = { code: 'RUN_TERMINAL_CONFLICT', conflict, runStatus };
   }
 }
 
@@ -923,6 +925,8 @@ export type StartRunOptions = {
   readonly onPreparedStartIdentity?: (
     execution: RunExecutionIdentity,
   ) => void | Promise<void>;
+  /** @internal Terminal request received before the runtime registered the leg. */
+  readonly pendingTerminal?: () => RunTerminalStatus | undefined;
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly runOwnerGuard?: {
     readonly owner: StartIdentity['owner'];
@@ -1118,6 +1122,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     startIdentity: rawIdentity,
     agentStart: rawAgentStart,
     onPreparedStartIdentity,
+    pendingTerminal,
     runOwnerGuard: rawGuard,
     startReservation: rawReservation,
     legAbort,
@@ -1181,6 +1186,8 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   ) {
     throw new InvalidRunRequestError('onPreparedStartIdentity is malformed');
   }
+  if (pendingTerminal !== undefined && typeof pendingTerminal !== 'function')
+    throw new InvalidRunRequestError('pendingTerminal is malformed');
   let runOwnerGuard: StartRunOptions['runOwnerGuard'];
   if (rawGuard !== undefined) {
     if (
@@ -1266,6 +1273,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     startIdentity,
     agentStart,
     onPreparedStartIdentity,
+    pendingTerminal,
     runOwnerGuard,
     startReservation,
     legAbort,
@@ -1402,6 +1410,10 @@ type ActiveRun = {
   requestContext?: RequestContext;
   source?: CapturedWorkflowStorage;
   storedRunScope?: StoredRunScope;
+  pendingTerminal?: {
+    status: RunTerminalStatus;
+    principals: readonly RunLifecyclePrincipal[];
+  } | null;
 };
 
 type TerminalTransitionOptions = {
@@ -1794,9 +1806,10 @@ export class RunnerRuntime {
       );
       return await this.#withRunLock(workflowId, runId, async () => {
         const activeKey = this.#runKey(workflowId, runId);
-        const active: ActiveRun = options.legAbort
-          ? { legAbort: options.legAbort }
-          : {};
+        const active: ActiveRun = {
+          legAbort: options.legAbort,
+          pendingTerminal: null,
+        };
         if (this.#activeRuns.has(activeKey))
           throw new RunAlreadyExistsError(workflowId, runId, 'running');
         const leaveLeg = this.#registerLeg(
@@ -1937,13 +1950,25 @@ export class RunnerRuntime {
                 }
                 active.run = run;
                 engineEntered = true;
-                return {
-                  executionPromise: run.start({
-                    inputData: options.inputData,
-                    initialState: options.initialState,
-                    requestContext,
-                  }),
-                };
+                const executionPromise = run.start({
+                  inputData: options.inputData,
+                  initialState: options.initialState,
+                  requestContext,
+                });
+                const pending =
+                  active.pendingTerminal?.status ??
+                  (options.pendingTerminal &&
+                    Reflect.apply(options.pendingTerminal, undefined, []));
+                if (pending && !hasDisputedSettlement(active.lifecycle)) {
+                  this.#terminalAbortIntents.set(activeKey, pending);
+                  // Run.cancel reads storage before aborting, while start
+                  // can enter its first step during that read.
+                  run.abortController.abort();
+                  void executionPromise.catch(() => undefined);
+                  await run.cancel();
+                  active.legAbort?.abort(terminalLegAbortReason(pending));
+                }
+                return { executionPromise };
               },
             );
             const result = await executionPromise;
@@ -2218,23 +2243,36 @@ export class RunnerRuntime {
     this.#getWorkflow(workflowId);
     const prepared = await this.#withLifecycleLock(workflowId, runId, () =>
       this.#retryOnRowChange(workflowId, runId, async () => {
+        const key = this.#runKey(workflowId, runId);
         const source =
-          this.#activeRuns.get(this.#runKey(workflowId, runId))?.source ??
+          this.#activeRuns.get(key)?.source ??
           (await this.#captureWorkflowStorage(workflowId));
-        const { state, row } = await this.#readForTransition(
+        const read = await this.#readForTransition(
           source,
           workflowId,
           runId,
-        );
-        const key = this.#runKey(workflowId, runId);
+        ).catch((error: unknown) => {
+          if (!(error instanceof UnknownRunError)) throw error;
+          return error;
+        });
         const active = this.#activeRuns.get(key);
+        if (read instanceof UnknownRunError) {
+          if (
+            active?.pendingTerminal === undefined ||
+            active.storedRunScope?.rowStored ||
+            cas !== undefined
+          )
+            throw read;
+        }
         const cancelTarget = () => {
           if (!active?.run) return undefined;
           this.#terminalAbortIntents.set(key, intendedStatus);
           return { run: active.run, legAbort: active.legAbort, key };
         };
         const lifecycle = effectiveLifecycle(
-          lifecycleFromRequestContext(state.requestContext),
+          read instanceof UnknownRunError
+            ? undefined
+            : lifecycleFromRequestContext(read.state.requestContext),
           active?.lifecycle,
         );
         if (lifecycle?.terminal) return undefined;
@@ -2245,6 +2283,16 @@ export class RunnerRuntime {
               'run termination is blocked while an economic operation is disputed',
           });
         }
+        if (read instanceof UnknownRunError) {
+          if (!active) throw read;
+          active.pendingTerminal = {
+            status: intendedStatus,
+            principals: canonicalReplayPrincipals(replayPrincipals),
+          };
+          this.#terminalAbortIntents.set(key, intendedStatus);
+          return cancelTarget() ?? true;
+        }
+        const { state, row } = read;
         const existingIntent = lifecycle?.transitionIntent;
         if (
           existingIntent?.status === intendedStatus &&
@@ -2309,6 +2357,7 @@ export class RunnerRuntime {
       }),
     );
     if (!prepared) return false;
+    if (prepared === true) return true;
     try {
       await prepared.run.cancel();
     } catch (error) {

@@ -67,14 +67,14 @@ export function refusalStatus(error: unknown): number | undefined {
 }
 
 /**
- * @internal The structured reason a refusal publishes, or undefined. Two
- * channels, one renderer: RunLifecycleBlockedError is a plain Error with its
- * own `reason`; a DoStatusError subclass carries its reason on the base.
- * Anything else has no reason to publish — an unclassified fault must not grow
- * a machine-readable code it never defined.
+ * @internal The structured reason a refusal publishes, or undefined.
  */
 export function refusalReason(error: unknown): unknown {
-  if (error instanceof RunLifecycleBlockedError) return error.reason;
+  if (
+    error instanceof RunLifecycleBlockedError ||
+    error instanceof RunTerminalConflictError
+  )
+    return error.reason;
   if (error instanceof DoStatusError) return error.reason;
   return undefined;
 }

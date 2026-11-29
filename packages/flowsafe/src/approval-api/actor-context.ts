@@ -81,6 +81,11 @@ export interface ActorContext {
     resourceId: string,
     access: ResourceAccess,
   ): Promise<boolean>;
+  canAccessReservedResource?(
+    kind: ResourceKind,
+    resourceId: string,
+    access: ResourceAccess,
+  ): Promise<boolean>;
   /** Display hint only; ApprovalService remains authoritative. */
   canSelfDecide(role: ApprovalRole): boolean;
 }
@@ -191,6 +196,14 @@ export function createPrincipalActorContext(
         stored !== undefined && principalMayAccess(principal, stored, access)
       );
     },
+    canAccessReservedResource: async (kind, resourceId, access) => {
+      const stored = await resources.reservedOwner?.(kind, resourceId);
+      return (
+        stored?.kind === owner.kind &&
+        stored.id === owner.id &&
+        principalMayAccess(principal, stored, access)
+      );
+    },
     canSelfDecide: options.canSelfDecide ?? (() => false),
   };
 }
@@ -226,6 +239,7 @@ export function captureActorContext(source: ActorContext): ActorContext {
     releaseResource,
     resourceOwnerFor,
     canAccessResource,
+    canAccessReservedResource,
     canSelfDecide,
   } = source;
   const captured: ActorContext = {
@@ -248,6 +262,10 @@ export function captureActorContext(source: ActorContext): ActorContext {
       canAccessResource.call(source, kind, resourceId, access),
     canSelfDecide: (actorRole) => canSelfDecide.call(source, actorRole),
   };
+  if (canAccessReservedResource) {
+    captured.canAccessReservedResource = (kind, resourceId, access) =>
+      canAccessReservedResource.call(source, kind, resourceId, access);
+  }
   return Object.freeze(captured);
 }
 

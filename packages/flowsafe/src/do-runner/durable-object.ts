@@ -63,6 +63,7 @@ import {
 } from './remote-step-journal.js';
 import {
   lifecycleFromRequestContext,
+  type RunTerminalStatus,
   terminalCleanupFor,
 } from './run-lifecycle.js';
 import {
@@ -274,6 +275,7 @@ type RunOwnerRecovery = {
 interface RunStartFrame {
   token: string;
   unwound: boolean;
+  pendingTerminal?: RunTerminalStatus;
 }
 
 function recoveryObject(value: unknown): Record<string, unknown> {
@@ -2754,6 +2756,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
                   startIdentity,
                   startReservation,
                   runOwnerGuard: { owner, reservationToken: recovery.token },
+                  pendingTerminal: () => frame.pendingTerminal,
                   onPreparedStartIdentity: async (execution) => {
                     recovery = await this.#prepareRunOwner(recovery, execution);
                   },
@@ -3178,16 +3181,27 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     ) {
       this.#assertRunIdentity(workflowId, runId);
       const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+      if (action === 'terminate-replay' && this.#isStartLive(workflowId, runId))
+        throw new UnknownRunError(workflowId, runId);
       const runtime = this.#ensureRuntime();
-      const preflightOwner = await this.runOwnership(this.env).owner(
-        'run',
-        runId,
-      );
       if (action === 'terminate') {
-        await runtime.cancelActiveExecution(workflowId, runId, 'cancelled', [
-          principal,
-          preflightOwner ?? principal,
-        ]);
+        const preflightOwner = await this.runOwnership(this.env).owner(
+          'run',
+          runId,
+        );
+        try {
+          await runtime.cancelActiveExecution(workflowId, runId, 'cancelled', [
+            principal,
+            preflightOwner ?? principal,
+          ]);
+        } catch (error) {
+          const frame = this.#startsInFlight.get(
+            this.#inFlightKey(workflowId, runId),
+          );
+          if (!(error instanceof UnknownRunError) || !frame || frame.unwound)
+            throw error;
+          frame.pendingTerminal = 'cancelled';
+        }
       }
       return this.#withOperationLock(async () => {
         const owner = await this.runOwnership(this.env).owner('run', runId);

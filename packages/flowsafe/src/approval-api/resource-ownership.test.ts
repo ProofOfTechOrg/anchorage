@@ -129,6 +129,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
     expect(await store.reserveAll(claims, OPAL, 'token-commit')).toBe(true);
     for (const claim of claims) {
       expect(await store.owner(claim.kind, claim.resourceId)).toBeUndefined();
+      expect(await store.reservedOwner?.(claim.kind, claim.resourceId)).toEqual(
+        OPAL,
+      );
       expect(await store.claim(claim.kind, claim.resourceId, OPAL)).toBe(false);
       expect(await store.release(claim.kind, claim.resourceId, OPAL)).toBe(
         false,
@@ -139,6 +142,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
 
     for (const claim of claims) {
       expect(await store.owner(claim.kind, claim.resourceId)).toEqual(OPAL);
+      expect(
+        await store.reservedOwner?.(claim.kind, claim.resourceId),
+      ).toBeUndefined();
     }
   });
 
@@ -164,6 +170,9 @@ describe.each(stores())('%s resource reservation recovery', (_name, store) => {
 
     expect(await store.owner(existing.kind, existing.resourceId)).toEqual(OPAL);
     expect(await store.owner(created.kind, created.resourceId)).toBeUndefined();
+    expect(
+      await store.reservedOwner?.(created.kind, created.resourceId),
+    ).toBeUndefined();
   });
 
   it('inserts nothing when one claim belongs to another owner', async () => {
