@@ -853,7 +853,7 @@ const MANIFEST_FIELDS =
 const CONFIG_FIELDS =
   'id, description, inputSchema, outputSchema, execute, dryRunExecute, permissions, policies';
 const POLICY_FIELDS =
-  'networkEgress, idempotencyKeyMigration, writePermissions, evaluators, idempotencyStore, rateLimitStore, audit, fetch, credentialHeaders, requireEgressEnforcement';
+  'networkEgress, idempotencyKeyMigration, writePermissions, evaluators, idempotencyStore, rateLimitStore, rateLimitStoreFailure, audit, fetch, credentialHeaders, requireEgressEnforcement';
 
 describe('connector unknown fields', () => {
   it.each<[string, string, unknown]>([
@@ -5036,7 +5036,7 @@ describe('rate limit', () => {
     ]);
   });
 
-  it('resets the budget on window rollover', async () => {
+  it('reports the time to window rollover and resets the budget at rollover', async () => {
     // #given
     vi.useFakeTimers();
     try {
@@ -5047,7 +5047,10 @@ describe('rate limit', () => {
       });
       // #when — budget spent in this window...
       await run(tool, input);
-      await expect(run(tool, input)).rejects.toThrow(ConnectorPolicyError);
+      await expect(run(tool, input)).rejects.toMatchObject({
+        code: 'RATE_LIMIT_EXCEEDED',
+        details: { limit: 1, windowMs: 60_000, retryAfterMs: 30_000 },
+      });
       // ...the next fixed window starts fresh
       vi.setSystemTime(new Date('2026-07-07T10:01:05Z'));
       await run(tool, input);
@@ -5105,12 +5108,13 @@ describe('rate limit', () => {
     ).toEqual({ ok: true });
   });
 
-  it('fails closed and audits when the rate-limit store crashes', async () => {
+  it("fails closed and audits a rate-limit store crash with explicit 'deny'", async () => {
     // #given
     const audit = new AuditLogger();
     const { tool, execute } = makeConnector({
       permissions: { sideEffect: 'write', rateLimit: '5/min' },
       policies: {
+        rateLimitStoreFailure: 'deny',
         rateLimitStore: {
           increment: () => {
             throw new Error(PRIVATE_BACKEND_SENTINEL);
@@ -5135,6 +5139,51 @@ describe('rate limit', () => {
     expect(JSON.stringify(audit.events())).not.toContain(
       PRIVATE_BACKEND_SENTINEL,
     );
+  });
+
+  it('audits each read admitted during a rate-limit store outage', async () => {
+    class BackendUnavailable extends Error {}
+    const audit = new AuditLogger();
+    const { tool } = makeConnector({
+      permissions: { sideEffect: 'read', rateLimit: '1/min' },
+      policies: {
+        rateLimitStoreFailure: 'allow',
+        rateLimitStore: {
+          increment: async () => {
+            throw new BackendUnavailable(PRIVATE_BACKEND_SENTINEL);
+          },
+        },
+        audit,
+      },
+    });
+
+    await expect(run(tool, input)).resolves.toEqual({ ok: true });
+    await expect(run(tool, input)).resolves.toEqual({ ok: true });
+
+    const bypass = {
+      decision: 'allowed',
+      decisionCode: 'RATE_LIMIT_STORE_BYPASSED',
+      policyKind: 'rate-limit',
+      retryable: false,
+      detail: { errorClass: 'BackendUnavailable' },
+    };
+    const allowed = { decision: 'allowed', decisionCode: 'CONNECTOR_ALLOWED' };
+    expect(audit.events()).toMatchObject([bypass, allowed, bypass, allowed]);
+    expect(JSON.stringify(audit.events())).not.toContain(
+      PRIVATE_BACKEND_SENTINEL,
+    );
+  });
+
+  it("refuses the 'allow' store failure policy for a write connector", () => {
+    expect(() =>
+      makeConnector({
+        permissions: { sideEffect: 'write', rateLimit: '1/min' },
+        policies: {
+          rateLimitStore: new InMemoryRateLimitStore(),
+          rateLimitStoreFailure: 'allow',
+        },
+      }),
+    ).toThrow(/rateLimitStoreFailure.*sideEffect.*'read'/);
   });
 });
 

@@ -213,9 +213,9 @@ export interface InspectableIdempotencyStore extends IdempotencyStore {
  */
 export interface RateLimitStore {
   /**
-   * Atomically count one call against the connector's current fixed window
-   * and return the post-increment count. `now` is caller-supplied epoch ms
-   * so stores stay clock-free.
+   * Atomically count one call against the epoch-aligned fixed window
+   * containing `now` and return the post-increment count. `now` is
+   * caller-supplied epoch ms so stores stay clock-free.
    */
   increment(
     key: string,
@@ -250,6 +250,13 @@ export interface ConnectorPolicies {
   idempotencyKeyMigration?: 'legacy-writers-drained';
   /** Required when the manifest declares `rateLimit`. */
   rateLimitStore?: RateLimitStore;
+  /**
+   * `'deny'` (default) raises `ConnectorStoreError` when a rate-limit increment
+   * throws. `'allow'` admits the call and is available only to read connectors.
+   * A read connector that costs money has no rate-based spend cap during a
+   * store outage.
+   */
+  rateLimitStoreFailure?: 'deny' | 'allow';
   /** Optional audit logger for connector decisions and failures. */
   audit?: AuditLogger;
   /**

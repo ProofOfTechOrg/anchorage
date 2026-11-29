@@ -88,6 +88,7 @@ const catalogue = {
   PERMISSION_MISSING: ['required-permissions', false],
   APPROVAL_GRANT_MISSING: ['write-permissions', false],
   RATE_LIMIT_EXCEEDED: ['rate-limit', true],
+  RATE_LIMIT_STORE_BYPASSED: ['rate-limit', false],
   IDEMPOTENCY_KEY_MISSING: ['idempotency', false],
   IDEMPOTENCY_CONFLICT: ['idempotency', true],
   IDEMPOTENCY_LEGACY_AMBIGUOUS: ['idempotency-key-migration', false],
@@ -266,6 +267,7 @@ describe('connector denial metadata', () => {
     { code: 'EVALUATOR_DENIED', details: { key: 'secret' } },
     { code: 'RATE_LIMIT_EXCEEDED', details: { limit: -1 } },
     { code: 'RATE_LIMIT_EXCEEDED', details: { windowMs: Number.NaN } },
+    { code: 'RATE_LIMIT_EXCEEDED', details: { retryAfterMs: 0 } },
     {
       code: 'EGRESS_HOST_NOT_DECLARED',
       details: { host: 'https://x.test/private' },

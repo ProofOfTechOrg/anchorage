@@ -26,6 +26,7 @@ import {
   captureConnectorDenialMetadata,
   captureConnectorEvaluatorMetadata,
   connectorErrorDecision,
+  errorConstructorName,
   isInstanceOf,
   readProperty,
 } from '../connector-decision.js';
@@ -984,6 +985,21 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       `connector ${id}: permissions.background is only allowed on a read-only connector (sideEffect 'read'); a ${manifest.sideEffect}-class connector is foreground-only in v1`,
     );
   }
+  const rateLimitStoreFailure = policies.rateLimitStoreFailure;
+  if (
+    rateLimitStoreFailure !== undefined &&
+    rateLimitStoreFailure !== 'deny' &&
+    rateLimitStoreFailure !== 'allow'
+  ) {
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure must be 'deny' or 'allow'`,
+    );
+  }
+  if (rateLimitStoreFailure === 'allow' && manifest.sideEffect !== 'read') {
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure 'allow' requires permissions.sideEffect 'read'`,
+    );
+  }
   const rateLimitSpec =
     manifest.rateLimit !== undefined
       ? parseRateLimit(id, manifest.rateLimit)
@@ -1221,15 +1237,21 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       );
     }
     const budgetKey = scope === undefined ? id : `${scope}:${id}`;
+    const now = Date.now();
     let count: number;
     try {
       count = await rateLimit.store.increment(
         budgetKey,
         rateLimit.windowMs,
-        Date.now(),
+        now,
       );
     } catch (error) {
-      // Fail closed: an unbudgeted execution would break the declared cap.
+      if (rateLimitStoreFailure === 'allow') {
+        record(requestContext, 'allowed', 'RATE_LIMIT_STORE_BYPASSED', {
+          detail: { errorClass: errorConstructorName(error) },
+        });
+        return;
+      }
       const failure = new ConnectorStoreError(id, 'rate-limit', 'increment', {
         cause: error,
       });
@@ -1242,7 +1264,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     if (count > rateLimit.limit) {
       deny(requestContext, 'rate-limit', `exceeded ${manifest.rateLimit}`, {
         code: 'RATE_LIMIT_EXCEEDED',
-        details: { limit: rateLimit.limit, windowMs: rateLimit.windowMs },
+        details: {
+          limit: rateLimit.limit,
+          windowMs: rateLimit.windowMs,
+          retryAfterMs: rateLimit.windowMs - (now % rateLimit.windowMs),
+        },
       });
     }
   }

@@ -10,6 +10,7 @@ import {
   ConnectorPolicyError,
   ConnectorValidationError,
   captureConnectorDenialMetadata,
+  errorConstructorName,
   isConnectorDecisionCode,
 } from '../connector-decision.js';
 import {
@@ -672,24 +673,6 @@ function errorMessage(error: unknown): string {
           : String(error);
   } catch {
     return 'unreadable error';
-  }
-}
-
-/**
- * The connector owns `constructor.name`, so the reason carries it only when it
- * is a plain identifier of at most 64 characters. Anything else joins the
- * unavailable and unreadable names as `unknown`.
- */
-const CONSTRUCTOR_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
-
-function errorConstructorName(value: unknown): string {
-  try {
-    const name = Object.getPrototypeOf(value)?.constructor?.name;
-    return typeof name === 'string' && CONSTRUCTOR_NAME_PATTERN.test(name)
-      ? name
-      : 'unknown';
-  } catch {
-    return 'unknown';
   }
 }
 
