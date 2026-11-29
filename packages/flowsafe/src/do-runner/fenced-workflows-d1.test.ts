@@ -44,6 +44,7 @@ import {
   RunLifecycleBlockedError,
   RunSettledConflictError,
 } from './run-lifecycle.js';
+import { RunnerRuntime } from './runtime.js';
 import {
   StartIdempotencyStore,
   type StartReservationReading,
@@ -3864,6 +3865,49 @@ describe('settled-row guard on unscoped persistence', () => {
       },
     });
     expect(selected).toEqual(['run']);
+  });
+
+  it('settles an expired legacy snapshot and completes terminal cleanup', async () => {
+    const h = await fixture();
+    const runtime = new RunnerRuntime({ storage: h.storage });
+    runtime.register(h.workflow);
+    await persist(
+      h.domain,
+      snapshot('running', { version: 1, revision: 1, deadlineAt: 5 }),
+    );
+    makeUnreadable(h);
+
+    await expect(
+      sweepExpiredRunDeadlines(h.db, {
+        now: () => 1_000,
+        transition: async (candidate, now) => {
+          const result = await runtime.timeOut(
+            candidate.workflowId,
+            candidate.runId,
+            {
+              expectedRevision: candidate.revision,
+              expectedDeadlineAt: candidate.deadlineAt,
+            },
+            now,
+          );
+          await runtime.completeTerminalCleanup(
+            candidate.workflowId,
+            candidate.runId,
+            result.cleanup.revision,
+            now,
+          );
+        },
+      }),
+    ).resolves.toBe(1);
+    const [row] = h.rows() as { snapshot: string }[];
+    expect(JSON.parse(row?.snapshot ?? 'null')).toMatchObject({
+      status: 'timed_out',
+      requestContext: {
+        [RUN_LIFECYCLE_CONTEXT_KEY]: {
+          terminal: { status: 'timed_out', cleanupCompletedAt: 1_000 },
+        },
+      },
+    });
   });
 
   it.each([

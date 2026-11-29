@@ -1666,6 +1666,97 @@ describe('createFlowsafeWorker fetch pipeline', () => {
 });
 
 describe('createFlowsafeWorker maintenance duties', () => {
+  const config = {
+    workflows: WORKFLOWS,
+    systemPrincipalId: 'composer-system',
+    buildVerifier: () => staticTokenVerifier(ACTORS),
+    maintenance: { sweepIntervalMs: 60_000, purgeIntervalMs: 60_000 },
+  } satisfies FlowsafeWorkerConfig<FlowsafeWorkerEnv>;
+
+  function maintenanceState() {
+    const data = new Map<string, unknown>();
+    let alarmAt: number | null = null;
+    const transaction: MaintenanceStorageTransaction = {
+      get: async <T>(key: string) => data.get(key) as T | undefined,
+      put: async (key, value) => {
+        data.set(key, value);
+      },
+      setAlarm: async (value) => {
+        alarmAt = Number(value);
+      },
+    };
+    return {
+      id: { name: MAINTENANCE_INSTANCE_NAME },
+      storage: {
+        get: transaction.get,
+        getAlarm: async () => alarmAt,
+        setAlarm: transaction.setAlarm,
+        transaction: async <T>(
+          run: (storage: MaintenanceStorageTransaction) => Promise<T>,
+        ) => run(transaction),
+      },
+    };
+  }
+
+  it.each([
+    '/admin/inventory',
+    '/admin/execution-fence',
+    '/admin/maintenance-status',
+  ])('sends no-store on success and refusal for %s', async (path) => {
+    const worker = makeWorker(config);
+    const { env, ctx } = makeEnv();
+    const credential = 'a'.repeat(32);
+    env.MAINTENANCE_ADMIN_SECRET = credential;
+    const Maintenance = createFlowsafeMaintenanceDurableObject(config);
+    const maintenance = new Maintenance(maintenanceState(), env);
+    env.MAINTENANCE = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: (input, init) => maintenance.fetch(new Request(input, init)),
+      }),
+    };
+
+    const url = `http://host${path}`;
+    const success = await worker.fetch(
+      new Request(url, { headers: { authorization: `Bearer ${credential}` } }),
+      env,
+      ctx,
+    );
+    expect(success.status).toBe(200);
+    expect(success.headers.get('cache-control')).toBe('no-store');
+
+    const refusal = await worker.fetch(new Request(url), env, ctx);
+    expect(refusal.status).toBe(401);
+    expect(refusal.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('reports an unknown error when a schedule tick fails with empty text', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    capturedLogs();
+    const { env } = makeEnv();
+    const Maintenance = createFlowsafeMaintenanceDurableObject({
+      ...config,
+      maintenance: { ...config.maintenance, tickIntervalMs: 1_000 },
+      scheduleTick: () => () => Promise.reject(''),
+    });
+    const maintenance = new Maintenance(maintenanceState(), env);
+    const headers = deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET);
+    const ensured = await maintenance.fetch(
+      new Request('http://maintenance/ensure', { method: 'POST', headers }),
+    );
+    expect(ensured.status).toBe(200);
+
+    for (let alarm = 0; alarm < 4; alarm += 1) await maintenance.alarm();
+
+    const status = await maintenance.fetch(
+      new Request('http://maintenance/status', { headers }),
+    );
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      lastTickError: 'unknown error',
+    });
+  });
+
   it('schedules the configured remote-step expiry duty and reports its health', async () => {
     const now = 100_000;
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -1673,12 +1764,6 @@ describe('createFlowsafeWorker maintenance duties', () => {
     const { env } = makeEnv();
     const tick = vi.fn(async () => ({ settled: 1 }));
     const builder = vi.fn(() => tick);
-    const config = {
-      workflows: WORKFLOWS,
-      systemPrincipalId: 'composer-system',
-      buildVerifier: () => staticTokenVerifier(ACTORS),
-      maintenance: { sweepIntervalMs: 60_000, purgeIntervalMs: 60_000 },
-    } satisfies FlowsafeWorkerConfig<FlowsafeWorkerEnv>;
     const active = {
       ...config,
       maintenance: {
@@ -1694,30 +1779,6 @@ describe('createFlowsafeWorker maintenance duties', () => {
       }),
     ).toThrow(/remoteStepExpiryIntervalMs and remoteStepExpiryTick/);
 
-    const state = () => {
-      const data = new Map<string, unknown>();
-      let alarmAt: number | null = null;
-      const transaction: MaintenanceStorageTransaction = {
-        get: async <T>(key: string) => data.get(key) as T | undefined,
-        put: async (key, value) => {
-          data.set(key, value);
-        },
-        setAlarm: async (value) => {
-          alarmAt = Number(value);
-        },
-      };
-      return {
-        id: { name: MAINTENANCE_INSTANCE_NAME },
-        storage: {
-          get: transaction.get,
-          getAlarm: async () => alarmAt,
-          setAlarm: transaction.setAlarm,
-          transaction: async <T>(
-            run: (storage: MaintenanceStorageTransaction) => Promise<T>,
-          ) => run(transaction),
-        },
-      };
-    };
     const ensure = () =>
       new Request('http://maintenance/ensure', {
         method: 'POST',
@@ -1728,12 +1789,12 @@ describe('createFlowsafeWorker maintenance duties', () => {
         headers: deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET),
       });
     const Disabled = createFlowsafeMaintenanceDurableObject(config);
-    const disabled = new Disabled(state(), env);
+    const disabled = new Disabled(maintenanceState(), env);
     expect(await (await disabled.fetch(ensure())).json()).not.toHaveProperty(
       'nextRemoteStepExpiryAt',
     );
     const Enabled = createFlowsafeMaintenanceDurableObject(active);
-    const enabled = new Enabled(state(), env);
+    const enabled = new Enabled(maintenanceState(), env);
     expect(await (await enabled.fetch(ensure())).json()).toMatchObject({
       nextRemoteStepExpiryAt: now,
     });

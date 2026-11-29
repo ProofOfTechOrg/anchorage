@@ -398,10 +398,9 @@ export interface ScheduleTickAuditEvent {
   /** Infrastructure-verified deployment tag for audit attribution. */
   deploymentTag?: string;
   /**
-   * The fire's target kind. A stored kind other than `agent` is audited as
-   * `workflow`, as the tick dispatches it. A deferred fire settled without a
-   * dispatch record that parses names its schedule's target as the store reads
-   * it at settlement.
+   * The fire's target kind, with `workflow` as the audit label for an unknown
+   * kind. A deferred fire settled without a dispatch record that parses names
+   * its schedule's target as the store reads it at settlement.
    */
   target: 'workflow' | 'agent';
   outcome: ScheduleFireOutcome;
@@ -913,10 +912,6 @@ function isPermanentDispatchError(error: unknown): boolean {
   return status === 400 || status === 403 || status === 404 || status === 422;
 }
 
-/**
- * The audit target of a stored target kind: the tick dispatches every kind
- * other than `agent` as a workflow, so the audit names it the same way.
- */
 function auditTargetOfKind(kind: unknown): ScheduleTickAuditEvent['target'] {
   return kind === 'agent' ? 'agent' : 'workflow';
 }
@@ -1539,23 +1534,35 @@ export function createScheduleTick(
   };
 
   const targetPreflight = (
-    schedule: FlowsafeSchedule,
+    scheduleId: string,
+    storedTarget: FlowsafeSchedule['target'],
     creatorRole: ApprovalRole | undefined,
   ): TargetPreflight => {
-    let decision: ReturnType<ScheduleTargetPolicy['authorize']> | undefined;
-    try {
-      if (creatorRole !== undefined) {
-        decision = options.targetPolicy.authorize(schedule.target, creatorRole);
-      }
-    } catch {
-      // Corrupt rows still need a claim to record the refusal.
-    }
-    if (!decision?.allowed) {
-      const reason = decision?.reason ?? 'invalid-creator-role';
+    const { type: targetKind } = storedTarget;
+    if (targetKind !== 'workflow' && targetKind !== 'agent') {
+      const reason = 'unknown-target-kind';
       return { reason, error: reason };
     }
 
-    const deepField = deepScheduleTargetField(schedule.target);
+    let targetDecision:
+      | ReturnType<ScheduleTargetPolicy['authorize']>
+      | undefined;
+    try {
+      if (creatorRole !== undefined) {
+        targetDecision = options.targetPolicy.authorize(
+          storedTarget,
+          creatorRole,
+        );
+      }
+    } catch {
+      // A policy exception is settled as a refusal after the claim.
+    }
+    if (!targetDecision?.allowed) {
+      const reason = targetDecision?.reason ?? 'invalid-creator-role';
+      return { reason, error: reason };
+    }
+
+    const deepField = deepScheduleTargetField(storedTarget);
     if (deepField !== undefined) {
       return {
         reason: 'input-too-deep',
@@ -1563,18 +1570,18 @@ export function createScheduleTick(
       };
     }
 
-    if (schedule.target.type === 'agent') {
-      const target = normalizeAndSanitizeAgentTarget(
-        schedule.id,
-        schedule.target,
+    if (targetKind === 'agent') {
+      const agentTarget = normalizeAndSanitizeAgentTarget(
+        scheduleId,
+        storedTarget,
       );
-      return target
-        ? { target }
+      return agentTarget
+        ? { target: agentTarget }
         : { reason: 'invalid-agent-target', error: 'invalid agent target' };
     }
-    const target = normalizeAndSanitizeWorkflowTarget(schedule.target);
-    return target
-      ? { target }
+    const workflowTarget = normalizeAndSanitizeWorkflowTarget(storedTarget);
+    return workflowTarget
+      ? { target: workflowTarget }
       : { reason: 'invalid-workflow-target', error: 'invalid workflow target' };
   };
 
@@ -1690,7 +1697,8 @@ export function createScheduleTick(
     mutationEpoch: number | undefined,
     pass: ScheduleTickPass,
   ): Promise<void> => {
-    const targetType = auditTargetOfKind(schedule.target.type);
+    const storedTarget = schedule.target;
+    const targetType = auditTargetOfKind(storedTarget.type);
     const oneOff = schedule.at !== undefined;
     // 1. Compute the next fire time. A corrupt cron cannot be advanced — the
     // facade validates cron at create, so this is a defense-in-depth edge. We do
@@ -1731,7 +1739,7 @@ export function createScheduleTick(
     } catch {
       // Legacy rows without a creator role can be claimed for audit.
     }
-    const preflight = targetPreflight(schedule, creatorRole);
+    const preflight = targetPreflight(schedule.id, storedTarget, creatorRole);
     const owner = await options.ownership?.owner('schedule', schedule.id);
     const scheduleOrigin: ScheduleOrigin = {
       id: schedule.id,
@@ -1756,19 +1764,19 @@ export function createScheduleTick(
 
     const dispatchId = mintPathSafeId('scheduleTrigger');
     if ('target' in preflight && admit) {
-      const { target } = preflight;
+      const { target: preparedTarget } = preflight;
       const input: ScheduleAdmissionInput = {
         schedule: scheduleOrigin,
         target:
-          target.type === 'agent'
+          preparedTarget.type === 'agent'
             ? {
                 kind: 'agent',
-                agentId: target.agentId,
-                ...(target.threadId === undefined
+                agentId: preparedTarget.agentId,
+                ...(preparedTarget.threadId === undefined
                   ? {}
-                  : { threadId: target.threadId }),
+                  : { threadId: preparedTarget.threadId }),
               }
-            : { kind: 'workflow', workflowId: target.workflowId },
+            : { kind: 'workflow', workflowId: preparedTarget.workflowId },
         dispatchId,
         ...(options.deploymentTag === undefined
           ? {}
@@ -1885,7 +1893,7 @@ export function createScheduleTick(
     const recordPublished = (
       auditTarget: ScheduleTickAuditEvent['target'],
       dispatchedRunId: string,
-      dispatch: ScheduleTickDispatchRef,
+      dispatchRef: ScheduleTickDispatchRef,
     ): Promise<boolean> =>
       settleTrigger(
         result,
@@ -1895,7 +1903,7 @@ export function createScheduleTick(
             runId: dispatchedRunId,
             outcome: 'published',
             error: undefined,
-            metadata: fireMetadata({ dispatchRef: dispatch }),
+            metadata: fireMetadata({ dispatchRef }),
           }),
         'fired',
         {
@@ -1907,6 +1915,7 @@ export function createScheduleTick(
         dispatchedRunId,
       );
 
+    // 4. The claim consumes the occurrence even when preflight refuses it.
     if ('reason' in preflight) {
       await recordUndispatched(
         targetType,
