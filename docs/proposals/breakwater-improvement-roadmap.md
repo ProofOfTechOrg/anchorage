@@ -21,7 +21,7 @@ The goal is not to maximize the number of RBAC features. The goal is to make
 the controls we claim unavoidable, correctly attributed, independently
 testable, and appropriately placed.
 
-## Executive Priorities
+## Executive priorities
 
 | Priority | Improvement | Why |
 |---|---|---|
@@ -35,9 +35,9 @@ testable, and appropriately placed.
 | **Shipped** | Agent permission authorization without role inheritance | Flowsafe resolves trusted principals through a versioned host policy and enforces all required permissions |
 | **Shipped** | Optional connector invocation permissions | `PermissionManifest.requiredPermissions` is enforced against the trusted principal-permissions projection before dry-run and approval — authorization and approval answer different questions |
 | **Shipped** | Secure single-deployment policy preset | `singleTenantConnectorPolicies()` validates durable stores, audit, egress, permission wiring, background policy, and deployment-wide isolation posture |
-| **P1** | Add manifest-conformance tooling and stronger egress posture | Runtime safety depends on honest manifests and use of `runtime.fetch` |
+| **Shipped in 0.14.0** | Connector conformance and egress posture | [Connector interface](../connector-interface.md#assert-connector-conformance) |
 | **Shipped** | Fail closed on known agent-output enforcement gaps | The guarded handle rejects structured output; processor-visible object chunks are canonicalized and missing required coverage aborts |
-| **P1** | Introduce stable decision codes and richer audit correlation | Reason strings are not a durable API for alerts, metrics, or incident response |
+| **Shipped in 0.14.0** | Connector decision codes and audit classification | [Connector decision codes](../connector-interface.md#connector-decision-codes) |
 | **P2** | Add policy bundles, versioning, and drift reporting | Useful once several agents/connectors share centrally managed policy |
 | **P2** | Add stricter rate-limit algorithms and operational maintenance | Fixed windows and durable stores need production-scale alternatives and cleanup |
 | **P2** | Rationalize overlap with new Mastra features on every upgrade | Mastra now supplies auth, processors, approval, hooks, and observability that should be reused where appropriate |
@@ -311,13 +311,12 @@ that mints no projection, same connector with changed arguments, missing
 isolation scope, undeclared egress, duplicate idempotency key, and audit
 sink failure.
 
-### Cross-Cutting: Make Implementation Status Unambiguous
+### Cross-cutting: Make implementation status unambiguous
 
 The documentation currently contains a mixture of shipped contracts, design
 documents, sketches, and composed flowsafe behavior. Some broad descriptions
 still say breakwater wraps workflow surfaces even though workflow route RBAC is
-implemented by flowsafe. The model gateway is described as an enforcement
-mechanism but is not yet a shipped breakwater API.
+implemented by flowsafe. See the [model gateway proposal](model-gateway-policy.md) for its partial implementation status.
 
 Apply a consistent status marker to every architecture claim:
 
@@ -439,15 +438,12 @@ The preset requires:
 
 Construction rejects contradictory or incomplete configurations before the first call. See [Connector interface](../connector-interface.md#apply-the-physical-deployment-preset) for the supported contract.
 
-### 12. Improve Manifest Honesty and Egress Assurance
+### 12. Improve manifest honesty and egress assurance
 
-Runtime egress enforcement is strong only when connector network traffic uses
-`ConnectorRuntime.fetch`.
+Breakwater 0.14.0 shipped [`assertConnectorConformance`](../connector-interface.md#assert-connector-conformance) and [`connectorEgressPosture`](../breakwater-architecture.md#egress-boundary).
 
-Add:
+Remaining work includes the following items.
 
-- A connector conformance test kit that exercises declared hosts, undeclared
-  hosts, redirect hops, dry-run, approval, idempotency, and rate limits.
 - A lint rule or review check forbidding global `fetch` in connector modules.
 - Documented adapters for common vendor SDK custom-fetch/transport options.
 - A manifest inventory command that lists side-effect class, egress, approval,
@@ -479,19 +475,16 @@ Historical limitations that motivated this section:
 - The stream hold-back implementation depends on a Mastra reprocessing state
   key guarded by compatibility tests (still true; unchanged).
 
-### 14. Add Stable Decision Codes and Safe Error Surfaces
+### 14. Add stable decision codes and safe error surfaces
 
-Human-readable reason strings should not be used as programmatic identifiers.
-Add stable codes such as:
+Breakwater 0.14.0 shipped `ConnectorDecisionCode` and the associated connector error and audit fields. See [Connector decision codes](../connector-interface.md#connector-decision-codes).
+
+Stable decision codes for agent RBAC and policy evaluation failures remain planned, for example:
 
 ```text
 RBAC_ACTOR_MISSING
 RBAC_ROLE_DENIED
 AUTHZ_PERMISSION_DENIED
-CONNECTOR_APPROVAL_MISSING
-CONNECTOR_EGRESS_DENIED
-CONNECTOR_ISOLATION_SCOPE_MISSING
-CONNECTOR_RATE_LIMITED
 POLICY_CLASSIFIER_FAILED_CLOSED
 ```
 
@@ -505,17 +498,14 @@ Separate:
 Do not echo detected secrets, full URLs with query strings, private policy
 configuration, or unnecessary allowed-role lists to untrusted clients.
 
-### 15. Strengthen RBAC Configuration Validation
+### 15. Strengthen RBAC configuration validation
 
-Small improvements to the current middleware:
+Breakwater 0.6.0 shipped configurable RBAC audit resources. Breakwater 0.16.0 shipped runtime validation of `RBACMiddleware.allowedRoles` and snapshots actor fields during authorization. See [Audit and metrics](../breakwater-architecture.md#audit-and-metrics) and the [Breakwater changelog](../../packages/breakwater/CHANGELOG.md#0160).
 
-- Require a non-empty, normalized actor ID at the default context seam.
-- Runtime-validate `allowedRoles`, not only through TypeScript types.
-- Reject duplicate or invalid configured roles at construction.
-- Accept a resource/agent identifier for audit attribution.
+Remaining work includes the following items.
+
+- Require a normalized actor ID at the default context seam.
 - Make role-denial reasons safe for public propagation.
-- Define behavior when `getActor` returns a mutable object; copy only validated
-  fields.
 - Add an optional permission/authorization evaluator without changing the organization-agnostic `Actor` contract.
 
 Treat validation tightening as a versioned behavior change because JavaScript
@@ -570,7 +560,9 @@ Fail CI only for declared security invariants; warn for advisory improvements.
 This prevents a reporting tool from claiming controls are globally installed
 when only the library primitive exists.
 
-### 18. Improve Rate-Limit and Store Operations
+### 18. Improve rate-limit and store operations
+
+Breakwater 0.11.0 shipped atomic fixed-window rollover cleanup. See [Rate-limit store](../connector-interface.md#rate-limit-store).
 
 Keep the existing fixed-window contract for compatibility, but allow pluggable
 algorithms for stricter workloads:
@@ -578,8 +570,8 @@ algorithms for stricter workloads:
 - Token bucket or GCRA for smoother hard limits.
 - Separate principal, workflow, connector, and deployment budgets.
 - Explicit retry-after metadata.
-- Store cleanup/compaction for old rate buckets, completed idempotency records,
-  and abandoned pending reservations.
+- Periodic cleanup and compaction for old rate buckets, completed idempotency
+  records, and abandoned pending reservations.
 - Metrics for replay, join, reserve contention, stale takeover, denial, and
   store latency.
 - Capacity and failure-mode documentation for D1.
@@ -631,10 +623,9 @@ For each Mastra upgrade:
 Do not replace an enforced connector boundary with an agent-only hook merely
 because both can block a normal agent tool call.
 
-### 21. Harden Agent CLI Execution at the Infrastructure Boundary
+### 21. Harden Agent CLI execution at the infrastructure boundary
 
-The CLI connectors already avoid a shell, gate writes, support dry-run, and
-bound time/output. Higher-assurance deployments should additionally provide:
+[Production isolation guidance](../agent-cli-connectors.md#production-isolation) is available. A reference sandbox deployment remains planned with the following controls.
 
 - A dedicated container/VM or operating-system sandbox.
 - Workspace path allowlists and canonicalization.
@@ -719,19 +710,18 @@ The shipped host deliberately omits a public raw-resume route. It accepts struct
 ### Phase D: Connector assurance
 
 1. ~~Publish secure policy presets.~~ Shipped as `singleTenantConnectorPolicies()`.
-2. Add connector conformance tests and global-fetch linting.
+2. Connector conformance and egress posture shipped in Breakwater 0.14.0. Global-fetch linting remains planned.
 3. Generate the manifest/policy coverage report.
 4. Close structured-output policy coverage. Shipped fail-closed refusal; gated support still requires a pre-persistence seam (see §13).
-5. Add stable decision codes.
+5. Connector decision codes shipped in Breakwater 0.14.0. Agent RBAC decision codes remain planned.
 
 ### Phase E: Operations and scale
 
 1. Version policy bundles and report drift.
 2. Add stricter rate algorithms where required.
-3. Add store maintenance and contention metrics.
+3. Add periodic store maintenance and contention metrics.
 4. Make audit-export health and loss visible.
-5. Add infrastructure sandbox guidance and reference deployment for agent
-   CLIs.
+5. Publish a reference sandbox deployment for agent CLIs.
 
 ## Definition of Done for “Breakwater-Protected Agent”
 
