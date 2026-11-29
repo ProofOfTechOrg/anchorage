@@ -273,6 +273,25 @@ export class AuditLogger {
     );
   }
 
+  /** @internal Report a thrown record to the configured audit failure observer. */
+  static recordWithErrorReporting(
+    audit: AuditLogger | undefined,
+    event: Omit<AuditEvent, 'timestamp'>,
+  ): void {
+    try {
+      audit?.record(event);
+    } catch (error) {
+      if (audit && #onSinkError in audit && audit.#onSinkError) {
+        audit.#reportSinkError(error, {
+          timestamp: new Date().toISOString(),
+          ...event,
+        });
+      } else {
+        console.warn('Breakwater: audit record failed');
+      }
+    }
+  }
+
   /** Stamp, buffer, and optionally export an audit event. */
   record(event: Omit<AuditEvent, 'timestamp'>): AuditEvent {
     const stamped: AuditEvent = {

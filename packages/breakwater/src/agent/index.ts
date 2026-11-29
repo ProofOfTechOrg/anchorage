@@ -398,7 +398,11 @@ export type GuardedAgentConfig<
    * every scheduled, signal, service, and agent-delegated entry.
    */
   allowedPrincipalKinds?: readonly PrincipalKind[];
-  /** Optional synchronous authorization after the principal kind and role checks. */
+  /**
+   * Optional synchronous authorization after the principal kind and role checks.
+   * Each direct `generate` or `stream` call uses a shallow copy of the
+   * caller's request context. Writes to context entries affect only that copy.
+   */
   authorize?: ActorAuthorizationEvaluator;
   /**
    * Origins user file and image parts may name as network URLs, regardless of

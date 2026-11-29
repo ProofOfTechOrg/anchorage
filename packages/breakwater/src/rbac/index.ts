@@ -23,7 +23,6 @@ import type { Actor, Role } from './actor.js';
 import {
   type ActorAuthorizationEvaluator,
   authorizeActor,
-  isNormalizedActorId,
 } from './authorize.js';
 import {
   assertPrincipalKinds,
@@ -79,7 +78,7 @@ export function actorFromRequestContext(
   const candidate = value as Partial<Actor>;
   if (
     typeof candidate.id !== 'string' ||
-    !isNormalizedActorId(candidate.id) ||
+    candidate.id.trim() === '' ||
     typeof candidate.role !== 'string'
   ) {
     return undefined;
@@ -128,7 +127,10 @@ export interface RBACMiddlewareOptions {
    * not a {@link PRINCIPAL_KINDS} member, is an audited denial.
    */
   getActor?: (args: ProcessInputArgs) => Actor | undefined;
-  /** Optional synchronous authorization after the principal kind and role checks. */
+  /**
+   * Optional synchronous authorization after the principal kind and role checks.
+   * Without a configured `resource`, the evaluator receives `'breakwater-rbac'`.
+   */
   authorize?: ActorAuthorizationEvaluator;
 }
 
@@ -166,10 +168,6 @@ export class RBACMiddleware implements Processor<'breakwater-rbac'> {
       options.allowedPrincipalKinds,
       'RBACMiddleware',
     );
-    // A logger that cannot record would throw at the first decision, before
-    // the denial, and Mastra's durable preparation runs the model past that
-    // error. A present value without a callable `record`, null included, is
-    // therefore refused rather than read as omitted.
     const audit = options.audit;
     if (
       audit !== undefined &&

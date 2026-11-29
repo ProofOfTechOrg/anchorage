@@ -2,9 +2,12 @@
 
 import type { RequestContext } from '@mastra/core/request-context';
 
-import { agentDecisionReason } from '../agent-decision.js';
 import {
-  type AuditLogger,
+  type AgentDecisionCode,
+  agentDecisionReason,
+} from '../agent-decision.js';
+import {
+  AuditLogger,
   agentAuditDetail,
   malformedAgentAuditContextEvent,
 } from '../audit/index.js';
@@ -78,7 +81,42 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
     options.resource,
     null,
   );
-  if (malformedAuditContext) options.audit?.record(malformedAuditContext);
+
+  function recordMalformedAuditContext(): void {
+    if (malformedAuditContext) {
+      AuditLogger.recordWithErrorReporting(
+        options.audit,
+        malformedAuditContext,
+      );
+    }
+  }
+
+  function deny(
+    code: AgentDecisionCode,
+    actor: Actor | null,
+    reason: string,
+    decision: 'denied' | 'error' = 'denied',
+  ): never {
+    const denialReason = agentDecisionReason(code);
+    try {
+      if (options.audit) {
+        recordMalformedAuditContext();
+        AuditLogger.recordWithErrorReporting(options.audit, {
+          actor,
+          action: 'agent.input.authorize',
+          resource: options.resource,
+          decision,
+          decisionCode: code,
+          reason,
+          detail: agentAuditDetail(options.requestContext),
+        });
+      }
+    } finally {
+      // Mastra's durable preparation needs the denial tripwire to stop after an audit error.
+      options.deny(denialReason);
+    }
+  }
+
   // A lookup that throws, a getter included, is denied rather than rethrown:
   // Mastra's durable preparation runs the model past an input processor's
   // error that is not a tripwire. The thrown value can carry the credential
@@ -87,17 +125,7 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   try {
     fields = actorFieldsOf(options.resolveActor());
   } catch {
-    const code = 'RBAC_ACTOR_LOOKUP_FAILED';
-    options.audit?.record({
-      actor: null,
-      action: 'agent.input.authorize',
-      resource: options.resource,
-      decision: 'error',
-      decisionCode: code,
-      reason: ACTOR_LOOKUP_FAILED,
-      detail: agentAuditDetail(options.requestContext),
-    });
-    options.deny(agentDecisionReason(code));
+    deny('RBAC_ACTOR_LOOKUP_FAILED', null, ACTOR_LOOKUP_FAILED, 'error');
   }
   const id = fields?.id;
   const role = fields?.role;
@@ -107,36 +135,22 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
     !isNormalizedActorId(id) ||
     typeof role !== 'string'
   ) {
-    const code = 'RBAC_ACTOR_MISSING';
-    const reason = "no actor in request context (key 'breakwater.actor')";
-    options.audit?.record({
-      actor: null,
-      action: 'agent.input.authorize',
-      resource: options.resource,
-      decision: 'denied',
-      decisionCode: code,
-      reason,
-      detail: agentAuditDetail(options.requestContext),
-    });
-    options.deny(agentDecisionReason(code));
+    deny(
+      'RBAC_ACTOR_MISSING',
+      null,
+      "no actor in request context (key 'breakwater.actor')",
+    );
   }
   // Kind before role, and fail closed on an UNDECLARED kind: a host that has not
   // thought about automation must not have its human role allowlist quietly
   // answer a question about a scheduled job. An undeclared kind is not echoed,
   // since it can be any value a custom lookup returns.
   if (!isDeclaredKind(declaredKind)) {
-    const code = 'RBAC_PRINCIPAL_KIND_UNDECLARED';
-    const reason = 'principal kind is not declared';
-    options.audit?.record({
-      actor: null,
-      action: 'agent.input.authorize',
-      resource: options.resource,
-      decision: 'denied',
-      decisionCode: code,
-      reason,
-      detail: agentAuditDetail(options.requestContext),
-    });
-    options.deny(agentDecisionReason(code));
+    deny(
+      'RBAC_PRINCIPAL_KIND_UNDECLARED',
+      null,
+      'principal kind is not declared',
+    );
   }
   const actor: Actor = {
     id,
@@ -146,18 +160,11 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   const allowedKinds = options.allowedPrincipalKinds;
   const kind = declaredKind ?? 'human';
   if (!allowedKinds.includes(kind)) {
-    const code = 'RBAC_PRINCIPAL_KIND_DENIED';
-    const reason = `principal kind '${kind}' is not in allowed kinds [${allowedKinds.join(', ')}]`;
-    options.audit?.record({
+    deny(
+      'RBAC_PRINCIPAL_KIND_DENIED',
       actor,
-      action: 'agent.input.authorize',
-      resource: options.resource,
-      decision: 'denied',
-      decisionCode: code,
-      reason,
-      detail: agentAuditDetail(options.requestContext),
-    });
-    options.deny(agentDecisionReason(code));
+      `principal kind '${kind}' is not in allowed kinds [${allowedKinds.join(', ')}]`,
+    );
   }
   // Roles describe human authority, so they are authoritative only for humans.
   // An automated principal carries a role solely because `Actor.role` is
@@ -165,18 +172,11 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
   // the host projected, or forcing hosts to add that role to `allowedRoles` and
   // thereby admitting real humans holding it.
   if (kind === 'human' && !options.allowedRoles.includes(actor.role)) {
-    const code = 'RBAC_ROLE_DENIED';
-    const reason = `role '${actor.role}' is not in allowed roles [${options.allowedRoles.join(', ')}]`;
-    options.audit?.record({
+    deny(
+      'RBAC_ROLE_DENIED',
       actor,
-      action: 'agent.input.authorize',
-      resource: options.resource,
-      decision: 'denied',
-      decisionCode: code,
-      reason,
-      detail: agentAuditDetail(options.requestContext),
-    });
-    options.deny(agentDecisionReason(code));
+      `role '${actor.role}' is not in allowed roles [${options.allowedRoles.join(', ')}]`,
+    );
   }
   const authorize = options.authorize;
   if (authorize !== undefined) {
@@ -196,23 +196,15 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
     }
     if (decision !== true) {
       const denied = decision === false;
-      const code = denied
-        ? 'AUTHZ_PERMISSION_DENIED'
-        : 'AUTHZ_EVALUATOR_FAILED';
-      options.audit?.record({
+      deny(
+        denied ? 'AUTHZ_PERMISSION_DENIED' : 'AUTHZ_EVALUATOR_FAILED',
         actor,
-        action: 'agent.input.authorize',
-        resource: options.resource,
-        decision: denied ? 'denied' : 'error',
-        decisionCode: code,
-        reason: denied
-          ? 'authorization denied'
-          : 'authorization evaluator failed',
-        detail: agentAuditDetail(options.requestContext),
-      });
-      options.deny(agentDecisionReason(code));
+        denied ? 'authorization denied' : 'authorization evaluator failed',
+        denied ? 'denied' : 'error',
+      );
     }
   }
+  recordMalformedAuditContext();
   options.audit?.record({
     actor,
     action: 'agent.input.authorize',

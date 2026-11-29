@@ -2,4 +2,8 @@
 "@proofoftech/breakwater": minor
 ---
 
-Breaking: an actor id with surrounding whitespace or control characters is refused (`RBAC_ACTOR_MISSING`), including on the next leg of a durable run whose stored context carries such an actor. Before upgrading, run the exported `isNormalizedActorId(id)` over the ids your actor lookup can return; normalise them, and re-run or terminate in-flight runs that carry one. New optional synchronous `authorize` evaluator on `RBACMiddleware` and guarded agents, called once per call and failing closed on a throw or a non-boolean.
+**Breaking change.** Breakwater’s RBAC gates deny requests with `RBAC_ACTOR_MISSING` when an actor ID contains surrounding whitespace or C0/C1 control characters. These gates run in `RBACMiddleware` and guarded agents, including when a guarded durable run resumes with a stored actor.
+
+Before upgrading, use the exported `isNormalizedActorId(id)` to check the IDs your actor lookup can return. Also check principal IDs stored by Flowsafe, including run owners, approval requesters, and approval deciders. Flowsafe accepts some IDs that Breakwater’s RBAC gates reject. Correct the affected IDs and rerun or terminate in-flight runs that carry them.
+
+`RBACMiddleware` and guarded agents accept an optional synchronous `authorize` evaluator. The gate calls it once per call after the principal kind and role checks and denies access if it throws or returns a non-boolean.
