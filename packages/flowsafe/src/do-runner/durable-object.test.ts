@@ -63,7 +63,9 @@ import {
 } from './fenced-workflow-capability.js';
 import type { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
 import { init } from './init.js';
+import { DeploymentInventory } from './inventory.js';
 import {
+  REMOTE_STEP_TABLE,
   RemoteStepJournal,
   WORKFLOW_REMOTE_STEP_MARKER,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
@@ -515,15 +517,19 @@ async function workflowRemoteFixture({
     journal,
     'settleClosedRunInvocations',
   );
+  const initializeReader = vi.fn(async (runtime: RunnerRuntime) => {
+    const reader = buildJournal(runtime);
+    await reader.initialize();
+    reader.settleClosedRunInvocations = settleClosedRunInvocations;
+    return reader;
+  });
   class RemoteRunner extends TestRunner {
-    protected async workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
-      const reader = buildJournal(runtime);
-      await reader.initialize();
-      reader.settleClosedRunInvocations = settleClosedRunInvocations;
-      return reader;
+    protected workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
+      return initializeReader(runtime);
     }
   }
-  const storage = durableKeyValueStorageFixture().state.storage;
+  const { storage } = durableKeyValueStorageFixture();
+  const writes = vi.spyOn(storage, 'put');
   const state = {
     id: { name: 'remote:remote-run' },
     storage,
@@ -537,6 +543,8 @@ async function workflowRemoteFixture({
       deadlineMs,
     }),
   );
+  const startWrites = writes.mock.calls.slice();
+  writes.mockRestore();
   expect(started.status).toBe(200);
   await journal.initialize();
   const invocation = await journal.registerWorkflow(
@@ -566,6 +574,11 @@ async function workflowRemoteFixture({
     journal,
     invocation,
     env,
+    fence,
+    initializeReader,
+    runtime: app.runtime,
+    storage,
+    startWrites,
     settleClosedRunInvocations,
     effects: () => effects,
     reopen: () => new RemoteRunner(state, env),
@@ -618,6 +631,77 @@ describe('workflow remote step settlement on run close', () => {
     });
   });
 
+  it('settles a recorded result on terminate and keeps its audit data out of drain work', async () => {
+    const h = await workflowRemoteFixture();
+    const { invocationId } = h.invocation;
+    const db = testDatabase(h.env.storage);
+    const inventory = new DeploymentInventory(db);
+    const retained = await h.journal.readRetainedResult(invocationId);
+    expect(retained).toMatchObject({ resultJson: '{"answer":42}' });
+    expect((await inventory.read('remote-steps')).count).toBe(1);
+
+    const response = await h.runner.fetch(
+      post('/runs/remote/remote-run/terminate', {}),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'cancelled' });
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    const audit = await db
+      .prepare(`SELECT result_json, result_digest, quiescence_digest, executor_quiescent_at
+        FROM ${REMOTE_STEP_TABLE} WHERE invocation_id = ?`)
+      .bind(invocationId)
+      .all();
+    expect(audit.results).toEqual([
+      {
+        result_json: '{"answer":42}',
+        result_digest: retained?.resultDigest,
+        quiescence_digest: retained?.quiescenceDigest,
+        executor_quiescent_at: retained?.executorQuiescentAt,
+      },
+    ]);
+    expect((await inventory.read('remote-steps')).count).toBe(0);
+  });
+
+  it.each([
+    ['an interrupted leg', 'flowsafe:run-leg:v1'],
+    ['a prepared start', 'flowsafe:run-owner-recovery:v1'],
+  ] as const)('settles remote work when the alarm finishes termination with %s', async (_recovery, key) => {
+    const h = await workflowRemoteFixture();
+    const record = h.startWrites.findLast(([written]) => written === key);
+    if (!record) throw new Error('run recovery record missing');
+    await h.storage.put(...record);
+    const transition = await h.runtime.terminateAsPrincipal(
+      'remote',
+      'remote-run',
+      OWNER_PRINCIPAL,
+      OWNER_PRINCIPAL,
+    );
+    expect(transition.cleanup.cleanupCompleted).toBe(false);
+
+    await afterLegSilence(() => h.reopen().alarm());
+
+    const state = await h.runtime.authoritativeStartState(
+      'remote',
+      'remote-run',
+    );
+    expect(
+      lifecycleFromRequestContext(state?.snapshot.requestContext),
+    ).toMatchObject({
+      terminal: { cleanupCompletedAt: expect.any(Number) },
+    });
+    expect(await h.storage.get(key)).toBeUndefined();
+    expect(
+      await h.journal.getWorkflow(h.invocation.invocationId),
+    ).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+  });
+
   it('settles an expired invocation when the deadline closes its run', async () => {
     const h = await workflowRemoteFixture({
       retainResult: false,
@@ -625,18 +709,24 @@ describe('workflow remote step settlement on run close', () => {
     });
     const deadline = await workflowRemoteDeadline(h);
     const now = vi.spyOn(Date, 'now').mockReturnValue(deadline.deadlineAt);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
+      await h.fence.transition({ expected: 'open', next: 'migration-locked' });
       const stale = await h.runner.fetch(
         deadline.request(deadline.revision + 1),
       );
       expect(stale.status).toBe(200);
       expect(await stale.json()).toMatchObject({ status: 'suspended' });
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('remote-step-run-close-settlement-error'),
+      );
       expect(
         await h.journal.getWorkflow(h.invocation.invocationId),
       ).toMatchObject({
         status: 'dispatched',
       });
 
+      await h.fence.transition({ expected: 'migration-locked', next: 'open' });
       const response = await h.runner.fetch(deadline.request());
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ status: 'timed_out' });
@@ -646,7 +736,9 @@ describe('workflow remote step settlement on run close', () => {
         status: 'failed',
         settlementOutcome: 'deadline-expired',
       });
+      expect(h.initializeReader).toHaveBeenCalledTimes(1);
     } finally {
+      warn.mockRestore();
       now.mockRestore();
     }
   });
@@ -672,7 +764,7 @@ describe('workflow remote step settlement on run close', () => {
         status: 'dispatched',
       });
       expect(log).toHaveBeenCalledWith(
-        expect.stringContaining('remote-step-run-close-settlement-error'),
+        expect.stringContaining('journal unavailable'),
       );
 
       const replay = await h.reopen().fetch(deadline.request());

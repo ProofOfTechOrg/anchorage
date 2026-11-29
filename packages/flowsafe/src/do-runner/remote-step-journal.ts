@@ -162,6 +162,10 @@ const RESULT_RETAINED = 'remote step result is retained';
 const INVOCATION_SETTLED = 'remote step invocation is settled';
 const RUN_CAN_USE_RESULT = 'remote step run can still use a result';
 
+const RESULTLESS_OPEN_INVOCATION_SQL =
+  "status IN ('pending', 'dispatched') AND result_json IS NULL";
+const RETAINED_WORKFLOW_INVOCATION_SQL =
+  "target_kind = 'workflow' AND status = 'result-retained' AND result_json IS NOT NULL";
 const TERMINAL_SNAPSHOT_SQL = `CASE WHEN json_valid(snapshot)
   THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS TRUE ELSE 0 END`;
 
@@ -405,6 +409,13 @@ class RemoteStepRefusal extends DoStatusError {
     super(message);
     this.name = 'RemoteStepRefusal';
     this.status = status;
+  }
+}
+
+export class RemoteStepSettlementFencedError extends RemoteStepRefusal {
+  constructor() {
+    super(503, 'remote step execution is fenced');
+    this.name = 'RemoteStepSettlementFencedError';
   }
 }
 
@@ -701,7 +712,17 @@ function decodeAny(
   throw new RemoteStepRefusal(503, 'remote step journal is unreadable');
 }
 
-function replaysExpirySettlement(row: JournalRow): boolean {
+function replaysExpirySettlement(
+  row: JournalRow,
+  settlingRetainedResult: boolean,
+): boolean {
+  if (settlingRetainedResult)
+    return (
+      row.target_kind === 'workflow' &&
+      row.status === 'failed' &&
+      row.result_json !== null &&
+      row.settlement_outcome === 'terminal-not-success'
+    );
   return (
     row.status === 'failed' &&
     row.result_json === null &&
@@ -1915,7 +1936,7 @@ export class RemoteStepJournal {
   async #settlementAdmission(priorBindings: number) {
     const observed = await this.#fence.readForAdmission();
     if (!admitsDrainableExecution(observed.reading))
-      throw new RemoteStepRefusal(503, 'remote step execution is fenced');
+      throw new RemoteStepSettlementFencedError();
     const schema = await captureExecutionFenceAdmissionSchema(
       await this.#db
         .prepare(`PRAGMA table_xinfo(${EXECUTION_FENCE_TABLE})`)
@@ -1951,21 +1972,31 @@ export class RemoteStepJournal {
       ...RUN_TERMINAL_STATUSES,
     ];
     const gate = await this.#settlementAdmission(bindings.length);
-    const { results } = await this.#db
-      .prepare(`UPDATE ${REMOTE_STEP_TABLE}
+    let settled = 0;
+    for (const targetKind of ['workflow', 'agent'] as const) {
+      const invocationPredicate =
+        targetKind === 'workflow'
+          ? `(${RESULTLESS_OPEN_INVOCATION_SQL}) OR (${RETAINED_WORKFLOW_INVOCATION_SQL})`
+          : RESULTLESS_OPEN_INVOCATION_SQL;
+      const { results } = await this.#db
+        .prepare(`UPDATE ${REMOTE_STEP_TABLE}
         SET status = 'failed',
-            settlement_outcome = CASE WHEN deadline_at <= ?1 THEN 'deadline-expired' ELSE 'terminal-not-success' END,
+            settlement_outcome = CASE WHEN result_json IS NULL AND deadline_at <= ?1
+              THEN 'deadline-expired' ELSE 'terminal-not-success' END,
             settled_at = ?1, write_revision = write_revision + 1, write_generation = write_generation + 1
         WHERE deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
-          AND status IN ('pending', 'dispatched') AND result_json IS NULL AND operation_state IS NULL
+          AND target_kind = '${targetKind}'
+          AND (${invocationPredicate}) AND operation_state IS NULL
           AND EXISTS (
             SELECT 1 FROM "${this.#tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND (${TERMINAL_SNAPSHOT_SQL}))
           AND ${gate.predicate}
-        RETURNING invocation_id, settlement_outcome`)
-      .bind(...bindings, ...gate.values)
-      .all();
-    return { settled: results.length };
+        RETURNING invocation_id`)
+        .bind(...bindings, ...gate.values)
+        .all();
+      settled += results.length;
+    }
+    return { settled };
   }
 
   async settleExpiredInvocation(
@@ -1978,6 +2009,7 @@ export class RemoteStepJournal {
 
   async #settleExpiredInvocation(
     invocationId: string,
+    settlingRetainedResult = false,
   ): Promise<RemoteStepExpirySettlement & { suspendedRun?: boolean }> {
     const stored = await this.#getRow(invocationId);
     if (
@@ -1987,16 +2019,19 @@ export class RemoteStepJournal {
     )
       throw new RemoteStepRefusal(404, 'invocation not found');
     const invocation = decodeAny(stored);
-    if (replaysExpirySettlement(stored)) return { kind: 'replay', invocation };
-    if (
-      stored.result_json !== null ||
-      ['result-retained', 'resuming', 'settled'].includes(stored.status)
-    )
-      throw new RemoteStepRefusal(409, RESULT_RETAINED);
+    if (replaysExpirySettlement(stored, settlingRetainedResult))
+      return { kind: 'replay', invocation };
+    const wrongResultState = settlingRetainedResult
+      ? stored.target_kind !== 'workflow' ||
+        stored.status !== 'result-retained' ||
+        stored.result_json === null
+      : stored.result_json !== null ||
+        ['result-retained', 'resuming', 'settled'].includes(stored.status);
+    if (wrongResultState) throw new RemoteStepRefusal(409, RESULT_RETAINED);
     if (stored.status === 'failed')
       throw new RemoteStepRefusal(409, INVOCATION_SETTLED);
     const now = this.#now();
-    if (stored.deadline_at > now)
+    if (!settlingRetainedResult && stored.deadline_at > now)
       throw new RemoteStepRefusal(409, 'remote step deadline has not elapsed');
 
     const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
@@ -2010,6 +2045,8 @@ export class RemoteStepJournal {
     const liveSnapshot = snapshots.find(({ terminal }) => terminal !== 1);
     let suspendedRun = false;
     if (liveSnapshot) {
+      if (settlingRetainedResult)
+        throw new RemoteStepRefusal(409, RUN_CAN_USE_RESULT);
       if (typeof liveSnapshot.snapshot !== 'string')
         throw new RemoteStepRefusal(503, 'remote step snapshot is unreadable');
       const summary = await this.#runtime.authoritativeStatus(
@@ -2056,13 +2093,18 @@ export class RemoteStepJournal {
     if (liveSnapshot) bindings.push(liveSnapshot.snapshot);
     else bindings.push(...RUN_TERMINAL_STATUSES);
     const gate = await this.#settlementAdmission(bindings.length);
+    const invocationPredicate = settlingRetainedResult
+      ? RETAINED_WORKFLOW_INVOCATION_SQL
+      : `${RESULTLESS_OPEN_INVOCATION_SQL} AND deadline_at <= ?1`;
+    const outcome = settlingRetainedResult
+      ? 'terminal-not-success'
+      : 'deadline-expired';
     const settled = rowResult(
       await this.#db
         .prepare(`UPDATE ${REMOTE_STEP_TABLE}
-        SET status = 'failed', settlement_outcome = 'deadline-expired', settled_at = ?1,
+        SET status = 'failed', settlement_outcome = '${outcome}', settled_at = ?1,
             write_revision = write_revision + 1, write_generation = write_generation + 1
-        WHERE invocation_id = ? AND status IN ('pending', 'dispatched') AND result_json IS NULL
-          AND deadline_at <= ?1 AND operation_state IS NULL
+        WHERE invocation_id = ? AND ${invocationPredicate} AND operation_state IS NULL
           AND deployment_id = ? AND table_prefix = ?
           AND start_token = ? AND principal_json = ? AND permit_generation = ? AND permit_epoch IS ?
           AND write_revision = ? AND write_generation = ?
@@ -2079,9 +2121,9 @@ export class RemoteStepJournal {
       after?.deployment_id === this.#deploymentId &&
       after.table_prefix === this.#tablePrefix
     ) {
-      if (replaysExpirySettlement(after))
+      if (replaysExpirySettlement(after, settlingRetainedResult))
         return { kind: 'replay', invocation: decodeAny(after) };
-      if (after.result_json !== null)
+      if (!settlingRetainedResult && after.result_json !== null)
         throw new RemoteStepRefusal(409, RESULT_RETAINED);
     }
     const fence = await this.#fence.readForAdmission();
@@ -2089,7 +2131,7 @@ export class RemoteStepJournal {
       !admitsDrainableExecution(fence.reading) ||
       fence.reading.transitionRevision !== gate.observed.transitionRevision
     )
-      throw new RemoteStepRefusal(503, 'remote step execution is fenced');
+      throw new RemoteStepSettlementFencedError();
     throw new RemoteStepRefusal(409, 'remote step settlement changed');
   }
 
@@ -2118,22 +2160,30 @@ export class RemoteStepJournal {
         now,
         ...RUN_TERMINAL_STATUSES,
         now,
+        ...RUN_TERMINAL_STATUSES,
       ];
       const keyset = after ? 'AND (deadline_at, invocation_id) > (?, ?)' : '';
       if (after) bindings.push(after.deadline_at, after.invocation_id);
       const { results: candidates } = await this.#db
-        .prepare(`SELECT deadline_at, invocation_id FROM ${REMOTE_STEP_TABLE} AS i
-          WHERE deployment_id = ? AND table_prefix = ? AND status IN ('pending', 'dispatched')
-            AND result_json IS NULL AND operation_state IS NULL AND deadline_at <= ?
-            AND (target_kind IS NOT 'agent' OR NOT EXISTS (
-              SELECT 1 FROM ${snapshotTable}
-              WHERE workflow_name = i.workflow_id AND run_id = i.run_id
-                AND (${AGENT_RUN_CAN_USE_RESULT_SQL})
-            ))
+        .prepare(`SELECT deadline_at, invocation_id, status FROM ${REMOTE_STEP_TABLE} AS i
+          WHERE deployment_id = ? AND table_prefix = ? AND operation_state IS NULL
+            AND (
+              (${RESULTLESS_OPEN_INVOCATION_SQL} AND deadline_at <= ?
+                AND (target_kind IS NOT 'agent' OR NOT EXISTS (
+                  SELECT 1 FROM ${snapshotTable}
+                  WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                    AND (${AGENT_RUN_CAN_USE_RESULT_SQL})
+                )))
+              OR (${RETAINED_WORKFLOW_INVOCATION_SQL} AND NOT EXISTS (
+                SELECT 1 FROM ${snapshotTable}
+                WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                  AND NOT (${TERMINAL_SNAPSHOT_SQL})
+              ))
+            )
             ${keyset}
           ORDER BY deadline_at, invocation_id LIMIT ?`)
         .bind(...bindings, limit)
-        .all<{ deadline_at: number; invocation_id: string }>()
+        .all<{ deadline_at: number; invocation_id: string; status: string }>()
         .catch((error: unknown) => {
           if (missingTableReadsEmpty(error, REMOTE_STEP_TABLE))
             return { results: [] };
@@ -2143,6 +2193,7 @@ export class RemoteStepJournal {
         try {
           const settlement = await this.#settleExpiredInvocation(
             candidate.invocation_id,
+            candidate.status === 'result-retained',
           );
           if (settlement.kind === 'replay') {
             result.replayed += 1;
