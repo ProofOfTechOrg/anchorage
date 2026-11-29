@@ -26,6 +26,29 @@ const INITIAL = {
 };
 
 describe('run provenance', () => {
+  it('preserves a run requester in initial and progress provenance', () => {
+    const runRequester = { id: 'human-1', kind: 'human' };
+    expect(
+      decodeInitialRunProvenance({ ...INITIAL, runRequester }, 'absent'),
+    ).toMatchObject({ runRequester });
+    expect(
+      decodeProgressRunProvenance({ ...INITIAL, runRequester }),
+    ).toMatchObject({ runRequester });
+  });
+
+  it.each([
+    { id: 'human-1', kind: 'service' },
+    { id: 'r'.repeat(201), kind: 'human' },
+  ])('refuses malformed run requester provenance %#', (runRequester) => {
+    const value = { ...INITIAL, runRequester };
+    expect(() => decodeInitialRunProvenance(value, 'absent')).toThrow(
+      ExecutionFenceUnreadableError,
+    );
+    expect(() => decodeProgressRunProvenance(value)).toThrow(
+      ExecutionFenceUnreadableError,
+    );
+  });
+
   it('reads genuine progress without confusing a retained marker with unchanged initial state', () => {
     const progressed = {
       ...INITIAL,

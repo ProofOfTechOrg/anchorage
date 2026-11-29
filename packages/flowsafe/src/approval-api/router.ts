@@ -73,6 +73,7 @@ export const TCB_ONLY_CREATE_FIELDS = [
   'runScoped',
   'requestedBy',
   'requestedByKind',
+  'onBehalfOf',
   'resumeTarget',
 ] as const;
 

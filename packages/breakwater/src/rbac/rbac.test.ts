@@ -3,7 +3,7 @@ import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { MessageList } from '@mastra/core/agent/message-list';
 import type { ProcessInputArgs } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AGENT_AUDIT_CONTEXT_KEY, AuditLogger } from '../audit/index.js';
 import {
@@ -11,6 +11,7 @@ import {
   agentDecisionRetryable,
   isAgentDecisionCode,
   isConnectorDecisionCode,
+  isNormalizedActorId,
 } from '../index.js';
 import {
   ACTOR_CONTEXT_KEY,
@@ -139,7 +140,12 @@ describe('RBACMiddleware', () => {
   it('aborts for a role outside allowedRoles and records the denial', () => {
     // #given
     const audit = new AuditLogger();
-    const rbac = new RBACMiddleware({ allowedRoles: ['admin'], audit });
+    const authorize = vi.fn(() => true);
+    const rbac = new RBACMiddleware({
+      allowedRoles: ['admin'],
+      audit,
+      authorize,
+    });
     const args = makeInputArgs({
       contextValue: { id: 'user-2', role: 'viewer' },
     });
@@ -153,6 +159,7 @@ describe('RBACMiddleware', () => {
     }
 
     // #then
+    expect(authorize).not.toHaveBeenCalled();
     expect(caught).toBeInstanceOf(Tripwire);
     expect((caught as Error).message).toBe(
       "RBAC_ROLE_DENIED: the caller's role is not allowed for this agent",
@@ -212,6 +219,88 @@ describe('RBACMiddleware', () => {
 
     // #when / #then
     expect(rbac.processInput(args)).toBe(args.messages);
+  });
+
+  it.each([
+    ['alice', true],
+    ['alice smith', true],
+    [' alice', false],
+    ['alice ', false],
+    ['a\u0007', false],
+    ['a\u007f', false],
+    ['a\u009f', false],
+    ['', false],
+  ])('applies the public actor id predicate to RBAC for %j', (id, normalized) => {
+    const rbac = new RBACMiddleware({ allowedRoles: ['operator'] });
+    const args = makeInputArgs({ contextValue: { id, role: 'operator' } });
+
+    expect(isNormalizedActorId(id)).toBe(normalized);
+    if (normalized) {
+      expect(rbac.processInput(args)).toBe(args.messages);
+    } else {
+      expect(() => rbac.processInput(args)).toThrow(/^RBAC_ACTOR_MISSING:/);
+    }
+  });
+
+  it('admits an authorized actor after calling the evaluator once', () => {
+    const audit = new AuditLogger();
+    const authorize = vi.fn(() => true);
+    const resource = 'agent:writer';
+    const rbac = new RBACMiddleware({
+      allowedRoles: ['operator'],
+      authorize,
+      audit,
+      resource,
+    });
+    const args = makeInputArgs({ contextValue: OPERATOR });
+
+    expect(rbac.processInput(args)).toBe(args.messages);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith({
+      actor: OPERATOR,
+      resource,
+      requestContext: args.requestContext,
+    });
+    expect(audit.events()).toMatchObject([{ decision: 'allowed' }]);
+  });
+
+  it.each([
+    {
+      label: 'false',
+      evaluate: () => false,
+      code: 'AUTHZ_PERMISSION_DENIED',
+      decision: 'denied',
+    },
+    {
+      label: 'a throw',
+      evaluate: () => {
+        throw new Error('private evaluator error');
+      },
+      code: 'AUTHZ_EVALUATOR_FAILED',
+      decision: 'error',
+    },
+    {
+      label: 'a non-boolean',
+      evaluate: () => 'private evaluator value',
+      code: 'AUTHZ_EVALUATOR_FAILED',
+      decision: 'error',
+    },
+  ])('denies and audits an evaluator outcome of $label', ({
+    evaluate,
+    code,
+    decision,
+  }) => {
+    const audit = new AuditLogger();
+    const rbac = new RBACMiddleware({
+      allowedRoles: ['operator'],
+      authorize: evaluate as () => boolean,
+      audit,
+    });
+
+    expect(() =>
+      rbac.processInput(makeInputArgs({ contextValue: OPERATOR })),
+    ).toThrow(new RegExp(`^${code}:`));
+    expect(audit.events()).toMatchObject([{ decisionCode: code, decision }]);
+    expect(JSON.stringify(audit.events())).not.toContain('private evaluator');
   });
 
   it('fails closed when a custom actor source returns a malformed actor', () => {
@@ -350,11 +439,7 @@ describe('RBACMiddleware', () => {
           allowedRoles: ['admin'],
           auditLogger: new AuditLogger(),
         } as RBACMiddlewareOptions),
-    ).toThrow(
-      new TypeError(
-        'RBACMiddleware: options has unknown field "auditLogger" (valid fields: allowedRoles, allowedPrincipalKinds, audit, resource, getActor)',
-      ),
-    );
+    ).toThrow(/RBACMiddleware: options has unknown field "auditLogger"/);
   });
 
   it('constructs with every declared option', () => {
@@ -366,6 +451,7 @@ describe('RBACMiddleware', () => {
       audit: new AuditLogger(),
       resource: 'agent:writer',
       getActor: () => undefined,
+      authorize: () => true,
     };
     // #when / #then
     expect(new RBACMiddleware(options).id).toBe('breakwater-rbac');

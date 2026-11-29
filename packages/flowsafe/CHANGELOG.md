@@ -1,5 +1,35 @@
 # @proofoftech/flowsafe
 
+## 0.34.0
+
+### Minor Changes
+
+- 9f33adb: Trusted filing code can set the optional, immutable `onBehalfOf` human principal ID. By default, `decide` refuses both that principal and the human requester. The cross-gate separation-of-duties check bars reviewers who approved or rejected an earlier gate from deciding a later gate in the same run. Review flows that let the same reviewer reject and then decide the next gate now require another reviewer or an `allowSelfDecision` exemption.
+
+  `ApprovalRecord.superseded` marks a rejection caused by closing a stale approval. The cross-gate check skips these records. The D1 schema adds `on_behalf_of TEXT` and `superseded INTEGER`. Versions 0.31.0 and 0.32.0 ignore both columns on rollback, so `onBehalfOf` alone cannot bar a decision in those versions.
+
+- b1585a9: Runs record an optional `runRequester` (a human principal id) supplied by the trusted host on start and carried unchanged across resumes. The starting principal still owns the run and sets `requestedBy` on start. `RunSummary` exposes `runRequester`. Flowsafe 0.31.0 and 0.32.0 drop the field during decoding, and resuming a run under either version permanently erases it from the run.
+- f4e04da: `createRunRouter` and `createFlowsafeWorker` accept `resolveRunRequester` and `runRequesterRoles`. The default roles are `admin` and `operator`. A host can start a run with its operator credential and name the human who requested it. Each approval keeps the starting or resuming principal as `requestedBy` and records the human as `onBehalfOf`. Separation of duties checks both fields. An invalid resolver result returns `500`, and a resolver that throws returns `503`.
+
+  Enable the resolver in a separate deploy after the upgrade reaches every Worker and run object. Approvals filed by older code retain the `onBehalfOf` value from filing, which can be absent.
+
+  Breaking change for callers that send attribution fields in a start body. `POST /runs` now returns `400` when the body includes `runRequester`, `requestedBy`, or `requestedByKind`.
+
+## 0.33.0
+
+### Minor Changes
+
+- 01b7ecc: The run-deadline sweep also enforces deadlines on runs whose stored snapshot SQLite cannot parse (rows stored before 0.26.0). Each pass scans up to 10 legacy rows. Runs already past their deadline time out as the maintenance passes reach them after upgrade. Before upgrading, count them with `countUnreadableExpiredRunDeadlines()`.
+
+  After upgrading, the maintenance status route reports the first page in `unreadableExpiredRunDeadlines`. It caches the lookup for 30 seconds and reports count failures in the same field while still returning maintenance health. The sweep skips non-JSON snapshots. Older versions ignore the new cursor key on rollback.
+
+### Patch Changes
+
+- 79acfa4: Approval reconciliation treats a stored approval with a later suspension time as current even when the resume count is equal, and withdraws an approval it filed from a status read that the run has already moved past.
+- 9160aae: Admin JSON responses of the Flowsafe Worker and its maintenance object send `cache-control: no-store`. A maintenance duty whose error renders as an empty string records `unknown error`, so health readers no longer reject the record. `assertNoClientMemoryIds` walks wide arrays and objects without spreading them as call arguments, so a large body answers 400 or passes instead of a 500.
+- 3800481: The schedule tick refuses unknown stored target kinds with `unknown-target-kind`, regardless of the host's policy. The built-in schedule target policy also refuses unknown kinds with status 400 and reason `unknown-target-kind`. Both values are now part of `ScheduleTargetDecision`.
+- 98f3053: Agent routes answer `404 run not found` when a run is addressed under a thread or agent it does not belong to, instead of a retryable `503 RUN_STATE_UNREADABLE`.
+
 ## 0.32.0
 
 ### Minor Changes
