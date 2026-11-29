@@ -9,25 +9,15 @@ Use both. A trace explains what executed; an Anchorage audit event explains what
 `AuditLogger` keeps a bounded in-memory ring and calls an optional sink:
 
 ```typescript
-import {
-  AuditLogger,
-  combineAuditSinks,
-  metricsAuditSink,
-} from '@proofoftech/breakwater/audit';
+import { AuditLogger } from '@proofoftech/breakwater/audit';
 import { queueAuditSink } from '@proofoftech/flowsafe/audit-export';
 
 const audit = new AuditLogger({
   maxBuffered: 1_000,
-  sink: combineAuditSinks(
-    metricsAuditSink(metrics),
-    queueAuditSink(queue),
-  ),
-  onSinkError: (error, event) => {
-    console.error('audit sink failed', {
-      action: event.action,
-      decision: event.decision,
-      error,
-    });
+  metrics,
+  sink: queueAuditSink(queue),
+  onSinkError: () => {
+    console.error('audit sink failed');
   },
 });
 ```
@@ -61,6 +51,27 @@ It records:
 | `breakwater.audit.duration_seconds` | `action` | Non-negative finite `detail.durationSeconds`, when supplied |
 
 This adapter does not create tracing spans or define a backend-specific metrics package.
+
+## Audit export health
+
+Pass `metrics` to `AuditLogger` to emit durability counters. These counters carry no tags or event data. Recorder errors are isolated from the audit sink and the guarded operation.
+
+| Counter | Increments when |
+| --- | --- |
+| `breakwater.audit.recorded` | The logger records an event |
+| `breakwater.audit.evicted` | An event exceeds the ring buffer capacity and the logger removes the oldest event |
+| `breakwater.audit.sink.succeeded` | The configured sink returns or fulfills successfully |
+| `breakwater.audit.sink.failed` | The configured sink throws or rejects |
+
+Poll `audit.stats()` for `buffered`, `sinkPending`, and `oldestPendingAgeMs`. Pending calls are tracked independently of ring retention. The age is zero when no calls are pending. The remaining fields (`recorded`, `evicted`, `sinkSucceeded`, `sinkFailed`) are lifetime totals for the logger instance.
+
+Call `auditDurabilityHealth(audit, { requireExternalSink: true })` to check the export configuration and delivery history. `missing-sink` takes precedence when a required sink is absent. A failed delivery or a buffer-only eviction reports `degraded` for the lifetime of that logger. In other cases the check reports `ok`.
+
+Alert on increases in sink failures and on evictions when no sink is configured. Alert when pending depth or oldest pending age exceeds the host's delivery budget. A configured sink can complete after enqueueing an event, so monitor delivery from the queue to the collector separately.
+
+For the [Queue export](#queue-and-siem-export) path, apply backpressure at the host when queue depth or age exceeds the capacity you can drain within your retention window. Bound retries, configure a dead-letter queue for exhausted deliveries, and make the collector tolerate duplicate events from retried batches. Surface enqueue failures through `onSinkError` and monitor the queue's depth and age independently of the logger's in-flight send calls.
+
+For availability-first operation, let guarded work continue and alert on export failures. If compliance requires durable audit before execution, require the host's durable destination to acknowledge the audit write before starting protected work. Refuse that work when the host cannot obtain an acknowledgment. `AuditLogger.record()` returns without awaiting the sink.
 
 ## Approval metrics
 

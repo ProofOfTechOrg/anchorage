@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { RequestContext } from '@mastra/core/request-context';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type {
   AuditEvent,
@@ -13,6 +13,7 @@ import {
   AuditLogger,
   agentAuditContextFromRequestContext,
   agentAuditDetail,
+  auditDurabilityHealth,
   combineAuditSinks,
   malformedAgentAuditContextEvent,
   metricsAuditSink,
@@ -120,6 +121,13 @@ describe('agentAuditDetail', () => {
   });
 });
 
+const auditEntry = {
+  actor: null,
+  action: 'connector.execute',
+  resource: 'example.read',
+  decision: 'allowed',
+} satisfies Omit<AuditEvent, 'timestamp'>;
+
 describe('AuditLogger', () => {
   it.each([
     ['throw', 'throw'],
@@ -190,7 +198,8 @@ describe('AuditLogger', () => {
 
   it('caps the buffer at maxBuffered, dropping oldest first', () => {
     // #given
-    const audit = new AuditLogger({ maxBuffered: 2 });
+    const metrics = mockMetrics();
+    const audit = new AuditLogger({ maxBuffered: 2, metrics });
 
     // #when
     for (const n of [1, 2, 3]) {
@@ -204,12 +213,36 @@ describe('AuditLogger', () => {
 
     // #then
     expect(audit.events().map((e) => e.action)).toEqual(['a2', 'a3']);
+    expect(audit.stats()).toEqual({
+      recorded: 3,
+      buffered: 2,
+      evicted: 1,
+      sinkPending: 0,
+      sinkSucceeded: 0,
+      sinkFailed: 0,
+      oldestPendingAgeMs: 0,
+    });
+    expect(metrics.increments.map(({ name }) => name).sort()).toEqual([
+      'breakwater.audit.evicted',
+      'breakwater.audit.recorded',
+      'breakwater.audit.recorded',
+      'breakwater.audit.recorded',
+    ]);
+
+    audit.clear();
+    expect(audit.stats()).toMatchObject({
+      recorded: 3,
+      buffered: 0,
+      evicted: 1,
+    });
   });
 
   it('keeps the event and reports via onSinkError when a sync sink throws', () => {
     // #given
     const sinkErrors: unknown[] = [];
+    const metrics = mockMetrics();
     const audit = new AuditLogger({
+      metrics,
       sink: () => {
         throw new Error('sink down');
       },
@@ -227,13 +260,24 @@ describe('AuditLogger', () => {
     // #then
     expect(audit.events()).toHaveLength(1);
     expect(sinkErrors).toHaveLength(1);
+    expect(audit.stats()).toMatchObject({
+      sinkPending: 0,
+      sinkSucceeded: 0,
+      sinkFailed: 1,
+      oldestPendingAgeMs: 0,
+    });
+    expect(metrics.increments.map(({ name }) => name).sort()).toEqual([
+      'breakwater.audit.recorded',
+      'breakwater.audit.sink.failed',
+    ]);
   });
 
   it('reports async sink rejections via onSinkError', async () => {
     // #given
     const sinkErrors: unknown[] = [];
+    const failure = Promise.reject(new Error('async sink down'));
     const audit = new AuditLogger({
-      sink: () => Promise.reject(new Error('async sink down')),
+      sink: () => failure,
       onSinkError: (error) => sinkErrors.push(error),
     });
 
@@ -244,11 +288,136 @@ describe('AuditLogger', () => {
       resource: 'r',
       decision: 'allowed',
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(audit.stats()).toMatchObject({ sinkPending: 1, sinkFailed: 0 });
+    await failure.catch(() => {});
 
     // #then
     expect(sinkErrors).toHaveLength(1);
     expect(audit.events()).toHaveLength(1);
+    expect(audit.stats()).toMatchObject({
+      sinkPending: 0,
+      sinkSucceeded: 0,
+      sinkFailed: 1,
+      oldestPendingAgeMs: 0,
+    });
+  });
+
+  it('keeps tracking the oldest unfinished sink call as newer calls settle', async () => {
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    const first = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    const second = new Promise<void>((resolve) => {
+      finishSecond = resolve;
+    });
+    const metrics = mockMetrics();
+    const audit = new AuditLogger({
+      maxBuffered: 1,
+      metrics,
+      sink: vi
+        .fn<AuditSink>()
+        .mockReturnValueOnce(first)
+        .mockReturnValueOnce(second),
+    });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      audit.record(auditEntry);
+      now.mockReturnValue(1_100);
+      audit.record(auditEntry);
+      now.mockReturnValue(1_300);
+      expect(audit.stats()).toMatchObject({
+        buffered: 1,
+        sinkPending: 2,
+        sinkSucceeded: 0,
+        oldestPendingAgeMs: 300,
+      });
+
+      finishSecond();
+      await second;
+      expect(audit.stats()).toMatchObject({
+        sinkPending: 1,
+        sinkSucceeded: 1,
+        oldestPendingAgeMs: 300,
+      });
+
+      finishFirst();
+      await first;
+      expect(audit.stats()).toMatchObject({
+        sinkPending: 0,
+        sinkSucceeded: 2,
+        sinkFailed: 0,
+        oldestPendingAgeMs: 0,
+      });
+      expect(metrics.increments.map(({ name }) => name).sort()).toEqual([
+        'breakwater.audit.evicted',
+        'breakwater.audit.recorded',
+        'breakwater.audit.recorded',
+        'breakwater.audit.sink.succeeded',
+        'breakwater.audit.sink.succeeded',
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each([
+    'throw',
+    'reject',
+  ] as const)('keeps recording and exporting when the metrics recorder fails by %s', async (mode) => {
+    const sink = vi.fn<AuditSink>();
+    const failure = new Error('metrics failure');
+    const audit = new AuditLogger({
+      sink,
+      metrics: {
+        increment: () => {
+          if (mode === 'throw') throw failure;
+          return Promise.reject(failure);
+        },
+        observe: () => {},
+      },
+    });
+
+    const recorded = audit.record(auditEntry);
+    expect(audit.events()).toEqual([recorded]);
+    expect(sink).toHaveBeenCalledWith(recorded);
+    expect(audit.stats()).toMatchObject({ sinkSucceeded: 1, sinkFailed: 0 });
+    await Promise.resolve();
+  });
+
+  it.each([
+    'allowed',
+    'denied',
+    'error',
+  ] as const)('omits event fields from durability metrics for a %s event', (decision) => {
+    const increment = vi.fn<MetricsRecorder['increment']>();
+    const observe = vi.fn<MetricsRecorder['observe']>();
+    const audit = new AuditLogger({
+      metrics: { increment, observe },
+      maxBuffered: 0,
+      sink: () => {
+        throw new Error('private sink failure');
+      },
+    });
+
+    audit.record({
+      actor: { id: 'private actor', role: 'operator' },
+      action: 'private action',
+      resource: 'private resource',
+      decision,
+      reason: 'private reason',
+      detail: { payload: 'private payload' },
+    });
+
+    expect(increment.mock.calls).toEqual(
+      expect.arrayContaining([
+        ['breakwater.audit.recorded'],
+        ['breakwater.audit.evicted'],
+        ['breakwater.audit.sink.failed'],
+      ]),
+    );
+    expect(increment).toHaveBeenCalledTimes(3);
+    expect(observe).not.toHaveBeenCalled();
   });
 
   it.each<[string, unknown, string]>([
@@ -303,6 +472,10 @@ describe('AuditLogger', () => {
     // #then
     expect(withSink.hasExternalSink()).toBe(true);
     expect(exported).toHaveLength(1);
+    expect(withSink.stats()).toMatchObject({
+      sinkPending: 0,
+      sinkSucceeded: 1,
+    });
     expect(new AuditLogger().hasExternalSink()).toBe(false);
   });
 
@@ -343,11 +516,7 @@ describe('AuditLogger', () => {
     // #when / #then
     expect(
       () => new AuditLogger({ sinks: () => undefined } as AuditLoggerOptions),
-    ).toThrow(
-      new TypeError(
-        'AuditLogger: options has unknown field "sinks" (valid fields: sink, onSinkError, maxBuffered)',
-      ),
-    );
+    ).toThrow(/unknown field "sinks"/);
   });
 
   it('constructs with every declared option', () => {
@@ -357,9 +526,57 @@ describe('AuditLogger', () => {
       sink: () => undefined,
       onSinkError: () => undefined,
       maxBuffered: 10,
+      metrics: mockMetrics(),
     };
     // #when / #then
     expect(new AuditLogger(options).hasExternalSink()).toBe(true);
+  });
+});
+
+describe('auditDurabilityHealth', () => {
+  it('reports a missing required sink even when metrics are configured', () => {
+    const audit = new AuditLogger({ metrics: mockMetrics() });
+
+    expect(auditDurabilityHealth(audit, { requireExternalSink: true })).toBe(
+      'missing-sink',
+    );
+  });
+
+  it('reports a buffer-only logger as healthy when export is optional and the buffer retains the event', () => {
+    const audit = new AuditLogger();
+    audit.record(auditEntry);
+
+    expect(auditDurabilityHealth(audit)).toBe('ok');
+  });
+
+  it('reports a buffer-only logger as degraded after an eviction', () => {
+    const audit = new AuditLogger({ maxBuffered: 0 });
+    audit.record(auditEntry);
+
+    expect(auditDurabilityHealth(audit)).toBe('degraded');
+  });
+
+  it('reports a configured sink as healthy after successful export and ring eviction', () => {
+    const audit = new AuditLogger({ maxBuffered: 0, sink: () => {} });
+    audit.record(auditEntry);
+
+    expect(auditDurabilityHealth(audit, { requireExternalSink: true })).toBe(
+      'ok',
+    );
+  });
+
+  it('reports a sink failure even after a subsequent successful export', () => {
+    const audit = new AuditLogger({
+      sink: vi.fn<AuditSink>().mockImplementationOnce(() => {
+        throw new Error('sink failure');
+      }),
+    });
+    audit.record(auditEntry);
+    audit.record(auditEntry);
+
+    expect(auditDurabilityHealth(audit, { requireExternalSink: true })).toBe(
+      'degraded',
+    );
   });
 });
 

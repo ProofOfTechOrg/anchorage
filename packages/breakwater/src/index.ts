@@ -49,14 +49,17 @@ export {
 } from './agent-cli/index.js';
 export type {
   AgentAuditContext,
+  AuditDurabilityHealth,
   AuditEvent,
   AuditLoggerOptions,
+  AuditLoggerStats,
   AuditSink,
   MetricsRecorder,
 } from './audit/index.js';
 export {
   AGENT_AUDIT_CONTEXT_KEY,
   AuditLogger,
+  auditDurabilityHealth,
   combineAuditSinks,
   metricsAuditSink,
 } from './audit/index.js';
