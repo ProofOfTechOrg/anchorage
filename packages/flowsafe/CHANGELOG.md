@@ -1,5 +1,47 @@
 # @proofoftech/flowsafe
 
+## 0.35.0
+
+### Minor Changes
+
+- 03f7755: Schedules accept `at` as epoch milliseconds or an ISO 8601 date-time with `Z` or a numeric offset. Use it in place of `cron` for a schedule that fires once, then reads `paused` with `completedAt`. Resuming a completed schedule returns `409` with `schedule-completed`. Updating its timing reactivates it and preserves trigger history.
+
+  Start inputs carry a read-only `schedule` origin with the schedule ID, registered owner when configured, creator role, metadata, scheduled time, and timing kind. The claimed trigger keeps the origin under `metadata.scheduleOrigin`.
+
+  **Breaking change.** Code that constructs `ScheduleTickStartInput`, `ScheduleTickStartAgentInput`, or `ScheduleTickSignalAgentInput` must supply `schedule`.
+
+  On rollback to Flowsafe 0.31.0, completed one-offs stay paused. Each active one-off takes a slot in the due page and emits an `invalid-cron` failure on every pass until you delete it or give it valid cron timing.
+
+- affa82b: The schedule tick takes an optional `admit` hook that runs before a due fire is claimed. A refusal records one `skipped` trigger and audit event without starting a run or consulting the run cap, and can pause the schedule or ask for a bounded retry. A throw, malformed decision, or call that reaches `admitTimeoutMs` records `admission-unavailable`. A cron schedule advances and stays active, and a one-off stays active and retries every minute until the hook answers. A throw or malformed decision affects its own fire. After a call reaches `admitTimeoutMs`, the tick refuses later fires that need admission in that pass as `admission-unavailable` without calling the hook.
+
+  With `admit` configured, `passBudgetMs` (default 30 s) starts after deferred reconciliation. If the budget cuts an admission call short or expires before the call starts, the affected fire and remaining fires stay due for the next pass. The hook may be called for a fire that is never claimed, so it must be side-effect free or idempotent per scheduled fire.
+
+- 910f0e9: After downtime, a schedule with `catchUp` replays the latest eligible occurrence and up to `maxMissed` earlier occurrences inside its window, one per pass. The tick records the dropped occurrences as one skipped trigger. `jitterMs` delays on-time fires by a deterministic offset. The run cap receives the firing schedule's origin, target, and dispatch ID.
+
+  **Breaking change.** `ScheduleTickRunCap` takes a `ScheduleRunCapInput` argument. Pass it when you call a run cap directly. Existing zero-argument callbacks still work.
+
+- d318710: The D1 schedules domain adds columns for one-off timing, completion, admission retries, held fires, jittered fire times, and fire policy. The retry count defaults to zero. The other new columns are nullable. The domain adds them on first use, like `creatorRole`, so no migration file is needed. Include the new columns when copying schedule rows by column name.
+
+  A trigger's `metadata.scheduleOrigin` is write-once within its schedule. `getTrigger` reads one trigger in any outcome. `FlowsafeSchedule` extends Mastra's `Schedule` without changing `ScheduleStatus`.
+
+  `listDueSchedules` returns only schedules whose `nextFireAt` has arrived. Use `listHeldSchedules(now, limit)` to find schedules with a held occurrence and a future `nextFireAt`. A scheduler can claim a due fire once its `nextFireAt` has arrived, and a one-off claim must complete the schedule. Completed one-offs free a slot under `maxSchedules`. A skip that advances a jittered schedule can store the next occurrence's nominal time alongside its actual due time.
+
+  On rollback to 0.31.0 or 0.32.0, completed one-off schedules stay paused. Active one-off schedules occupy a slot and emit a failed `invalid-cron` audit event on each tick until you delete them or give them valid cron timing. Those releases ignore held fires. After upgrading again, a retained held fire can run once its previous run ends, regardless of age. If an older writer advanced `nextFireAt`, the upgraded store treats that `nextFireAt` as the occurrence time and resets the effective admission refusal count to zero.
+
+- 22e8daf: A schedule's `overlapPolicy` (`allow`, `skip` or `queue_one`) decides a fire while the schedule's previous run is not terminal, read from the run authority with a deadline. A host sets `defaultOverlapPolicy` for schedules with no stored policy. The default is `allow`, which preserves current behavior. A held fire passes the target checks and the admission hook before it starts. Published triggers keep their `dispatchRef`.
+
+  Flowsafe 0.31.0 ignores stored overlap policies and held times, keeps them on existing schedule rows, and continues firing due cron occurrences. After re-upgrade, a stored hold can fire on the first pass, even days late. If the latest dispatch record has no `dispatchRef`, as with a 0.31.0 publish, the tick treats the previous run as inactive. The held occurrence can therefore overlap a run that 0.31.0 started.
+
+- 86219a9: Schedules accept `overlapPolicy`, `catchUp` and `jitterMs`. `GET /schedules/:id/preview?count=N` returns nominal and due times with deterministic jitter. Hosts can also call the exported `previewScheduleFires` function.
+
+  Cron times follow the pinned Croner version. A daily time in a daylight-saving gap shifts forward by the size of the gap. A daily time in a repeated hour runs once at the first occurrence.
+
+  **Breaking change.** `ScheduleOperation` gains `preview`. Add the new member to exhaustive switches.
+
+### Patch Changes
+
+- 771f477: A `runCap` or other failure after a schedule fire is claimed settles that fire once as `failed` with reason `run-cap-error` or `post-claim-error`, instead of counting it in two passes and recording a malformed stored dispatch.
+
 ## 0.34.0
 
 ### Minor Changes
