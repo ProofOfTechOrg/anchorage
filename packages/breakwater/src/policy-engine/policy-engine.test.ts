@@ -46,7 +46,7 @@ describe('PolicyEngine.evaluateOutputValue', () => {
           channels: ['answer'],
           evaluate: ({ channel, text }) => {
             seen.push(`${channel} ${text}`);
-            return { allowed: false };
+            return { allowed: false, reason: 'answer denied' };
           },
         },
         {
