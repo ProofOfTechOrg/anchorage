@@ -42,6 +42,7 @@ import {
   createScheduleTick as createScheduleTickImpl,
   isReservedScheduleContextKey,
   RESERVED_SCHEDULE_CONTEXT_KEYS,
+  type ScheduleAdmissionHook,
   type ScheduleTickAuditEvent,
   type ScheduleTickOptions,
   type ScheduleTickSignalAgentInput,
@@ -3098,6 +3099,521 @@ describe('createScheduleTick', () => {
   });
 });
 
+describe('schedule admission', () => {
+  async function seededStore(...schedules: FlowsafeSchedule[]) {
+    const store = new D1SchedulesStorage(
+      sqliteUnitDatabase(openSqlite()) as unknown as ScheduleDatabase,
+    );
+    for (const schedule of schedules) {
+      await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
+    }
+    return store;
+  }
+
+  it('skips a refused cron occurrence and lets the next occurrence start', async () => {
+    const schedule = workflowSchedule({ metadata: { tag: 'batch' } });
+    const store = await seededStore(schedule);
+    const claim = vi.spyOn(store, 'claimScheduleFire');
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockReturnValueOnce({
+        admit: false,
+        reason: 'policy:blocked',
+        retryAt: NOW + 60_000,
+      })
+      .mockReturnValue({ admit: true });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    const runCap = vi.fn(() => true);
+    let at = NOW;
+    const tick = createScheduleTick({
+      store,
+      admit,
+      start,
+      audit,
+      runCap,
+      now: () => at,
+      deploymentTag: 'deployment-a',
+    });
+
+    expect(await tick()).toMatchObject({ due: 1, skipped: 1, fired: 0 });
+    expect(claim).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(runCap).not.toHaveBeenCalled();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        runId: null,
+        outcome: 'skipped',
+        metadata: {
+          reason: 'admission-refused',
+          admissionReason: 'policy:blocked',
+          refusedAt: NOW,
+          scheduleOrigin: { id: schedule.id, metadata: { tag: 'batch' } },
+        },
+      },
+    ]);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: 'schedule.fire',
+        outcome: 'skipped',
+        reason: 'admission-refused:policy:blocked',
+      }),
+    );
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      status: 'active',
+      nextFireAt: NOW + 60_000,
+    });
+
+    at += 60_000;
+    expect(await tick()).toMatchObject({ due: 1, fired: 1 });
+    const input = admit.mock.calls[1]?.[0];
+    expect(input).toMatchObject({
+      schedule: {
+        id: schedule.id,
+        metadata: { tag: 'batch' },
+        scheduledFireAt: NOW + 60_000,
+        timing: 'cron',
+      },
+      target: { kind: 'workflow', workflowId: 'wf' },
+      deploymentTag: 'deployment-a',
+    });
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        dispatchId: input?.dispatchId,
+        schedule: input?.schedule,
+      }),
+    );
+  });
+
+  it.each([
+    'cron',
+    'at',
+  ] as const)('pauses a %s schedule on request', async (timing) => {
+    const schedule = workflowSchedule(
+      timing === 'cron' ? {} : { cron: '', at: NOW, nextFireAt: NOW },
+    );
+    const store = await seededStore(schedule);
+    let at = NOW;
+    const admit = vi.fn<ScheduleAdmissionHook>(() => ({
+      admit: false,
+      reason: 'paused',
+      pause: true,
+      retryAt: NOW + 1_000,
+    }));
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({ store, start, admit, now: () => at });
+
+    expect(await tick()).toMatchObject({ skipped: 1 });
+    const paused = await store.getSchedule(schedule.id);
+    expect(paused?.status).toBe('paused');
+    expect(paused?.completedAt).toBeUndefined();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'skipped',
+        metadata: { paused: true },
+      },
+    ]);
+    at += 60_000;
+    expect(await tick()).toEqual(IDLE_TALLY);
+    expect(admit).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'cron',
+    'at',
+  ] as const)('pauses a %s schedule after ten hook-chosen retries', async (timing) => {
+    const schedule = workflowSchedule(
+      timing === 'cron' ? {} : { cron: '', at: NOW, nextFireAt: NOW },
+    );
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    let at = NOW;
+    const tick = createScheduleTick({
+      store,
+      start,
+      now: () => at,
+      admit: () => ({ admit: false, reason: 'retry', retryAt: at + 1_000 }),
+    });
+
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+      at += 1_000;
+      expect(await store.getSchedule(schedule.id)).toMatchObject({
+        status: 'active',
+        nextFireAt: at,
+        admissionRefusals: attempt,
+      });
+    }
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    const paused = await store.getSchedule(schedule.id);
+    expect(paused?.status).toBe('paused');
+    expect(paused?.completedAt).toBeUndefined();
+    const [last] = await store.listTriggers(schedule.id);
+    expect(last).toMatchObject({
+      scheduledFireAt: schedule.nextFireAt,
+      metadata: { retryExhausted: true, paused: true },
+    });
+    expect(last?.metadata?.retryAt).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('resets the retry count when the delayed occurrence is claimed', async () => {
+    const schedule = workflowSchedule();
+    const store = await seededStore(schedule);
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockReturnValueOnce({
+        admit: false,
+        reason: 'retry',
+        retryAt: NOW + 1_000,
+      })
+      .mockReturnValue({ admit: true });
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    let at = NOW;
+    const tick = createScheduleTick({ store, admit, start, now: () => at });
+
+    expect(await tick()).toMatchObject({ skipped: 1 });
+    at += 1_000;
+    expect(await tick()).toMatchObject({ fired: 1 });
+    expect(
+      (await store.getSchedule(schedule.id))?.admissionRefusals,
+    ).toBeUndefined();
+    expect(admit.mock.calls[1]?.[0].schedule.scheduledFireAt).toBe(NOW - 1_000);
+  });
+
+  it('retires a one-off on a deliberate refusal without a valid retry', async () => {
+    const schedule = workflowSchedule({ cron: '', at: NOW, nextFireAt: NOW });
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({
+      store,
+      start,
+      now: () => NOW,
+      admit: () => ({
+        admit: false,
+        reason: 'Outside range\n',
+        retryAt: NOW + 86_400_001,
+      }),
+    });
+
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      status: 'paused',
+      nextFireAt: NOW,
+      completedAt: NOW,
+    });
+    const [trigger] = await store.listTriggers(schedule.id);
+    expect(trigger?.metadata?.admissionReason).toBe('admission-invalid-reason');
+    expect(trigger?.metadata?.retryAt).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, ScheduleAdmissionHook]>([
+    [
+      'throws',
+      () => {
+        throw new Error('unavailable');
+      },
+    ],
+    [
+      'returns a malformed decision',
+      () => ({ admit: 'yes' }) as unknown as ReturnType<ScheduleAdmissionHook>,
+    ],
+  ])('advances a cron occurrence when admission %s', async (_, admit) => {
+    const schedule = workflowSchedule({ admissionRefusals: 3 });
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    const tick = createScheduleTick({
+      store,
+      start,
+      admit,
+      audit,
+      now: () => NOW,
+    });
+
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      status: 'active',
+      nextFireAt: NOW + 60_000,
+      admissionRefusals: 3,
+    });
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'skipped',
+        metadata: { reason: 'admission-unavailable' },
+      },
+    ]);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'skipped',
+        reason: 'admission-unavailable',
+      }),
+    );
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('retries an unavailable one-off without a limit and updates the same trigger', async () => {
+    const nominal = NOW - 1_000;
+    const schedule = workflowSchedule({
+      cron: '',
+      at: nominal,
+      nextFireAt: nominal,
+    });
+    const store = await seededStore(schedule);
+    const admit = vi
+      .fn<ScheduleAdmissionHook>()
+      .mockRejectedValue(new Error('unavailable'));
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    let at = NOW;
+    const tick = createScheduleTick({
+      store,
+      start,
+      admit,
+      audit,
+      now: () => at,
+    });
+
+    for (let attempt = 1; attempt <= 20; attempt += 1) {
+      expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+      at += 60_000;
+      const pending = await store.getSchedule(schedule.id);
+      expect(pending).toMatchObject({ status: 'active', nextFireAt: at });
+      expect(pending?.admissionRefusals).toBeUndefined();
+      if (attempt === 1)
+        await store.updateSchedule(schedule.id, {
+          metadata: { changed: true },
+        });
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledTimes(20);
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'skipped',
+        scheduledFireAt: nominal,
+        actualFireAt: NOW + 19 * 60_000,
+        metadata: {
+          refusedAt: NOW + 19 * 60_000,
+          retryAt: NOW + 20 * 60_000,
+          unavailableAttempts: 20,
+          scheduleOrigin: { metadata: {} },
+        },
+      },
+    ]);
+
+    admit.mockReset().mockReturnValue({ admit: true });
+    expect(await tick()).toMatchObject({ fired: 1 });
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      status: 'paused',
+      completedAt: at,
+      nextFireAt: nominal,
+    });
+    expect(await tick()).toEqual(IDLE_TALLY);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('stops calling the hook for the rest of a pass after its deadline', async () => {
+    const first = workflowSchedule({
+      id: 'schedule_first',
+      nextFireAt: NOW - 2_000,
+    });
+    const next = workflowSchedule({ id: 'schedule_next' });
+    const store = await seededStore(first, next);
+    const admit = vi.fn<ScheduleAdmissionHook>(
+      () => new Promise<never>(() => undefined),
+    );
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    const tick = createScheduleTick({
+      store,
+      admit,
+      start,
+      audit,
+      now: () => NOW,
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const result = tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(admit).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(audit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({ due: 2, skipped: 2, fired: 0 });
+      expect(admit).toHaveBeenCalledOnce();
+      expect(start).not.toHaveBeenCalled();
+      expect(
+        audit.mock.calls.map(([event]) => [event.scheduleId, event.reason]),
+      ).toEqual([
+        [first.id, 'admission-unavailable'],
+        [next.id, 'admission-unavailable'],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('limits the hook to the remaining pass budget and leaves later rows untouched', async () => {
+    const first = workflowSchedule({
+      id: 'schedule_first',
+      nextFireAt: NOW - 2_000,
+    });
+    const next = workflowSchedule({ id: 'schedule_next' });
+    const store = await seededStore(first, next);
+    const claim = vi.spyOn(store, 'claimScheduleFire');
+    const admit = vi.fn<ScheduleAdmissionHook>(
+      () => new Promise<never>(() => undefined),
+    );
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({
+      store,
+      admit,
+      start,
+      now: () => NOW,
+      passBudgetMs: 2_000,
+    });
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const result = tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(admit).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(await result).toMatchObject({ due: 2, skipped: 1, fired: 0 });
+      expect(claim).not.toHaveBeenCalled();
+      expect(await store.getSchedule(next.id)).toMatchObject({
+        status: 'active',
+        nextFireAt: NOW - 1_000,
+      });
+      expect(await store.listTriggers(next.id)).toEqual([]);
+      expect(log).toHaveBeenCalledExactlyOnceWith(
+        JSON.stringify({
+          type: 'schedule-tick-pass-budget-spent',
+          remaining: 1,
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+      log.mockRestore();
+    }
+  });
+
+  it('keeps a target-policy failure after the claim without calling admission', async () => {
+    const schedule = workflowSchedule({
+      target: { type: 'workflow', workflowId: 'unknown' },
+    });
+    const store = await seededStore(schedule);
+    const admit = vi.fn<ScheduleAdmissionHook>(() => ({ admit: true }));
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({ store, admit, start, now: () => NOW });
+
+    expect(await tick()).toMatchObject({ failed: 1, fired: 0 });
+    expect(admit).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW + 60_000,
+    });
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'failed',
+        metadata: { reason: 'unknown-target' },
+      },
+    ]);
+  });
+
+  it('lets the run cap refuse an admitted occurrence', async () => {
+    const schedule = workflowSchedule();
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const runCap = vi.fn(() => false);
+    const tick = createScheduleTick({
+      store,
+      start,
+      runCap,
+      now: () => NOW,
+      admit: () => ({ admit: true }),
+    });
+
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(runCap).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      {
+        outcome: 'skipped',
+        metadata: { reason: 'run-capped' },
+      },
+    ]);
+  });
+
+  it('fails closed on a refusal when the store has no atomic skip method', async () => {
+    const schedule = workflowSchedule();
+    const store = new FakeStore();
+    store.seed(schedule);
+    const claim = vi.spyOn(store, 'claimScheduleFire');
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    const tick = createScheduleTick({
+      store,
+      start,
+      audit,
+      now: () => NOW,
+      admit: () => ({ admit: false, reason: 'blocked' }),
+    });
+
+    expect(await tick()).toMatchObject({ skipped: 1, fired: 0 });
+    expect(claim).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(store.triggers).toEqual([]);
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW - 1_000,
+    });
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'skipped',
+        reason: 'admission-unsupported',
+      }),
+    );
+  });
+
+  it('records one refusal when two passes see the same due occurrence', async () => {
+    const schedule = workflowSchedule();
+    const store = await seededStore(schedule);
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const audit = vi.fn();
+    let release!: () => void;
+    const bothAtHook = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const admit = vi.fn<ScheduleAdmissionHook>(async () => {
+      if (admit.mock.calls.length === 2) release();
+      await bothAtHook;
+      return { admit: false, reason: 'blocked' };
+    });
+    const tick = createScheduleTick({
+      store,
+      start,
+      audit,
+      admit,
+      now: () => NOW,
+    });
+
+    const results = await Promise.all([tick(), tick()]);
+    expect(results.map(({ skipped }) => skipped).sort()).toEqual([0, 1]);
+    expect(results.map(({ lost }) => lost).sort()).toEqual([0, 1]);
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { outcome: 'skipped' },
+    ]);
+    expect(audit.mock.calls.map(([event]) => event.reason).sort()).toEqual([
+      'admission-refused:blocked',
+      'lost: concurrent-claim',
+    ]);
+    expect(start).not.toHaveBeenCalled();
+  });
+});
+
 describe('reserved-key barrier helpers', () => {
   it('isReservedScheduleContextKey covers the whole breakwater namespace + the goal key', () => {
     expect(isReservedScheduleContextKey('breakwater.connectorGrants')).toBe(
@@ -3183,12 +3699,15 @@ describe('createScheduleTick and the deployment execution fence', () => {
     const store = new FakeStore();
     store.seed(workflowSchedule());
     const before = { ...(store.schedules.get('schedule_a') as Schedule) };
+    const claim = vi.spyOn(store, 'claimScheduleFire');
+    const admit = vi.fn<ScheduleAdmissionHook>(() => ({ admit: true }));
     const start = vi.fn(async ({ runId }: { runId: string }) => ({ runId }));
     const executionFence = fence();
     await executionFence.seed(state);
     const tick = createScheduleTick({
       store,
       start,
+      admit,
       executionFence,
       now: () => NOW,
     });
@@ -3211,6 +3730,8 @@ describe('createScheduleTick and the deployment execution fence', () => {
       lost: 0,
     });
     expect(start).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
     expect(store.triggers).toEqual([]);
     // The whole row, not just nextFireAt: status, lastFireAt, and lastRunId
     // are the other fields a claim writes, and a claim that advanced any of

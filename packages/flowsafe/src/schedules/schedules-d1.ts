@@ -1591,6 +1591,10 @@ export class D1SchedulesStorage extends SchedulesStorage {
     const triggerId = trigger?.id;
     const triggerActualFireAt = trigger?.actualFireAt;
     const triggerOutcome = trigger?.outcome;
+    // The NOT NULL fire time aborts the CAS batch if the trigger ID belongs to another fire.
+    const unavailable =
+      triggerOutcome === 'skipped' &&
+      trigger?.metadata?.reason === 'admission-unavailable';
     const triggerValues = trigger
       ? [
           triggerId,
@@ -1660,6 +1664,24 @@ export class D1SchedulesStorage extends SchedulesStorage {
                   id, scheduleId, runId, scheduledFireAt, actualFireAt, outcome,
                   error, triggerKind, parentTriggerId, metadata
                 ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1
+                 ${
+                   unavailable
+                     ? `ON CONFLICT (id) DO UPDATE SET
+                   actualFireAt = CASE
+                     WHEN scheduleId = excluded.scheduleId
+                      AND scheduledFireAt = excluded.scheduledFireAt
+                      AND outcome = 'skipped'
+                      AND json_extract(metadata, '$.reason') = 'admission-unavailable'
+                     THEN excluded.actualFireAt
+                   END,
+                   metadata = json_patch(metadata, json_object(
+                     'unavailableAttempts', COALESCE(json_extract(metadata, '$.unavailableAttempts'), 0) + 1,
+                     'refusedAt', json_extract(excluded.metadata, '$.refusedAt'),
+                     'retryAt', json_extract(excluded.metadata, '$.retryAt'),
+                     'mutationEpoch', json_extract(excluded.metadata, '$.mutationEpoch')
+                   ))`
+                     : ''
+}
                 RETURNING id`,
                 )
                 .bind(...triggerValues),
@@ -1670,14 +1692,14 @@ export class D1SchedulesStorage extends SchedulesStorage {
     );
     try {
       const row = singleScheduleRow(results[2]);
-      const inserted = triggerValues
+      const recorded = triggerValues
         ? singleScheduleRow(results[3])
         : undefined;
       if (row) requireScheduleFields(row, { id: scheduleId });
       if (row && triggerValues) {
-        requireScheduleFields(inserted, { id: triggerId });
-      } else if (inserted) {
-        throw new Error('a lost schedule fire inserted a trigger');
+        requireScheduleFields(recorded, { id: triggerId });
+      } else if (recorded) {
+        throw new Error('a lost schedule fire recorded a trigger');
       }
       return row !== undefined;
     } catch (cause) {
