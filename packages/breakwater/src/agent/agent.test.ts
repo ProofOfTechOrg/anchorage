@@ -2299,6 +2299,7 @@ const GUARDED_CONFIG_FIELDS = [
   'toolChoice',
   'applicationInputProcessors',
   'applicationOutputProcessors',
+  'structuredOutput',
   'id',
   'name',
   'description',
