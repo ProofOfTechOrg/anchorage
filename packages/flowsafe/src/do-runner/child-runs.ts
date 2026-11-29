@@ -4,12 +4,22 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { DoStatusError } from './do-status-error.js';
 import { assertNoReservedExecutionContext } from './execution-context.js';
 import { isPathSafeId } from './path-safe-id.js';
+import type { RunTerminalErrorEnvelope } from './run-lifecycle.js';
 import {
   assertRunInputDepth,
   currentWorkflowLeg,
   InvalidRunRequestError,
   type RunSummary,
 } from './runtime.js';
+import {
+  isArmableSuspensionDeadlineMs,
+  SUSPENSION_DEADLINE_PAYLOAD_KEY,
+} from './suspension-deadline.js';
+import {
+  CHILDREN_RESUME_KEY,
+  childAwaitOf,
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
+} from './suspension-kinds.js';
 
 export interface ChildRunStartRequest {
   readonly workflowId: string;
@@ -37,11 +47,45 @@ export interface ChildRunStartDispatch {
 export interface ChildRunTopology {
   startChild(input: ChildRunStartDispatch): Promise<RunSummary>;
   status(workflowId: string, runId: string): Promise<RunSummary | undefined>;
+  notifyChildSettled?(
+    workflowId: string,
+    runId: string,
+    signal: AbortSignal,
+  ): Promise<'acknowledged' | 'parent-missing'>;
 }
+
+export type ChildRunTerminalStatus =
+  | 'success'
+  | 'failed'
+  | 'tripwire'
+  | 'canceled'
+  | 'bailed'
+  | 'skipped'
+  | 'cancelled'
+  | 'timed_out';
+
+export type ChildRunOutcome = {
+  status: ChildRunTerminalStatus;
+  errorEnvelope?: { code?: RunTerminalErrorEnvelope['code']; message: string };
+} & (
+  | { result?: unknown }
+  | { resultOmitted: 'too-large'; resultBytes: number }
+);
+
+export type ChildrenResumeData = {
+  [CHILDREN_RESUME_KEY]: {
+    mode: 'all' | 'any';
+    outcomes: Record<string, ChildRunOutcome>;
+  };
+};
 
 export interface ChildRuns {
   start(request: ChildRunStartRequest): Promise<ChildRunStartResult>;
   result(key: string): Promise<RunSummary>;
+  awaitChildren(
+    keys: readonly string[],
+    options: { mode: 'all' | 'any'; timeoutMs: number },
+  ): Record<string, unknown>;
 }
 
 export type ChildRunRefusalCode =
@@ -80,14 +124,14 @@ export function isChildRunRefusalCode(
 const childRunHost = new AsyncLocalStorage<{
   workflowId: string;
   runId: string;
-  operations: ChildRuns;
+  operations: Pick<ChildRuns, 'start' | 'result'>;
 }>();
 
 /** @internal Bind operations to the object that owns the executing run. */
 export function withChildRunHost<T>(
   workflowId: string,
   runId: string,
-  operations: ChildRuns,
+  operations: Pick<ChildRuns, 'start' | 'result'>,
   body: () => Promise<T>,
 ): Promise<T> {
   return childRunHost.run({ workflowId, runId, operations }, body);
@@ -113,6 +157,21 @@ export function childRuns(): ChildRuns {
   return {
     start: async (request) => operations().start(request),
     result: async (key) => operations().result(key),
+    awaitChildren: (keys, options) => {
+      operations();
+      const descriptor = childAwaitOf({ keys, mode: options?.mode });
+      if (!descriptor)
+        throw new InvalidRunRequestError(
+          'awaitChildren requires 1 to 16 nonempty child keys and mode all or any',
+        );
+      const timeoutMs = options?.timeoutMs;
+      if (!isArmableSuspensionDeadlineMs(timeoutMs))
+        throw new InvalidRunRequestError('invalid awaitChildren timeoutMs');
+      return {
+        [SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]: descriptor,
+        [SUSPENSION_DEADLINE_PAYLOAD_KEY]: timeoutMs,
+      };
+    },
   };
 }
 

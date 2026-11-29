@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { missingTableReadsEmpty } from './cause-chain.js';
-import type { ChildRunRefusalCode } from './child-runs.js';
+import type {
+  ChildRunOutcome,
+  ChildRunRefusalCode,
+  ChildRunTerminalStatus,
+} from './child-runs.js';
 import type { RunTerminalErrorEnvelope } from './run-lifecycle.js';
 import type { RunStatus } from './run-terminal-state.js';
 import {
@@ -53,16 +57,6 @@ interface NewChildRun extends ChildRunAddress {
   depth: number;
 }
 
-type ChildRunTerminalStatus = (typeof RUN_TERMINAL_STATUSES)[number];
-
-type ChildRunOutcome = {
-  status: ChildRunTerminalStatus;
-  errorEnvelope?: { code?: RunTerminalErrorEnvelope['code']; message: string };
-} & (
-  | { result?: unknown }
-  | { resultOmitted: 'too-large'; resultBytes: number }
-);
-
 interface ChildRunLedgerRow {
   parent_workflow_id: string;
   parent_run_id: string;
@@ -94,6 +88,7 @@ export interface ChildRunLedgerEntry extends NewChildRun {
 }
 
 const MAX_CHILD_RESULT_BYTES = 16_384;
+const MAX_CHILD_ERROR_MESSAGE_LENGTH = 4_096;
 const encoder = new TextEncoder();
 
 function entryFromRow(row: ChildRunLedgerRow): ChildRunLedgerEntry {
@@ -241,6 +236,16 @@ export class ChildRunLedger {
     ]);
   }
 
+  listTerminal(
+    parent: ChildRunParentAddress,
+    keys: readonly string[],
+  ): Promise<ChildRunLedgerEntry[]> {
+    return this.#select(
+      `${PARENT_MATCH} AND state = 'terminal' AND child_key IN (${keys.map(() => '?').join(', ')})`,
+      [parent.parentWorkflowId, parent.parentRunId, ...keys],
+    );
+  }
+
   async countAccepted(parent: ChildRunParentAddress): Promise<number> {
     await this.initialize();
     const { results } = await this.#db
@@ -317,8 +322,16 @@ export class ChildRunLedger {
       throw new Error('child run outcome must be terminal');
     }
     const { result, error, errorEnvelope } = summary;
-    const envelope =
+    const errorDetails =
       errorEnvelope ?? (error === undefined ? undefined : { message: error });
+    const envelope =
+      errorDetails &&
+      errorDetails.message.length > MAX_CHILD_ERROR_MESSAGE_LENGTH
+        ? {
+            ...errorDetails,
+            message: `${errorDetails.message.slice(0, MAX_CHILD_ERROR_MESSAGE_LENGTH - 1)}…`,
+          }
+        : errorDetails;
     const resultJson = JSON.stringify(result);
     const resultBytes =
       resultJson === undefined ? 0 : encoder.encode(resultJson).length;

@@ -259,6 +259,25 @@ Configure the default limits of four levels below the root and sixteen children 
 
 The child inherits the parent's registered owner and the root's stored `runRequester`, if present. The host's `requestContextForRun` builds the child context for its own run ID and receives the parent in the start leg's `parent` field. You can pass application values in `requestContext`. Flowsafe refuses reserved keys and keeps the parent's context out of the child. When the parent has a deadline, the child uses the earlier of that deadline and its requested deadline. If you omit the child's deadline, it inherits the parent's.
 
+#### Await child outcomes
+
+Pass the payload from `awaitChildren()` to the step's `suspend()` function. Use the same keys you passed to `start()`. The wait accepts 1 to 16 keys and follows the [suspension deadline limits](#per-suspension-deadlines). A child that finished before the step suspended can satisfy the wait immediately.
+
+```typescript
+if (!resumeData) {
+  return suspend(childRuns().awaitChildren(['verify', 'price'], {
+    mode: 'all',
+    timeoutMs: 30_000,
+  }));
+}
+```
+
+Use `all` to wait for every named child or `any` to wait for the first terminal outcome. A failed child also counts as terminal. The resumed step receives `flowsafe.children` with `mode` and an `outcomes` map keyed by child key. On expiry, resume data also includes `flowsafe.suspensionTimeout` and the map contains the outcomes available at that time.
+
+An outcome whose result exceeds 16 KiB in JSON includes `resultOmitted: 'too-large'` and `resultBytes`. Flowsafe truncates error messages longer than 4,096 UTF-16 code units in the outcome. Call `childRuns().result(key)` from the resumed step to read the full result or error. If the step declares suspend and resume schemas, let them preserve the Flowsafe payload and envelopes.
+
+Custom approval bridges must skip steps marked `children` in `RunSummary.suspensionKinds`. A custom child topology can implement `notifyChildSettled` to wake the parent as soon as the child finishes. Flowsafe also checks the ledger when the parent suspends and when its alarm fires. Before downgrading, let these waits finish or expire, or terminate the waiting runs.
+
 ## Durable state
 
 ### D1 snapshot

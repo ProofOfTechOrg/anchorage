@@ -56,6 +56,7 @@ import {
   parsePauseGeneration,
   parsePauseRunOptions,
 } from '../do-runner/runtime.js';
+import { CHILDREN_RESUME_KEY } from '../do-runner/suspension-kinds.js';
 import { readBoundedBody } from '../http-body.js';
 import {
   internalErrorMessage,
@@ -1012,6 +1013,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
               for (const key of [
                 APPROVAL_ANSWERS_RESUME_KEY,
                 QUESTION_ANSWER_RESUME_KEY,
+                CHILDREN_RESUME_KEY,
               ]) {
                 if (Object.hasOwn(value, key)) {
                   throw new RunRouteError(

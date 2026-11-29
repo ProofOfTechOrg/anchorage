@@ -4,6 +4,7 @@ import type { RunSummary } from './runtime.js';
 
 export const SUSPENSION_QUESTION_PAYLOAD_KEY = 'flowsafe.question';
 export const SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY = 'flowsafe.awaitChildren';
+export const CHILDREN_RESUME_KEY = 'flowsafe.children';
 
 type SuspensionKind = NonNullable<RunSummary['suspensionKinds']>[string];
 
@@ -15,6 +16,35 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+}
+
+export function childAwaitOf(
+  value: unknown,
+): { keys: string[]; mode: 'all' | 'any' } | undefined {
+  const descriptor = record(value);
+  const keys: unknown = descriptor?.keys;
+  const mode = descriptor?.mode;
+  if (
+    (mode !== 'all' && mode !== 'any') ||
+    !Array.isArray(keys) ||
+    keys.length === 0 ||
+    keys.length > 16
+  )
+    return undefined;
+  const uniqueKeys = new Set<string>();
+  for (const key of keys) {
+    if (typeof key !== 'string' || key.length === 0) return undefined;
+    uniqueKeys.add(key);
+  }
+  return { keys: [...uniqueKeys], mode };
+}
+
+export function childAwaitForStep(summary: RunSummary, step: string) {
+  const payloads = record(summary.suspendPayload);
+  const payload = record(
+    payloads && Object.getOwnPropertyDescriptor(payloads, step)?.value,
+  );
+  return childAwaitOf(payload?.[SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]);
 }
 
 export function suspensionKindsOf(

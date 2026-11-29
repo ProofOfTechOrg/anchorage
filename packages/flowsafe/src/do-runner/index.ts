@@ -12,18 +12,23 @@ export type {
   WebSocketLike,
 } from './cf-types.js';
 export {
+  type ChildRunOutcome,
   type ChildRunRefusalCode,
   ChildRunRefusedError,
   type ChildRunStartDispatch,
   type ChildRunStartRequest,
   type ChildRunStartResult,
   type ChildRuns,
+  type ChildRunTerminalStatus,
   type ChildRunTopology,
+  type ChildrenResumeData,
   childRuns,
 } from './child-runs.js';
 export {
   APPROVAL_ANSWERS_RESUME_KEY,
+  CHILDREN_RESUME_KEY,
   SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY,
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
 } from './constants.js';
 export type {
   D1StorageOptions,

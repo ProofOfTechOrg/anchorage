@@ -2365,6 +2365,16 @@ export class RunnerRuntime {
     return this.#resume(workflowId, runId, options);
   }
 
+  /** @internal Resume from persisted child outcomes under a suspension fingerprint. */
+  resumeChildAwait(
+    workflowId: string,
+    runId: string,
+    options: ResumeRunOptions &
+      Required<Pick<ResumeRunOptions, 'expectedSuspension'>>,
+  ): Promise<RunSummary> {
+    return this.#resume(workflowId, runId, options, { kind: 'child-await' });
+  }
+
   async resumePaused(
     workflowId: string,
     runId: string,
@@ -2477,7 +2487,11 @@ export class RunnerRuntime {
         requestedByKind: principal.kind,
         legAbort: options.legAbort,
       },
-      { generation: options.expectedGeneration, onRestartState },
+      {
+        kind: 'restart',
+        generation: options.expectedGeneration,
+        onRestartState,
+      },
     );
   }
 
@@ -2485,14 +2499,19 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     options: ResumeRunOptions,
-    restart?: {
-      generation: number;
-      onRestartState?: (summary: RunSummary) => void;
-    },
+    mode?:
+      | { kind: 'child-await' }
+      | {
+          kind: 'restart';
+          generation: number;
+          onRestartState?: (summary: RunSummary) => void;
+        },
   ): Promise<RunSummary> {
+    const restart = mode?.kind === 'restart' ? mode : undefined;
     const { legAbort } = options;
     assertLegAbort(legAbort);
-    assertRunInputDepth('resumeData', options.resumeData);
+    if (mode?.kind !== 'child-await')
+      assertRunInputDepth('resumeData', options.resumeData);
     const expectedSuspension = captureExpectedSuspension(
       options.expectedSuspension,
     );
