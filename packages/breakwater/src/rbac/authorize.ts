@@ -93,7 +93,7 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
 
   function deny(
     code: AgentDecisionCode,
-    actor: Actor | null,
+    deniedActor: Actor | null,
     reason: string,
     decision: 'denied' | 'error' = 'denied',
   ): never {
@@ -102,7 +102,7 @@ export function authorizeActor(options: ActorAuthorizationOptions): Actor {
       if (options.audit) {
         recordMalformedAuditContext();
         AuditLogger.recordWithErrorReporting(options.audit, {
-          actor,
+          actor: deniedActor,
           action: 'agent.input.authorize',
           resource: options.resource,
           decision,
