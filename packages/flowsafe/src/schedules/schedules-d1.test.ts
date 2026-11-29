@@ -1797,6 +1797,40 @@ describe('schedule storage extensions', () => {
     ]);
   });
 
+  it('refuses a due claim that would overtake or race a held occurrence', async () => {
+    const { store } = storeOver();
+    const heldFireAt = NOW - 60_000;
+    const schedule = workflowSchedule({ heldFireAt });
+    await store.createSchedule(schedule);
+    const claim = deferredFire({ expectedLastRunId: null });
+
+    await expect(store.claimScheduleFire(claim)).resolves.toBe(false);
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW,
+      heldFireAt,
+    });
+    expect(await store.listTriggers(schedule.id)).toEqual([]);
+
+    await expect(
+      store.claimScheduleFire({
+        ...claim,
+        held: true,
+        expectedNextFireAt: heldFireAt,
+        runId: 'held_run',
+        trigger: {
+          ...claim.trigger,
+          id: 'held_fire',
+          runId: 'held_run',
+          scheduledFireAt: heldFireAt,
+        },
+      }),
+    ).resolves.toBe(true);
+    await expect(store.claimScheduleFire(claim)).resolves.toBe(false);
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { id: 'held_fire', scheduledFireAt: heldFireAt },
+    ]);
+  });
+
   it('advances a refused fire and writes one skipped trigger when the due CAS wins', async () => {
     const { store } = storeOver();
     await store.createSchedule(
@@ -2368,6 +2402,64 @@ describe('schedule authoring capture and observations', () => {
     await expect(
       f.store.resumeSchedule('schedule_a', mutation),
     ).resolves.toMatchObject({ status: 'active', nextFireAt: NOW + 60_000 });
+  });
+
+  it.each([
+    'retimed',
+    'completed',
+  ] as const)('refuses to resume a concurrently %s one-off', async (change) => {
+    const { store, hooks } = await mutationFixture();
+    const at = NOW + 60_000;
+    await store.updateSchedule('schedule_a', {
+      at,
+      cron: '',
+      nextFireAt: at,
+      status: change === 'retimed' ? 'paused' : 'active',
+    });
+    hooks.beforeBatch = async () => {
+      if (change === 'retimed') {
+        await store.updateSchedule('schedule_a', {
+          at: at + 60_000,
+          nextFireAt: at + 60_000,
+        });
+      } else {
+        const claim = deferredFire({
+          expectedNextFireAt: at,
+          actualFireAt: at,
+        });
+        expect(
+          await store.claimScheduleFire({
+            ...claim,
+            complete: true,
+            trigger: {
+              ...claim.trigger,
+              scheduledFireAt: at,
+              actualFireAt: at,
+            },
+          }),
+        ).toBe(true);
+      }
+    };
+
+    await expect(
+      store.resumeSchedule('schedule_a', {
+        expectedCron: '',
+        expectedTimezone: undefined,
+        expectedAt: at,
+        nextFireAt: at,
+      }),
+    ).rejects.toMatchObject({
+      reason: {
+        code: 'SCHEDULE_MUTATION_CONFLICT',
+        classification: 'schedule-changed',
+      },
+    });
+    expect(await store.getSchedule('schedule_a')).toMatchObject({
+      status: 'paused',
+      ...(change === 'retimed'
+        ? { at: at + 60_000, nextFireAt: at + 60_000 }
+        : { at, completedAt: at }),
+    });
   });
 
   it('no-op observations preserve row timestamps and return current status', async () => {

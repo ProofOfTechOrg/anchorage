@@ -596,7 +596,7 @@ A non-owner's notification, and an unbranded agent's owner notification, are che
 
 ### Schedules
 
-`D1SchedulesStorage` implements the schedule domain. `createScheduleRouter()` provides deployment-wide role-gated CRUD and read-only trigger history. `createScheduleTick()` claims due fires with compare-and-swap (CAS), protects reserved context keys, consults the configured unattended-run cap, mints an opaque run id, and starts a workflow or agent through the correct topology. Without the optional cap seam, unattended starts are uncapped.
+`D1SchedulesStorage` implements the schedule domain. `createScheduleRouter()` provides deployment-wide role-gated CRUD and read-only trigger history. `createScheduleTick()` claims due fires with compare-and-swap (CAS), protects reserved context keys, mints an opaque run ID, and starts a workflow or agent through the correct topology. The optional unattended-run cap receives `{ schedule, target, dispatchId }` for workflow and threadless agent starts. Without `runCap`, those starts are uncapped.
 
 ### Background tasks
 
