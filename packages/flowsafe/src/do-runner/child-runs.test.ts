@@ -434,13 +434,13 @@ describe('child workflow starts', () => {
 
   it('returns the admission while the child is still executing its first leg', async () => {
     const childEntered = deferred<void>();
-    const finishChild = deferred<{ value: string }>();
+    const childCompletion = deferred<{ value: string }>();
     const h = fixture({
       parent: async ({ suspend }) =>
         suspend({ child: await childRuns().start(START_REQUEST) }),
       child: async () => {
         childEntered.resolve();
-        return finishChild.promise;
+        return childCompletion.promise;
       },
     });
     try {
@@ -450,7 +450,7 @@ describe('child workflow starts', () => {
       const [row] = await h.ledger.list(PARENT_ADDRESS);
       expect(row).toMatchObject({ state: 'started' });
       if (!row) throw new Error('missing child run');
-      finishChild.resolve({ value: 'finished' });
+      childCompletion.resolve({ value: 'finished' });
       await expect(
         h.topology.dispatchStatus('child', row.childRunId),
       ).resolves.toMatchObject({
@@ -462,7 +462,7 @@ describe('child workflow starts', () => {
         terminalStatus: 'success',
       });
     } finally {
-      finishChild.resolve({ value: 'finished' });
+      childCompletion.resolve({ value: 'finished' });
     }
   });
 
@@ -1845,14 +1845,6 @@ async function wakeAtAlarm(
   if (scheduled == null) throw new Error('missing alarm');
   vi.setSystemTime(Math.max(Date.now(), scheduled));
   await h.wake(workflowId, runId);
-}
-
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
 }
 
 describe('child workflow awaits', () => {
