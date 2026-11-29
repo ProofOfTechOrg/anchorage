@@ -132,7 +132,11 @@ import {
   verifyAsymmetricMaintenanceCapability,
   verifyMaintenanceCapability,
 } from './maintenance-capability.js';
-import { createRunRouter, type RunRequesterResolver } from './run-router.js';
+import {
+  createRunRouter,
+  type RunRequesterResolver,
+  type RunResumeAction,
+} from './run-router.js';
 import {
   type StateEgressBinding,
   type StateEgressEnv,
@@ -528,13 +532,14 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
     inputData: unknown,
     requestContext: Record<string, unknown> | undefined,
   ) => Promise<void>;
-  /** Host policy immediately before a validated raw resume reaches the run DO. */
+  /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
     env: Env,
     workflowId: string,
     runId: string,
     body: unknown,
+    action: RunResumeAction,
   ) => Promise<void>;
   /**
    * Builds the artifact purger from the current invocation's environment.
@@ -2190,6 +2195,8 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           start: topology.start,
           status: topology.status,
           resume: topology.resume,
+          pause: topology.pause,
+          resumePaused: topology.resumePaused,
           terminate: topology.terminate,
           questions: topology.questions,
           authorizeAnswer: authorizeAnswer
@@ -2222,8 +2229,8 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
                 beforeStart(context, env, workflowId, inputData, requestContext)
             : undefined,
           beforeResume: beforeResume
-            ? (context, workflowId, runId, body) =>
-                beforeResume(context, env, workflowId, runId, body)
+            ? (context, workflowId, runId, body, action) =>
+                beforeResume(context, env, workflowId, runId, body, action)
             : undefined,
           // Self-healing approval reconciliation is waitUntil-detached; the
           // shared wrapper owns the detach + reconcile-error logging.

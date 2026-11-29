@@ -29,6 +29,7 @@ import {
   beginIdempotentStart,
   type ExecutionFenceWiring,
   isPathSafeId,
+  type PauseRunOptions,
   type PersistedStartResult,
   type RunSummary,
   requireStartIdempotency,
@@ -49,7 +50,11 @@ import {
   captureRunRequester,
   type RunRequester,
 } from '../do-runner/run-requester.js';
-import { assertRunInputDepth } from '../do-runner/runtime.js';
+import {
+  assertRunInputDepth,
+  parsePauseGeneration,
+  parsePauseRunOptions,
+} from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
 import {
   internalErrorMessage,
@@ -65,6 +70,8 @@ export type RunRequesterResolver = (
   request: Request,
   target: { readonly workflowId: string },
 ) => RunRequester | null | undefined | Promise<RunRequester | null | undefined>;
+
+export type RunResumeAction = 'resume' | 'restart';
 
 export interface RunRouterOptions {
   /**
@@ -152,6 +159,18 @@ export interface RunRouterOptions {
     principal: ExecutionPrincipal,
     replayOnly: boolean,
   ) => Promise<RunSummary>;
+  pause?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: PauseRunOptions,
+  ) => Promise<RunSummary>;
+  resumePaused?: (
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+    body: { expectedGeneration: number },
+  ) => Promise<RunSummary>;
   /**
    * Derive the requester from host-authenticated identity after body parsing.
    * Return null or undefined to start without a requester. Throws, including
@@ -167,12 +186,13 @@ export interface RunRouterOptions {
     inputData: unknown,
     requestContext: Record<string, unknown> | undefined,
   ) => Promise<void>;
-  /** Host policy that must pass immediately before a validated raw resume. */
+  /** Host policy for validated `/resume` and `/resume-paused` requests. */
   beforeResume?: (
     context: ActorContext,
     workflowId: string,
     runId: string,
     body: unknown,
+    action: RunResumeAction,
   ) => Promise<void>;
   /**
    * Self-healing hook invoked after a status() read reports the run
@@ -885,6 +905,51 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
       if (
         request.method === 'POST' &&
         segments.length === 4 &&
+        action === 'pause' &&
+        workflowId &&
+        runId &&
+        options.pause
+      ) {
+        const body = parsePauseRunOptions(await readJson(request));
+        return json(
+          await options.pause(workflowId, runId, context.principal, body),
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
+        action === 'resume-paused' &&
+        workflowId &&
+        runId &&
+        options.resumePaused
+      ) {
+        const input = (await readJson(request)) as {
+          expectedGeneration?: unknown;
+        } | null;
+        const body = {
+          expectedGeneration: parsePauseGeneration(input?.expectedGeneration),
+        };
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'restart',
+        );
+        return json(
+          await options.resumePaused(
+            workflowId,
+            runId,
+            context.principal,
+            body,
+          ),
+        );
+      }
+
+      if (
+        request.method === 'POST' &&
+        segments.length === 4 &&
         action === 'resume' &&
         workflowId &&
         runId
@@ -909,14 +974,21 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 }
               }
             }
-            // A caller's key can be as long as the body.
+            // The refusal names no other key: a caller's key can be as long as
+            // the body.
             assertRunInputDepth(
               field === 'resumeData' ? field : 'a resume body field',
               value,
             );
           }
         }
-        await options.beforeResume?.(context, workflowId, runId, body);
+        await options.beforeResume?.(
+          context,
+          workflowId,
+          runId,
+          body,
+          'resume',
+        );
         return json(
           await options.resume(
             workflowId,

@@ -189,6 +189,7 @@ export { requireResourceAccess } from './resource-access.js';
 export { RunRouteError, runRouteReason } from './run-route-error.js';
 export type {
   RunRequesterResolver,
+  RunResumeAction,
   RunRouter,
   RunRouterOptions,
   // The type of RunRouterOptions.startIdempotency, published because that

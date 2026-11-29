@@ -660,10 +660,12 @@ export async function reconcileApprovalsForSummary(
       );
     }
     // A live leg's summary can omit steps that are still suspended in parallel.
+    // A cooperative pause settles at an entry boundary with no suspended steps.
     if (
       current === null ||
       isTerminalRunStatus(current?.status) ||
-      current?.status === 'suspended'
+      current?.status === 'suspended' ||
+      (current?.status === 'paused' && current.pausedAt !== undefined)
     ) {
       const suspendedSteps = new Set(current?.suspended?.map(stepKeyOf));
       filed = [];

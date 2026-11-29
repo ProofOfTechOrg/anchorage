@@ -1646,6 +1646,14 @@ describe('reconcileApprovalsForSummary', () => {
       } satisfies RunSummary,
     },
     {
+      label: 'the run paused after resuming',
+      current: {
+        runId: 'run-stale-filing',
+        status: 'paused',
+        pausedAt: 2000,
+      } satisfies RunSummary,
+    },
+    {
       label: 'the step suspended again',
       current: {
         ...suspendedSummary('run-stale-filing', 'gate', [], 2000, 1),

@@ -64,9 +64,11 @@ export function isTerminalRunStatus(value: unknown): boolean {
   );
 }
 
-/** A run that needs no leg to reach its next state: suspended or terminal. */
+/** A run whose current outcome needs no executing leg. */
 export function isDurableRunStatus(value: unknown): boolean {
-  return value === 'suspended' || isTerminalRunStatus(value);
+  return (
+    value === 'suspended' || value === 'paused' || isTerminalRunStatus(value)
+  );
 }
 
 const NONTERMINAL_RUN_STATUSES = new Set<WorkflowRunStatus>([

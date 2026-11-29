@@ -14,6 +14,14 @@ const BREAKWATER_KEY_PREFIX = 'breakwater.';
 const GOAL_REQUEST_CONTEXT_KEY = 'mastra:goal';
 export const QUESTION_ANSWER_RESUME_KEY = 'flowsafe.questionAnswer';
 export const RUN_PROVENANCE_CONTEXT_KEY = 'flowsafe.runProvenance';
+export const LEG_OUTCOME_CONTEXT_KEY = 'flowsafe.legOutcome';
+
+/** Reports whether Flowsafe persisted a cooperative pause before the workflow finish callback. */
+export function isPausedLegFinish(requestContext: {
+  get(key: string): unknown;
+}): boolean {
+  return requestContext.get(LEG_OUTCOME_CONTEXT_KEY) === 'paused';
+}
 
 /**
  * Runtime-owned request-context keys. The predicate below also reserves the
@@ -35,6 +43,7 @@ export const RESERVED_EXECUTION_CONTEXT_KEYS: readonly string[] = [
   QUESTION_ANSWER_RESUME_KEY,
   RUN_PROVENANCE_CONTEXT_KEY,
   RUN_LIFECYCLE_CONTEXT_KEY,
+  LEG_OUTCOME_CONTEXT_KEY,
   'startReservation',
   'runId',
   'threadId',

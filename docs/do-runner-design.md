@@ -98,6 +98,26 @@ Resume:
 
 No JavaScript promise remains alive while a reviewer waits. The persisted suspension is the wait.
 
+### Pause a run
+
+Send `POST /runs/:workflowId/:runId/pause` with `{ "reason": "operator requested a hold" }`. The request uses the same ownership and role checks as resume and is available in every execution-fence state. Repeating it with the same principal and reason returns the existing pause. A different principal or reason receives `409 PAUSE_CONFLICT`.
+
+The current top-level graph entry finishes before the run pauses. A parallel group, branch, loop, `foreach`, or nested workflow counts as one entry. When the engine persists a boundary with another entry remaining, Flowsafe saves the finished entry's progress and stops the leg before the next entry starts. A workflow that filters out its running snapshots with `shouldPersistSnapshot` can leave a request pending until it completes.
+
+A request against a suspended run keeps the suspension and its approval binding. The pause takes effect at the first eligible boundary Mastra persists after resume. Mastra 1.73.0 can skip the top-level boundary when resuming inside a parallel group or branch, so the pause can take effect after a later entry. A suspension inside `foreach` rejects new pause requests with `PAUSE_UNSUPPORTED`. An intent recorded earlier stays pending through a `foreach` resume leg and can take effect at the first boundary of a later eligible leg.
+
+Storage without the fenced workflow capability and agent-target runs also return `PAUSE_UNSUPPORTED`.
+
+A paused run has no executing leg and still counts as unfinished work in drain inventory. The run keeps its deadline and can be terminated. For a scheduled run, pass `"holdsSchedule": true` to acknowledge that `skip` can skip fires and `queue_one` can hold a fire while the run is paused. The request returns `PAUSE_HOLDS_SCHEDULE` when that acknowledgment is missing.
+
+Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tracing span with the same status. `isPausedLegFinish(requestContext)` returns true when Flowsafe has persisted the pause before `onFinish`. If `shouldPersistSnapshot` filters out the `canceled` snapshot, Flowsafe can still persist the pause after `onFinish`, so the helper returns false in that callback. When a paused run later resumes, Mastra calls `onFinish` again when that leg ends. Before downgrading to a version without pause support, resume or terminate paused runs.
+
+Send `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` set to the `pauseGeneration` from the run summary. The route applies the same access checks, host policy, and execution fence as a regular resume. A committed pause restarts at the next top-level entry. A pending pause clears without starting a leg. A stale generation returns `409 PAUSE_GENERATION_STALE`. If the engine is honoring the pause, retry with the committed generation after it pauses (`409 PAUSE_IN_PROGRESS`). A run with no pause record returns `409 RUN_NOT_PAUSED`.
+
+On a restart, `requestContextForRun` receives `{ kind: 'restart' }` and computes context for the new leg. The leg accepts run-scoped connector grants supplied for that leg. Suspension-bound grants still require their matching suspension. Restart keeps the run deadline and step resume counts. The principal who resumes the run becomes `requestedBy` and the original `runRequester` stays attached to the run.
+
+A restart at or after the run deadline returns `409 RUN_TERMINAL_CONFLICT`. Deadline maintenance settles the paused run. Flowsafe requires the restart's first snapshot write even if the workflow normally filters that write. If Mastra throws before the write commits, Flowsafe restores the pause. If the run object is evicted in that window, its alarm restores the pause after the row has been silent. Retry with the same `expectedGeneration` once the run reads `paused`.
+
 Terminate:
 
 1. The Worker applies the run ownership policy to committed and reserved owners, then sends the trusted principal to the owner object. Custom ownership stores can implement `reservedOwner` to support first-leg termination.
@@ -115,13 +135,13 @@ Terminate is also the operator primitive for a run that no leg drives: it transi
 
 ### Interrupted legs
 
-An execution leg is one start, one resume, or one suspension-deadline resume. A leg runs inside a single Durable Object invocation, and the platform can end that invocation while a step is awaiting I/O: without a connected client, each pending operation keeps the object running for at most 15 minutes, and an alarm handler for at most 15 minutes. Mastra persists `running` when each step begins, so a leg that stops mid-step leaves a `running` row that nothing else will advance.
+An execution leg is a start, a resume, a suspension-deadline resume, or a restart from a committed pause. A leg runs inside a single Durable Object invocation, and the platform can end that invocation while a step is awaiting I/O: without a connected client, each pending operation keeps the object running for at most 15 minutes, and an alarm handler for at most 15 minutes. Mastra persists `running` when each step begins, so a leg that stops mid-step leaves a `running` row that nothing else will advance.
 
 The run object records each leg it drives:
 
 1. Before the engine runs, it arms a wake within the 60-second recovery cadence and writes a leg marker to its own storage.
 2. While the leg runs, an in-memory frame records that this isolate is executing it, and every 30 seconds the runtime sets the run row's `updatedAt` in D1 without writing the snapshot.
-3. When the leg returns a suspended or terminal run, the marker is removed. A leg that throws removes it only when an authoritative read shows a suspended or terminal run, because a cancelled invocation rejects the engine's promise mid-step.
+3. When the leg returns a paused, suspended, or terminal run, the marker is removed. A leg that throws removes it only when an authoritative read shows a paused, suspended, or terminal run, because a cancelled invocation rejects the engine's promise mid-step.
 
 The `updatedAt` touch is the evidence that a leg is still running. When a deploy or a partition replaces the object, the outgoing instance keeps executing an in-flight leg that does not touch the object's own storage, while new events, including the alarm, reach the new instance. The touch goes to D1 from whichever instance runs the leg. A Workers runtime update also replaces the object, but it gives in-flight requests at most 30 seconds, so it interrupts a leg that runs longer.
 
@@ -132,7 +152,7 @@ Each wake first handles a marker:
 - A leg frame in this isolate means the leg is still executing as far as the isolate can tell. The wake re-arms the cadence and returns without waiting for the leg's lock.
 - A leg frame older than two hours is reset with `ctx.abort()`. Such a frame belongs to an invocation that ended without settling the leg's promise, which still holds the object's locks, or to a leg whose client stayed connected for two hours. The interrupted alarm retries on a fresh instance.
 - With no leg in this isolate, the wake reads authoritative state. An absent run, a suspended run, or a terminal run whose cleanup has completed clears the marker. Otherwise the run is settled only once its row has gone six minutes without a write. Six minutes exceeds the largest Workers CPU limit, the longest a busy step can delay a touch, so a live leg is settled only when its touches stop reaching D1. The settlement write is a compare-and-set against the row read silent: a touch or write that lands after that read makes it miss, and the next wake reads the run again.
-- A settled run with a recorded cancellation or timeout intent, or a terminal transition whose cleanup is unfinished, completes that transition and its cleanup. Any other non-pending run becomes `failed` with `errorEnvelope.code: 'INTERRUPTED'`, its start reservation is settled, and the summary is broadcast. The pending initial row stays with start recovery, which repairs it as an unknown outcome.
+- A settled run with a recorded cancellation or timeout intent, or a terminal transition whose cleanup is unfinished, completes that transition and its cleanup. If the row is at a pause boundary with a pause or restart in progress, the wake restores it to `paused`. Other non-pending runs become `failed` with `errorEnvelope.code: 'INTERRUPTED'`, their start reservation is settled, and their summary is broadcast. The pending initial row stays with start recovery, which repairs it as an unknown outcome.
 - A marker that cannot be settled keeps the cadence for a day after its leg began, then is dropped with a log line.
 
 Settling runs in every execution-fence state, because it ends work rather than starting it. Settling runs before start recovery in the same wake, so a stranded start reaches the journal duty as a terminal run.
@@ -553,6 +573,11 @@ interface RunSummary {
     message: string;
   };
   deadlineAt?: number;
+  pauseRequestedAt?: number;
+  pausedAt?: number;
+  pausedBy?: { kind: ExecutionPrincipalKind; id: string };
+  pauseReason?: string;
+  pauseGeneration?: number;
   suspended?: string[][];
   suspendPayload?: unknown;
   suspendedAt?: Record<string, number>;
@@ -568,7 +593,9 @@ interface RunSummary {
 
 The runtime maps serialized errors from existing failed runs to `error`. Flowsafe-owned `cancelled` and `timed_out` summaries use `errorEnvelope` without changing that failed-run shape. A `failed` run that the run object settled after its leg stopped also carries `errorEnvelope` with code `INTERRUPTED`, and one whose leg's write was refused as state that cannot be stored carries code `RUN_STATE_NOT_STORABLE`; a step error's name never produces either. `resumedAt` is informational because Mastra does not stamp it for every resume shape. Grant binding uses `resumeCount`. `suspensionTimers` holds the dot-joined keys of suspended steps the run object treats as timers, which approval bridges file no approval for; only `DurableObjectRunner` fills it ([timer suspensions](#timer-suspensions)). `requestedByKind` is paired with `requestedBy`; it is absent only on legacy snapshots written before principal kinds were persisted.
 
-Run WebSockets send the authoritative summary, without `suspensionTimers`, at start, resume, terminate, deadline expiry, and connection. Consumers can replace their cached summary rather than reconstructing state from deltas.
+`pauseRequestedAt` records when the intent was accepted. `pausedBy` and `pauseReason` identify the request. `pausedAt` appears when the run pauses, and `pauseGeneration` identifies the current version of the pause.
+
+Run WebSockets send a summary without `suspensionTimers` at start, resume, pause request, pause settlement, terminate, deadline expiry, and connection. Consumers can replace their cached summary.
 
 ## HTTP surface inside the object
 

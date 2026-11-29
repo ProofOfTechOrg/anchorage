@@ -22,7 +22,10 @@ import {
 import type { RunSummary } from '../do-runner/index.js';
 import { ownDataCopy } from '../do-runner/own-data-copy.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
-import { isRunTerminalErrorCode } from '../do-runner/run-lifecycle.js';
+import {
+  isPauseReason,
+  isRunTerminalErrorCode,
+} from '../do-runner/run-lifecycle.js';
 import { isRunRequester } from '../do-runner/run-requester.js';
 import { isRunStatus } from '../do-runner/run-terminal-state.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
@@ -233,6 +236,11 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     'error',
     'errorEnvelope',
     'deadlineAt',
+    'pauseRequestedAt',
+    'pausedAt',
+    'pausedBy',
+    'pauseReason',
+    'pauseGeneration',
     'suspended',
     'suspendPayload',
     'suspendedAt',
@@ -275,6 +283,24 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
       !Number.isFinite(summary.deadlineAt))
   )
     invalid();
+  for (const key of ['pauseRequestedAt', 'pausedAt', 'pauseGeneration']) {
+    const field = summary[key];
+    if (
+      field !== undefined &&
+      (typeof field !== 'number' ||
+        !Number.isSafeInteger(field) ||
+        field < (key === 'pauseGeneration' ? 1 : 0))
+    )
+      invalid();
+  }
+  if (summary.pauseReason !== undefined && !isPauseReason(summary.pauseReason))
+    invalid();
+  if (summary.pausedBy !== undefined) {
+    const { kind, id } = persistedStartRecord(summary.pausedBy);
+    if (!isExecutionPrincipalKind(kind) || !isExecutionPrincipalId(id))
+      invalid();
+    summary.pausedBy = { kind, id };
+  }
   if (
     summary.suspended !== undefined &&
     (!Array.isArray(summary.suspended) ||

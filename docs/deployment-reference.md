@@ -265,7 +265,7 @@ Other route factories accept a `basePath` when the exact public prefix is host-s
 - `buildVerifier`
 - `maintenance` intervals
 - `preRoutes` for deployment-specific routes
-- `beforeStart` and `beforeResume` for budgets or other final mutation policy
+- `beforeStart` and `beforeResume` for budgets or other final mutation policy. `beforeResume` receives `resume` for `/resume` or `restart` for `/resume-paused` as its final argument.
 - `buildAgentRouter` for the metadata-only public catalog and run routes
 - `buildResumeRun` to compose approval-only agent resume with generic workflow resume
 - `notify` for reviewer delivery

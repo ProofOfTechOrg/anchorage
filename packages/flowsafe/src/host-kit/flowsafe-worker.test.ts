@@ -1485,15 +1485,16 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(h.doCalls).toEqual([]);
   });
 
-  it('runs the context-aware start and resume policies before the topology thunks', async () => {
+  it('passes the trusted resume action to the host policy', async () => {
     // #given
     const wrapped: string[] = [];
     const worker = makeWorker({
       beforeStart: async (context, _env, workflowId) => {
         wrapped.push(`start:${workflowId}:${context.actor.id}`);
       },
-      beforeResume: async (context, _env, workflowId, runId) => {
-        wrapped.push(`resume:${workflowId}:${runId}:${context.actor.id}`);
+      beforeResume: async (context, _env, workflowId, runId, _body, action) => {
+        wrapped.push(`${action}:${workflowId}:${runId}:${context.actor.id}`);
+        if (action === 'restart') throw new RunRouteError(403, 'denied');
       },
     });
     const { env, ctx, doCalls } = makeEnv();
@@ -1518,7 +1519,11 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     const resumed = await worker.fetch(
       authed(`http://host/runs/wf/${summary.runId}/resume`, {
         method: 'POST',
-        body: JSON.stringify({ step: ['gate'], resumeData: {} }),
+        body: JSON.stringify({
+          step: ['gate'],
+          resumeData: {},
+          action: 'restart',
+        }),
       }),
       env,
       ctx,
@@ -1526,6 +1531,19 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     // #then
     expect(resumed.status).toBe(200);
     expect(wrapped).toEqual(['start:wf:ada', `resume:wf:${summary.runId}:ada`]);
+
+    const forwarded = doCalls.length;
+    const restarted = await worker.fetch(
+      authed(`http://host/runs/wf/${summary.runId}/resume-paused`, {
+        method: 'POST',
+        body: JSON.stringify({ expectedGeneration: 3, action: 'resume' }),
+      }),
+      env,
+      ctx,
+    );
+    expect(restarted.status).toBe(403);
+    expect(wrapped.at(-1)).toBe(`restart:wf:${summary.runId}:ada`);
+    expect(doCalls).toHaveLength(forwarded);
   });
 
   it('mounts an opt-in buildObjectiveRouter; absent seam is byte-identical (unmounted)', async () => {
