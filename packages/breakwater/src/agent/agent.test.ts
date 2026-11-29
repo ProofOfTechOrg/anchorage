@@ -2668,7 +2668,7 @@ describe('guarded audit behavior', () => {
       requestContext: actorContext(),
     });
 
-    expect(result.tripwire?.reason).toBe('policy evaluation failed');
+    expect(result.tripwire?.reason).toMatch(/^POLICY_EVALUATION_FAILED:/);
     expect(sinkError).toHaveBeenCalledTimes(2);
     expect(audit.events()[1]).toMatchObject({
       resource: 'agent:writer',
@@ -2717,9 +2717,7 @@ describe('createGuardedAgent principal kinds', () => {
     expect(agent.allowedPrincipalKinds).toEqual(['human']);
     await expect(
       agent.generate('hello', { requestContext: automatedContext('system') }),
-    ).rejects.toThrow(
-      /principal kind 'system' is not in allowed kinds \[human\]/,
-    );
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
     const result = await agent.generate('hello', {
       requestContext: actorContext(),
@@ -2736,9 +2734,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then
     await expect(
       agent.generate('hello', { requestContext: automatedContext('system') }),
-    ).rejects.toThrow(
-      /principal kind 'system' is not in allowed kinds \[human\]/,
-    );
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
     expect(agent.allowedRoles).toContain('operator');
     expect(agent.allowedPrincipalKinds).toEqual(['human']);
@@ -2759,7 +2755,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then
     await expect(
       agent[method]('hello', { requestContext: automatedContext('agent') }),
-    ).rejects.toThrow(/principal kind 'agent' is not in allowed kinds/);
+    ).rejects.toThrow(/authorization denied: RBAC_PRINCIPAL_KIND_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 
@@ -2796,7 +2792,7 @@ describe('createGuardedAgent principal kinds', () => {
     // #when / #then — a real human operator is still refused.
     await expect(
       agent.generate('hello', { requestContext: actorContext('operator') }),
-    ).rejects.toThrow(/role 'operator' is not in allowed roles \[admin\]/);
+    ).rejects.toThrow(/authorization denied: RBAC_ROLE_DENIED:/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 

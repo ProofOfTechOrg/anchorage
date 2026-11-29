@@ -220,6 +220,8 @@ Flowsafe mints the workflow value on every run leg. It reserves and strips `brea
 
 Every gate writes an `AuditEvent` with timestamp, actor, action, resource, decision, optional reason, and structured detail.
 
+Agent authorization refusals and content policy failures use `decisionCode` from `AGENT_DECISIONS`. Use `isAgentDecisionCode` to distinguish these events in a sink that also receives connector decisions. Authorization refusals expose a fixed message to callers and keep role and principal-kind diagnostics in the audit reason.
+
 Guarded agents use `agent:<agentId>` as the RBAC and policy resource. A trusted host may set `breakwater.auditContext` with `agentId`, `tenantId`, `runId`, `threadId`, `resourceId`, `entryPath`, and principal correlation. Breakwater copies only these scalar fields into agent, policy, and connector audit detail. Trusted context wins over same-named boundary detail. Flowsafe maps its verified deployment tag to the legacy `tenantId` audit field; request claims cannot set it. Breakwater does not copy prompts, tool inputs, URLs, secrets, or model output.
 
 `AuditLogger` keeps a bounded in-memory ring and invokes its sink without making export availability part of the agent path. Supply `onSinkError` to surface failures.

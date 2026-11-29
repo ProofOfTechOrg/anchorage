@@ -2,6 +2,7 @@
 
 import { createHash } from 'node:crypto';
 
+import type { ModelWithRetries } from '@mastra/core/agent';
 import type { MastraModelConfig } from '@mastra/core/llm';
 import { Mastra } from '@mastra/core/mastra';
 import { MockMemory } from '@mastra/core/memory';
@@ -14,7 +15,7 @@ import { InMemoryStore } from '@mastra/core/storage';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
-import { AuditLogger } from '../audit/index.js';
+import { AuditLogger, type AuditSink } from '../audit/index.js';
 import {
   createGuardedAgent,
   type GuardedAgentConfig,
@@ -31,6 +32,9 @@ const binding = { thread: 'thread-1', resource: 'resource-1' };
 function fixture(
   responses: readonly string[],
   config: Partial<GuardedAgentConfig> = {},
+  configureModel: (model: MastraModelConfig) => GuardedAgentConfig['model'] = (
+    model,
+  ) => model,
 ) {
   let attempt = 0;
   const generate = vi.fn(async (_options: unknown) => ({
@@ -49,7 +53,7 @@ function fixture(
       throw new Error('unexpected doStream');
     },
   };
-  const sink = vi.fn();
+  const sink = vi.fn<AuditSink>();
   const agent = createGuardedAgent({
     id: 'structured-agent',
     name: 'Structured agent',
@@ -60,7 +64,7 @@ function fixture(
     maxSteps: 2,
     toolChoice: 'auto',
     structuredOutput: {},
-    model,
+    model: configureModel(model),
     ...config,
   });
   const requestContext = new RequestContext();
@@ -96,7 +100,7 @@ describe('guarded structured output', () => {
     } as unknown as ObservabilityInstance);
     const mastra = new Mastra({ observability, logger: false });
     const { agent, requestContext, sink } = fixture(
-      [JSON.stringify({ answer: marker })],
+      ['{"answer":4}', JSON.stringify({ answer: marker })],
       {
         mastra,
         memory,
@@ -111,41 +115,71 @@ describe('guarded structured output', () => {
       structuredOutput: { schema },
       memory: binding,
     };
+    let result: Promise<unknown>;
     if (method === 'generate') {
-      await expect(agent.generate('question', options)).rejects.toBeInstanceOf(
-        GuardedStructuredOutputRefusedError,
-      );
+      result = agent.generate('question', options);
     } else {
       const { fullStream, object } = await agent.stream('question', options);
       expect(await collectParts(fullStream)).toEqual([
         { type: 'error', error: { code: 'STRUCTURED_OUTPUT_REFUSED' } },
       ]);
-      await expect(object).rejects.toBeInstanceOf(
-        GuardedStructuredOutputRefusedError,
-      );
+      result = object;
     }
+    const summedUsage = { inputTokens: 8, outputTokens: 6, totalTokens: 14 };
+    await expect(result).rejects.toBeInstanceOf(
+      GuardedStructuredOutputRefusedError,
+    );
+    await expect(result).rejects.toMatchObject({ usage: summedUsage });
 
     expect(save).not.toHaveBeenCalled();
     expect(createThread).not.toHaveBeenCalled();
     expect(updateResource).not.toHaveBeenCalled();
     expect(startSpan).not.toHaveBeenCalled();
     expect(JSON.stringify(sink.mock.calls)).not.toContain(marker);
-    expect(sink).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: 'agent.output.object',
-        decision: 'denied',
-        detail: {
-          channel: 'object',
-          policy: 'deny-patterns',
-          objectDigest: createHash('sha256')
-            .update(`{"answer":"${marker}"}`)
-            .digest('hex'),
-          schemaDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-          repairs: 0,
-          usage,
+    const denied = sink.mock.calls.find(
+      ([event]) =>
+        event.action === 'agent.output.object' && event.decision === 'denied',
+    )?.[0];
+    expect(denied?.detail).toMatchObject({
+      channel: 'object',
+      policy: 'deny-patterns',
+      schemaDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      repairs: 1,
+      usage: summedUsage,
+    });
+    expect(denied?.detail).not.toHaveProperty('objectDigest');
+  });
+
+  it('omits the object digest when an output policy errors', async () => {
+    const { agent, requestContext, sink } = fixture(['{"answer":"value"}'], {
+      policies: [
+        {
+          name: 'output',
+          phases: ['output'],
+          evaluate: () => {
+            throw new Error('evaluator failed');
+          },
         },
+      ],
+    });
+
+    await expect(
+      agent.generate('question', {
+        requestContext,
+        structuredOutput: { schema },
       }),
-    );
+    ).rejects.toMatchObject({ usage });
+    const failed = sink.mock.calls.find(
+      ([event]) =>
+        event.action === 'agent.output.object' && event.decision === 'error',
+    )?.[0];
+    expect(failed?.detail).toMatchObject({
+      channel: 'object',
+      schemaDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      repairs: 0,
+      usage,
+    });
+    expect(failed?.detail).not.toHaveProperty('objectDigest');
   });
 
   it('returns the approved value and saves the exchange once without recalling history', async () => {
@@ -329,8 +363,43 @@ describe('guarded structured output', () => {
         requestContext,
         structuredOutput: { schema },
       }),
-    ).rejects.toMatchObject({ issuePaths: ['$/answer'] });
+    ).rejects.toMatchObject({ issuePaths: ['$/answer'], usage });
     expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies the first enabled model entry settings on each attempt', async () => {
+    const resolveModels = vi.fn<
+      (model: MastraModelConfig) => ModelWithRetries[]
+    >((model) => [
+      { model, enabled: false, headers: { 'x-test-logging': 'enabled' } },
+      {
+        model,
+        headers: () => ({ 'X-Test-Logging': 'disabled' }),
+        providerOptions: { openai: { store: false } },
+        modelSettings: { maxOutputTokens: 32, temperature: 0 },
+      },
+    ]);
+    const { agent, generate, requestContext } = fixture(
+      ['{"answer":4}', '{"answer":"fixed"}'],
+      {},
+      (model) => () => resolveModels(model),
+    );
+
+    await agent.generate('question', {
+      requestContext,
+      structuredOutput: { schema },
+    });
+
+    expect(resolveModels).toHaveBeenCalledTimes(1);
+    expect(generate).toHaveBeenCalledTimes(2);
+    for (const [options] of generate.mock.calls) {
+      expect(options).toMatchObject({
+        headers: { 'x-test-logging': 'disabled' },
+        providerOptions: { openai: { store: false } },
+        maxOutputTokens: 32,
+        temperature: 0,
+      });
+    }
   });
 
   it('gates a repair as input and gates the validated repair as output', async () => {
@@ -358,7 +427,11 @@ describe('guarded structured output', () => {
       requestContext,
       structuredOutput: { schema },
     });
-    expect(result).toMatchObject({ object: { answer: 'fixed' }, repairs: 1 });
+    expect(result).toMatchObject({
+      object: { answer: 'fixed' },
+      repairs: 1,
+      usage: { inputTokens: 8, outputTokens: 6, totalTokens: 14 },
+    });
     expect(inputs).toHaveLength(2);
     expect(inputs[0]).toBe('question');
     expect(inputs[1]).toContain('{"path":"$/answer","code":"invalid_type"}');
@@ -380,7 +453,10 @@ describe('guarded structured output', () => {
         requestContext,
         structuredOutput: { schema },
       }),
-    ).rejects.toThrow(/deny-patterns/);
+    ).rejects.toMatchObject({
+      message: expect.stringContaining('deny-patterns'),
+      usage,
+    });
     expect(generate).toHaveBeenCalledTimes(1);
   });
 
@@ -400,7 +476,10 @@ describe('guarded structured output', () => {
     await expect(result).rejects.toBeInstanceOf(
       GuardedStructuredOutputInvalidError,
     );
-    await expect(result).rejects.toMatchObject({ issuePaths: ['$/*'] });
+    await expect(result).rejects.toMatchObject({
+      issuePaths: ['$/*'],
+      usage: { inputTokens: 12, outputTokens: 9, totalTokens: 21 },
+    });
     expect(generate).toHaveBeenCalledTimes(3);
     expect(JSON.stringify(generate.mock.calls)).not.toContain(modelKey);
     expect(JSON.stringify(sink.mock.calls)).not.toContain(modelKey);
@@ -492,7 +571,10 @@ describe('guarded structured output', () => {
         requestContext,
         structuredOutput: { schema },
       }),
-    ).rejects.toBeInstanceOf(GuardedStructuredOutputInvalidError);
+    ).rejects.toMatchObject({
+      name: 'GuardedStructuredOutputInvalidError',
+      usage,
+    });
     expect(generate).toHaveBeenCalledTimes(1);
     expect(output).not.toHaveBeenCalled();
   });
@@ -531,9 +613,9 @@ describe('guarded structured stream', () => {
       order.push('event');
       return part;
     });
-    const result = stream.object.then((object) => {
+    const result = stream.object.then((approvedValue) => {
       order.push('object');
-      return object;
+      return approvedValue;
     });
     releaseSave();
 

@@ -284,11 +284,16 @@ describe('PolicyEngine', () => {
     });
 
     // #when / #then
+    const reason = policyDenialReason('deny-patterns', 'input');
+    expect(reason).toBe(
+      "POLICY_CONTENT_DENIED: policy 'deny-patterns' denied the input",
+    );
     await expect(
       engine.processInput(makeInputArgs('please DROP TABLE users')),
-    ).rejects.toThrowError(policyDenialReason('deny-patterns', 'input'));
+    ).rejects.toEqual(new Tripwire(reason));
     expect(audit.events()[0]).toMatchObject({
       decision: 'denied',
+      decisionCode: 'POLICY_CONTENT_DENIED',
       reason: 'policy denied',
       detail: { policy: 'deny-patterns' },
     });
@@ -433,11 +438,14 @@ describe('PolicyEngine', () => {
     // #when / #then — the crash aborts (fail closed) AND leaves an audit
     // record; an internal error must not leave less evidence than a denial.
     await expect(engine.processInput(makeInputArgs('x'))).rejects.toEqual(
-      new Tripwire('policy evaluation failed'),
+      new Tripwire(
+        'POLICY_EVALUATION_FAILED: a content policy could not be evaluated',
+      ),
     );
     expect(audit.events()).toHaveLength(1);
     expect(audit.events()[0]).toMatchObject({
       decision: 'error',
+      decisionCode: 'POLICY_EVALUATION_FAILED',
       reason: 'policy evaluation failed',
       detail: { policy: 'crashy' },
     });
@@ -458,8 +466,8 @@ describe('PolicyEngine', () => {
     const engine = new PolicyEngine({ policies: [rejecting], audit });
 
     // #when / #then
-    await expect(engine.processInput(makeInputArgs('x'))).rejects.toEqual(
-      new Tripwire('policy evaluation failed'),
+    await expect(engine.processInput(makeInputArgs('x'))).rejects.toThrow(
+      /^POLICY_EVALUATION_FAILED:/,
     );
     expect(audit.events()).toMatchObject([{ decision: 'error' }]);
   });
@@ -487,8 +495,8 @@ describe('PolicyEngine', () => {
     });
 
     // #when / #then — the later policy never runs
-    await expect(engine.processInput(makeInputArgs('x'))).rejects.toEqual(
-      new Tripwire('policy evaluation failed'),
+    await expect(engine.processInput(makeInputArgs('x'))).rejects.toThrow(
+      /^POLICY_EVALUATION_FAILED:/,
     );
     expect(audit.events()).toMatchObject([
       {
@@ -533,7 +541,7 @@ describe('PolicyEngine', () => {
     // #when / #then
     await expect(
       engine.processOutputResult(makeOutputArgs('answer')),
-    ).rejects.toEqual(new Error('policy evaluation failed'));
+    ).rejects.toThrow(/^POLICY_EVALUATION_FAILED:/);
   });
 
   it('removes the call input from the message list before an input abort', async () => {
@@ -942,7 +950,7 @@ describe('content evaluator text', () => {
 
     // #when / #then
     await expect(engine.processOutputResult(args)).rejects.toThrow(
-      new Error('policy evaluation failed'),
+      /^POLICY_EVALUATION_FAILED:/,
     );
     expect(audit.events()[0]).toMatchObject({
       decision: 'error',
@@ -1751,11 +1759,16 @@ describe('PolicyEngine object-channel result-phase fence (D1)', () => {
     // #when / #then — the result gate aborts instead of logging and allowing
     await expect(
       engine.processOutputResult(makeOutputArgs('clean')),
-    ).rejects.toThrowError(/require the 'object' output channel/);
+    ).rejects.toEqual(
+      new Tripwire(
+        'POLICY_OUTPUT_UNCOVERED: no structured value reached the content policy',
+      ),
+    );
 
     expect(audit.events()).toHaveLength(1);
     expect(audit.events()[0]).toMatchObject({
       decision: 'error',
+      decisionCode: 'POLICY_OUTPUT_UNCOVERED',
       reason: 'required object output channel was not observable',
       detail: { policies: ['deny-patterns'] },
     });
@@ -2008,7 +2021,7 @@ describe('PolicyEngine.processOutputStream', () => {
     // #when / #then
     await expect(
       engine.processOutputStream(makeStreamArgs([textDelta('anything')])),
-    ).rejects.toEqual(new Tripwire('policy evaluation failed'));
+    ).rejects.toThrow(/^POLICY_EVALUATION_FAILED:/);
     expect(audit.events()).toMatchObject([
       { decision: 'error', reason: 'policy evaluation failed' },
     ]);

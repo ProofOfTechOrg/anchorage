@@ -1539,6 +1539,40 @@ class GuardedAgent<
     return super.generate(messages, this.#executionOptions(options));
   }
 
+  async #resolveStructuredModel(requestContext: RequestContext) {
+    const context = { requestContext, mastra: this.getMastraInstance() };
+    let selection = this.model;
+    if (typeof selection === 'function') {
+      selection = await selection({
+        ...context,
+        requestContext: requestContext as RequestContext<TRequestContext>,
+      });
+    }
+    const model = await this.getModel({
+      requestContext,
+      modelConfig: selection,
+    });
+    if (!Array.isArray(selection)) return { model };
+
+    const entry = selection.find(({ enabled }) => enabled ?? true);
+    const { modelSettings, providerOptions, headers } = entry ?? {};
+    const [settings, options, requestHeaders] = await Promise.all([
+      typeof modelSettings === 'function'
+        ? modelSettings(context)
+        : modelSettings,
+      typeof providerOptions === 'function'
+        ? providerOptions(context)
+        : providerOptions,
+      typeof headers === 'function' ? headers(context) : headers,
+    ]);
+    return {
+      model,
+      modelSettings: settings,
+      providerOptions: options,
+      headers: requestHeaders,
+    };
+  }
+
   override async stream(
     messages: MessageListInput,
     rawOptions?: unknown,
@@ -1644,6 +1678,7 @@ class GuardedAgent<
       bounds,
       actor,
       agent: this,
+      resolveModel: () => this.#resolveStructuredModel(options.requestContext),
       policy: this.#policy,
       audit: this.#audit,
     };

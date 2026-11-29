@@ -1426,17 +1426,29 @@ describe('reconcileApprovalsForSummary', () => {
   });
 
   it.each([
-    { label: 'gate', suspensionTimers: undefined },
-    { label: 'timer', suspensionTimers: ['gate'] },
+    { label: 'gate', suspensionTimers: undefined, staleResumeCount: undefined },
+    { label: 'timer', suspensionTimers: ['gate'], staleResumeCount: undefined },
+    {
+      label: 'equal resume count',
+      suspensionTimers: undefined,
+      staleResumeCount: 1,
+    },
   ])('leaves the approval of a later suspension alone when the summary predates it ($label)', async ({
     suspensionTimers,
+    staleResumeCount,
   }) => {
     // #given the approval filed for the step's second suspension, and a
     // summary read while the step was in its first
     const store = new InMemoryApprovalStore();
     const service = new ApprovalService({ store, executionFence: 'none' });
     const stale: RunSummary = {
-      ...suspendedSummary('acme_run-stale', 'gate', ['c'], 1000),
+      ...suspendedSummary(
+        'acme_run-stale',
+        'gate',
+        ['c'],
+        1000,
+        staleResumeCount,
+      ),
       ...(suspensionTimers ? { suspensionTimers } : {}),
     };
     const current = suspendedSummary('acme_run-stale', 'gate', ['c'], 2000, 1);
@@ -1460,6 +1472,138 @@ describe('reconcileApprovalsForSummary', () => {
     expect(
       await store.list({ workflowId: 'wf', runId: 'acme_run-stale' }),
     ).toEqual([expect.objectContaining({ id: later?.id, status: 'pending' })]);
+  });
+
+  it.each([
+    {
+      label: 'the run ended',
+      current: {
+        runId: 'run-stale-filing',
+        status: 'success',
+      } satisfies RunSummary,
+    },
+    {
+      label: 'the step suspended again',
+      current: {
+        ...suspendedSummary('run-stale-filing', 'gate', [], 2000, 1),
+        suspensionTimers: ['gate'],
+      },
+    },
+    { label: 'the run is absent', current: null },
+  ])('supersedes an approval filed after the timeout close ($label)', async ({
+    current,
+  }) => {
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const runId = 'run-stale-filing';
+    const stale = suspendedSummary(runId, 'gate', ['c'], 1000);
+    await reconcileApprovalsForSummaryAndEndedSuspension(
+      service,
+      'wf',
+      current ?? { runId, status: 'success' },
+      SYSTEM,
+      { step: 'gate', suspendedAt: 1000, resumeCount: 0 },
+    );
+
+    await expect(
+      reconcileApprovalsForSummary(
+        service,
+        'wf',
+        stale,
+        SYSTEM,
+        undefined,
+        undefined,
+        { readCurrentSummary: async () => current },
+      ),
+    ).resolves.toEqual([]);
+
+    expect(await store.list({ workflowId: 'wf', runId })).toEqual([
+      expect.objectContaining({
+        suspendedAt: 1000,
+        status: 'rejected',
+        comment: 'superseded: filed from a stale read',
+      }),
+    ]);
+  });
+
+  it('keeps a current approval returned by the open-step index when another filing wins', async () => {
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const stale = suspendedSummary(
+      'run-concurrent-filing',
+      'gate',
+      ['c'],
+      1000,
+    );
+    const current = suspendedSummary(stale.runId, 'gate', ['c'], 2000, 1);
+    const list = service.list.bind(service);
+    vi.spyOn(service, 'list').mockImplementationOnce(async (...args) => {
+      const records = await list(...args);
+      await queueApprovalForSuspension(
+        service,
+        'wf',
+        current,
+        'starter',
+        SYSTEM,
+      );
+      return records;
+    });
+    const readCurrentSummary = vi.fn(async () => current);
+
+    await reconcileApprovalsForSummary(
+      service,
+      'wf',
+      stale,
+      SYSTEM,
+      undefined,
+      undefined,
+      { readCurrentSummary },
+    );
+
+    expect(readCurrentSummary).toHaveBeenCalledExactlyOnceWith(
+      'wf',
+      stale.runId,
+    );
+    expect(await store.list({ workflowId: 'wf', runId: stale.runId })).toEqual([
+      expect.objectContaining({
+        suspendedAt: 2000,
+        resumeCount: 1,
+        status: 'pending',
+      }),
+    ]);
+  });
+
+  it('keeps the filing and logs when the authoritative read fails', async () => {
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const summary = suspendedSummary('run-unreadable', 'gate', ['c'], 1000);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await reconcileApprovalsForSummary(
+        service,
+        'wf',
+        summary,
+        SYSTEM,
+        undefined,
+        undefined,
+        {
+          readCurrentSummary: async () => {
+            throw new Error('storage unavailable');
+          },
+        },
+      );
+
+      expect(
+        await store.list({ workflowId: 'wf', runId: summary.runId }),
+      ).toEqual([
+        expect.objectContaining({ suspendedAt: 1000, status: 'pending' }),
+      ]);
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('approval-reconcile-reread-failed'),
+      );
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('leaves a step alone when a decided approval belongs to a later suspension than the summary', async () => {
