@@ -25,7 +25,7 @@ import type {
 } from './execution-fence.js';
 import { ExecutionFenceStore } from './execution-fence.js';
 import type { HostPubSub } from './pubsub.js';
-import type { RequestContextProvider } from './runtime.js';
+import type { ChildRunLimits, RequestContextProvider } from './runtime.js';
 import { RunnerRuntime } from './runtime.js';
 import type {
   StartIdempotencyDatabase,
@@ -52,6 +52,7 @@ export interface InitOptions {
    * restart. See RequestContextProvider in runtime.ts.
    */
   requestContextForRun?: RequestContextProvider;
+  childRuns?: ChildRunLimits;
   /**
    * The host Durable Object's single pubsub identity — `createHostPubSub()` for the
    * default in-process emitter, or any PubSub the host built. init() is where a
@@ -242,6 +243,7 @@ export function init(
   const runtime = new RunnerRuntime({
     storage,
     requestContextForRun: options.requestContextForRun,
+    childRuns: options.childRuns,
     // Threaded directly because every DO subclass
     // returns THIS runtime from build(), so a host that configures a pubsub
     // reaches the runtime's createRun sites with no host change (the durable

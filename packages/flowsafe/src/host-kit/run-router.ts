@@ -56,6 +56,7 @@ import {
   parsePauseGeneration,
   parsePauseRunOptions,
 } from '../do-runner/runtime.js';
+import { CHILDREN_RESUME_KEY } from '../do-runner/suspension-kinds.js';
 import { readBoundedBody } from '../http-body.js';
 import {
   internalErrorMessage,
@@ -471,6 +472,26 @@ async function startIdempotently(
   };
 }
 
+/** @internal */
+export function assertRunStartRole(role: ApprovalRole): void {
+  if (!RUN_START_ROLES.includes(role))
+    throw new RunRouteError(403, 'forbidden');
+}
+
+/** @internal */
+export function assertWorkflowStartAccess(
+  workflowId: string,
+  meta: WorkflowMeta | undefined,
+  role: ApprovalRole,
+): void {
+  if (!meta) throw new RunRouteError(404, `unknown workflow '${workflowId}'`);
+  if (meta.allowedRoles && !meta.allowedRoles.includes(role))
+    throw new RunRouteError(
+      403,
+      `role '${role}' may not start '${workflowId}'`,
+    );
+}
+
 export function createRunRouter(options: RunRouterOptions): RunRouter {
   const { workflows, resolve, resolveRunRequester } = options;
   const runRequesterRoles = new Set<ApprovalRole>(
@@ -525,9 +546,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
       const [, workflowId, runId, action] = segments;
 
       if (request.method === 'POST' && segments.length === 1) {
-        if (!RUN_START_ROLES.includes(actor.role)) {
-          return json({ error: 'forbidden' }, 403);
-        }
+        assertRunStartRole(actor.role);
         const { principal, mutationEpoch } = context;
         const parsed = (await readJson(request)) as StartBody | null;
         if (!parsed) return json({ error: 'workflowId is required' }, 400);
@@ -542,6 +561,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
           'attemptToken',
           'runOwnerGuard',
           'onPreparedStartIdentity',
+          'onAdmittedStartIdentity',
           'runRequester',
           'requestedBy',
           'requestedByKind',
@@ -572,21 +592,11 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         if (body.runId !== undefined) {
           return json({ error: 'runId is server-assigned' }, 400);
         }
-        const meta = metaFor(startTarget);
-        if (!meta) {
-          return json({ error: `unknown workflow '${startTarget}'` }, 404);
-        }
-        // Per-workflow RBAC: a workflow may restrict who can START it — a finer
-        // gate than the coarse "can start any run" check above.
-        const { allowedRoles } = meta;
-        if (allowedRoles && !allowedRoles.includes(actor.role)) {
-          return json(
-            {
-              error: `role '${actor.role}' may not start '${startTarget}'`,
-            },
-            403,
-          );
-        }
+        assertWorkflowStartAccess(
+          startTarget,
+          metaFor(startTarget),
+          actor.role,
+        );
         if (requestContext !== undefined) {
           if (
             typeof requestContext !== 'object' ||
@@ -1012,6 +1022,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
               for (const key of [
                 APPROVAL_ANSWERS_RESUME_KEY,
                 QUESTION_ANSWER_RESUME_KEY,
+                CHILDREN_RESUME_KEY,
               ]) {
                 if (Object.hasOwn(value, key)) {
                   throw new RunRouteError(

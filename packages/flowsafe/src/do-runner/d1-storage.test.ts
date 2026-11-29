@@ -43,6 +43,7 @@ import { D1NotificationsStorage } from '../signals/notifications-d1.js';
 import { createSignalStorageDomains } from '../signals/storage.js';
 import { D1ThreadStateStorage } from '../signals/thread-state-d1.js';
 import type { D1DatabaseBinding } from './cf-types.js';
+import { CHILD_RUNS_TABLE } from './child-run-ledger.js';
 import {
   countUnreadableExpiredRunDeadlines,
   createD1Storage,
@@ -3159,6 +3160,7 @@ describe('RUN_TTL_FLOWSAFE_PURGE_TABLES', () => {
   it('names the production constants, not literals, so a rename fails here', () => {
     expect([...RUN_TTL_FLOWSAFE_PURGE_TABLES].sort()).toEqual(
       [
+        CHILD_RUNS_TABLE,
         QUESTIONS_TABLE,
         RESOURCE_OWNERSHIP_TABLE,
         START_IDEMPOTENCY_TABLE,

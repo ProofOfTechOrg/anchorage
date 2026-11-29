@@ -18,10 +18,10 @@ import type {
   BatchDecideResult,
   DecideResult,
 } from '@flowsafe/approval-api/types';
-import type {
-  RunNotSuspendedError,
-  SuspensionChangedError,
-} from '@flowsafe/do-runner/runtime';
+import {
+  RUN_NOT_SUSPENDED,
+  SUSPENSION_CHANGED,
+} from '@flowsafe/do-runner/resume-refusal-codes';
 import {
   RunApiError,
   type RunSummary,
@@ -810,11 +810,6 @@ export function batchDecideEvent(
     toast: true,
   };
 }
-
-const SUSPENSION_CHANGED: SuspensionChangedError['reason']['code'] =
-  'SUSPENSION_CHANGED';
-const RUN_NOT_SUSPENDED: RunNotSuspendedError['reason']['code'] =
-  'RUN_NOT_SUSPENDED';
 
 function resumeFailedDetail(code: string | undefined): string {
   if (code === SUSPENSION_CHANGED)

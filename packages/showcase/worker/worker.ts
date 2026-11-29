@@ -193,6 +193,8 @@ interface Env {
 const SYSTEM_PRINCIPAL_ID = 'flowsafe-worker';
 const runnerLifecycleConfig = {
   systemPrincipalId: SYSTEM_PRINCIPAL_ID,
+  workflows: SHOWCASE_MODULES.map((entry) => entry.meta),
+  beforeStart: (context, env) => chargeDemoBudget(env, context),
 } satisfies FlowsafeRunnerLifecycleConfig<Env>;
 
 // One durable rate-limit store per isolate: it memoizes its own schema DDL,
@@ -446,7 +448,6 @@ async function chargeDemoBudget(
 
 const workerConfig = {
   ...runnerLifecycleConfig,
-  workflows: SHOWCASE_MODULES.map((entry) => entry.meta),
   buildVerifier,
   maintenance: {
     sweepIntervalMs: 15 * 60 * 1_000,
@@ -487,8 +488,6 @@ const workerConfig = {
     }
     return null;
   },
-  // Budget before the DO round-trip: a capped session must not consume DO CPU.
-  beforeStart: (context, env) => chargeDemoBudget(env, context),
   // Resumes are metered like starts: every attempt — including one that
   // fails resumeSchema validation and leaves the run suspended — costs a
   // DO round-trip plus a D1 snapshot read, so an uncharged resume would

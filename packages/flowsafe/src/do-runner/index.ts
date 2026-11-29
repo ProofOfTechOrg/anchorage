@@ -12,8 +12,23 @@ export type {
   WebSocketLike,
 } from './cf-types.js';
 export {
+  type ChildRunOutcome,
+  type ChildRunRefusalCode,
+  ChildRunRefusedError,
+  type ChildRunStartDispatch,
+  type ChildRunStartRequest,
+  type ChildRunStartResult,
+  type ChildRuns,
+  type ChildRunTerminalStatus,
+  type ChildRunTopology,
+  type ChildrenResumeData,
+  childRuns,
+} from './child-runs.js';
+export {
   APPROVAL_ANSWERS_RESUME_KEY,
+  CHILDREN_RESUME_KEY,
   SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY,
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
 } from './constants.js';
 export type {
   D1StorageOptions,
@@ -83,10 +98,13 @@ export {
 export type { DoRefusalReason } from './do-error-response.js';
 export { DoStatusError, doErrorResponse } from './do-error-response.js';
 export {
+  type BeforeStartChild,
+  type ChildRunStartParent,
   type DurableObjectRunLifecycleHooks,
   DurableObjectRunner,
   type DurableObjectRunOwner,
   type DurableObjectRunOwnershipStore,
+  type WorkflowVersion,
 } from './durable-object.js';
 export {
   assertMutationEpoch,
@@ -271,9 +289,12 @@ export type {
   RunTerminalErrorEnvelope,
   RunTerminalStatus,
 } from './run-lifecycle.js';
+export { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
   AuthoritativeStartState,
+  ChildRunLimits,
+  ChildRunParent,
   PauseRunOptions,
   RecoveredStart,
   RequestContextProvider,
