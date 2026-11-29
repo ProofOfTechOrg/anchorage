@@ -2356,7 +2356,7 @@ describe('guarded model allowlists', () => {
   });
 
   it('constructs with an SDK model that declares a listed base URL', () => {
-    const model = Object.assign(testModel(), {
+    const model: MastraModelConfig = Object.assign(testModel(), {
       baseURL: 'https://models.example/v1',
     });
 
