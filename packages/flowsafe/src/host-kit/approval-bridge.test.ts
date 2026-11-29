@@ -1490,7 +1490,9 @@ describe('reconcileApprovalsForSummary', () => {
       },
     },
     { label: 'the run is absent', current: null },
-  ])('supersedes an approval filed after the timeout close ($label)', async ({ current }) => {
+  ])('supersedes an approval filed after the timeout close ($label)', async ({
+    current,
+  }) => {
     const store = new InMemoryApprovalStore();
     const service = new ApprovalService({ store, executionFence: 'none' });
     const runId = 'run-stale-filing';
@@ -1527,12 +1529,23 @@ describe('reconcileApprovalsForSummary', () => {
   it('keeps a current approval returned by the open-step index when another filing wins', async () => {
     const store = new InMemoryApprovalStore();
     const service = new ApprovalService({ store, executionFence: 'none' });
-    const stale = suspendedSummary('run-concurrent-filing', 'gate', ['c'], 1000);
+    const stale = suspendedSummary(
+      'run-concurrent-filing',
+      'gate',
+      ['c'],
+      1000,
+    );
     const current = suspendedSummary(stale.runId, 'gate', ['c'], 2000, 1);
     const list = service.list.bind(service);
     vi.spyOn(service, 'list').mockImplementationOnce(async (...args) => {
       const records = await list(...args);
-      await queueApprovalForSuspension(service, 'wf', current, 'starter', SYSTEM);
+      await queueApprovalForSuspension(
+        service,
+        'wf',
+        current,
+        'starter',
+        SYSTEM,
+      );
       return records;
     });
     const readCurrentSummary = vi.fn(async () => current);
