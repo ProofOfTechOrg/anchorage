@@ -132,6 +132,9 @@ importers:
       jose:
         specifier: 6.2.8
         version: 6.2.8
+      zod:
+        specifier: 4.4.3
+        version: 4.4.3
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^4.2025
@@ -169,9 +172,6 @@ importers:
       vitest:
         specifier: ^4.1.8
         version: 4.1.9(@types/node@22.20.0)(happy-dom@20.10.6)(jsdom@25.0.1)(vite@6.4.3(@types/node@22.20.0)(jiti@2.7.0)(yaml@2.9.0))
-      zod:
-        specifier: 4.4.3
-        version: 4.4.3
 
   packages/showcase:
     dependencies:

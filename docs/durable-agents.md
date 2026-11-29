@@ -214,7 +214,7 @@ Mastra would apply these refused options outside what the guarded agent fixes at
 
 - Options that put text before the model outside the input policies: `instructions`, `system`, `context`, `autoResumeSuspendedTools`, `onIterationComplete`, `isTaskComplete`
 - Options that add or replace tools, hooks, processors, or their settings: `clientTools`, `toolsets`, `hooks`, `delegation`, `versions`, `inputProcessors`, `outputProcessors`, `errorProcessors`, `prepareStep`, `scorers`, `transform`, `requireToolApproval`, `backgroundTaskPolicy`, `maxProcessorRetries`, `eagerToolExecution`
-- Options that release or save output outside the output policies: `structuredOutput`, `includeRawChunks`, `onChunk`, `experimentalTransform`, `savePerStep`
+- Options that release or save output outside the output policies: `structuredOutput`, `includeRawChunks`, `onChunk`, `experimentalTransform`, `savePerStep`. For `structuredOutput`, use a [guarded object workflow](#structured-output).
 
 An own `__proto__` property is refused too: Mastra's option merge would make its value the prototype of the options it resolves.
 
@@ -250,6 +250,35 @@ The runner refuses these inherited entry points, on these grounds:
 All blocked inherited entries throw. The runner's resume path is `resumeViaRuntime()`, and host starts use `streamUntilPersisted()`.
 
 Mastra's own host features fail closed on the wrapper. `Mastra.addAgent()` throws, and so does constructing a `Mastra` or an `MCPServer` with the wrapper in `agents`. An `AgentController` over the wrapper throws during service installation when configured with memory or pub/sub that the wrapped agent does not own; otherwise, its `init()` still throws when it registers the wrapper on its Mastra through `__setMastra()`. A parent registered on a Mastra calls the wrapper's refused `__registerMastra()` during static sub-agent conversion. A parent with pub/sub also calls the refused `__setPubSub()` when the wrapped agent has no pub/sub of its own, even if the parent has no Mastra. Do not use the wrapper as a sub-agent. The signal and message senders remain inherited because every run outcome they can produce lands on the runner's terminal path. The `queue` and `state` routes persist rather than wake on idle. An owner notification is recorded in the durable inbox and delivered at ingestion under the owner's principal, into the owner's running run or persisted to memory; it never wakes a run. An accepted non-owner notification is recorded for the trusted dispatch tick, which delivers each row as the dispatch principal. A signal delivered into a running run remains in the isolate until the run's next step reads it; if the run suspends first, the signal can be lost with the isolate. Delivery into a suspended run persists to agent memory when the principal may persist and memory exists; otherwise the route answers `persistence-forbidden` or `memory-unavailable`. An explicit `discard` stays a discard. A default or `ifIdle: 'persist'` message or signal still delivers into a running run without memory; the memory gate responds only when core's outcome for the request replaced a persist (an idle discard substituted for a requested persist, or an active persist that no memory could write). If a direct sender call or Mastra completion drain reaches core's run-id mint, the runner persists the input when allowed, emits a terminal error, and lets Mastra clean up the thread state without entering `RunnerRuntime`.
+
+## Structured output
+
+Use `createGuardedObjectWorkflow()` to run a guarded structured-output call in a run Durable Object. Create a Breakwater agent with `structuredOutput` enabled and register it with the run object's runtime. Register the workflow on that runtime with a fixed agent ID and Zod schema. The guarded handle's TypeScript type omits the Mastra methods the runtime uses for registration, so cast the handle to `Agent` at that boundary.
+
+```typescript
+import type { Agent } from '@mastra/core/agent';
+import { createGuardedObjectWorkflow } from '@proofoftech/flowsafe/agent-runner';
+import { z } from 'zod';
+
+runtime.registerAgent(guardedAgent as unknown as Agent);
+runtime.register(
+  createGuardedObjectWorkflow({
+    workflowId: 'extract-answer',
+    agentId: guardedAgent.id,
+    schema: z.object({ answer: z.string() }),
+  }),
+);
+```
+
+Use the run router or topology to start the workflow with JSON input `{ messages }`. Supply the authenticated actor through the runtime's trusted `requestContextForRun` provider so Breakwater can apply its authorization and content policies. The agent must support Breakwater host protocol version 2 and the messages must be text-only.
+
+Read the approved object at `result.object` on a successful run. The workflow skips thread memory. To keep the exchange in a thread, write it from the successful run's result.
+
+If an executing leg stops before the success snapshot is written, the run object's alarm settles it as failed with `INTERRUPTED` and no stored object. An allowed `agent.output.object` audit event with digests may already exist. To retry, start a new run.
+
+Upgrade Breakwater and Flowsafe together before registering this workflow. Older Breakwater releases lack the structured-output option, and older Flowsafe agent hosts refuse protocol version 2.
+
+Stop starting this workflow and let active runs finish before downgrading Flowsafe to a version that lacks `createGuardedObjectWorkflow()`. That version cannot register the workflow, so reads fail with an unknown workflow error even for finished runs. The same lookup prevents the alarm from settling a run interrupted by the downgrade. Its stored status stays `running` after the alarm drops the leg marker.
 
 ## Create and protect memory identities
 
