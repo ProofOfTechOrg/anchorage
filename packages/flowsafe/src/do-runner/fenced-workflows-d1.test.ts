@@ -234,7 +234,7 @@ describe('cooperative pause entry boundary', () => {
       execute: async () => ({}),
     });
 
-  it('recognizes recorded engine boundaries for steps, parallel groups, branches, loops and foreach', async () => {
+  it('recognizes recorded boundaries for top-level workflow entries', async () => {
     const { domain, storage } = await fixture();
     const nested = createWorkflow({
       id: 'nested',
@@ -318,6 +318,7 @@ describe('cooperative pause entry boundary', () => {
         'loop',
         'mapping',
         'foreach',
+        'workflow',
       ]),
     );
     const starting = snapshots.find(
@@ -3684,7 +3685,7 @@ describe('settled-row guard on unscoped persistence', () => {
   }
 
   const isUpsert = (sql: string) =>
-    sql.startsWith('INSERT INTO "mastra_workflow_snapshot"');
+    /\bINSERT INTO "mastra_workflow_snapshot"/i.test(sql);
   const isSnapshotReplace = (sql: string) =>
     sql.startsWith('UPDATE "mastra_workflow_snapshot"') &&
     sql.includes('SET snapshot = ?1, updatedAt = ?2');
