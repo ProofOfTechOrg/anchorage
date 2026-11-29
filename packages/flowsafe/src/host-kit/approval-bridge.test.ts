@@ -14,6 +14,7 @@ import {
   trustAutomationPrincipal,
 } from '../approval-api/index.js';
 import {
+  SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY,
   SUSPENSION_DEADLINE_PAYLOAD_KEY,
   SUSPENSION_TIMER_PAYLOAD_KEY,
 } from '../do-runner/constants.js';
@@ -452,6 +453,89 @@ function suspendedSummary(
 }
 
 describe('queueApprovalForSuspension', () => {
+  it('files the schema from the suspended step payload', async () => {
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const summary = suspendedSummary('run-answer-schema', 'gate', [], 1234);
+    summary.suspendPayload = {
+      gate: {
+        [SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY]: {
+          version: 1,
+          fields: [
+            {
+              kind: 'boolean',
+              id: 'confirmed',
+              label: 'Confirm receipt',
+              required: true,
+            },
+          ],
+        },
+      },
+    };
+
+    const [record] = await queueApprovalForSuspension(
+      service,
+      'wf',
+      summary,
+      'starter',
+      SYSTEM,
+    );
+
+    expect(record).toMatchObject({
+      answersSchema: {
+        version: 1,
+        fields: [
+          {
+            kind: 'boolean',
+            id: 'confirmed',
+            label: 'Confirm receipt',
+            required: true,
+          },
+        ],
+      },
+    });
+  });
+
+  it('files an approval without an invalid schema and audits the validation error', async () => {
+    const store = new InMemoryApprovalStore();
+    const events: ApprovalAuditEvent[] = [];
+    const service = new ApprovalService({
+      store,
+      executionFence: 'none',
+      audit: (event) => events.push(event),
+    });
+    const summary = suspendedSummary(
+      'run-invalid-answer-schema',
+      'gate',
+      [],
+      1234,
+    );
+    summary.suspendPayload = {
+      gate: {
+        [SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY]: { version: 2, fields: [] },
+      },
+    };
+
+    const [record] = await queueApprovalForSuspension(
+      service,
+      'wf',
+      summary,
+      'starter',
+      SYSTEM,
+    );
+
+    expect(record).toMatchObject({ status: 'pending' });
+    expect(record).not.toHaveProperty('answersSchema');
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        action: 'approval.create',
+        resource: `approval:${record?.id}`,
+        decision: 'error',
+        reason: 'invalid answers schema',
+      }),
+    );
+  });
+
   it.each(
     filingFailures,
   )('files sibling gates after a failure with $name', async ({

@@ -238,9 +238,8 @@ export function approvalGrantProvider(
 }
 
 /**
- * The default resumeData contract a decided approval resumes with:
- * `{ approved: boolean, comment?, decidedBy? }`. Approval steps either accept
- * this shape in their resumeSchema or the deployment overrides the builder.
+ * Accept this shape in the step's resume schema or supply a builder to
+ * `resumeViaRuntime`.
  */
 export function defaultResumeData(
   record: ApprovalRecord,
@@ -249,6 +248,7 @@ export function defaultResumeData(
   const data: Record<string, unknown> = { approved: decision === 'approve' };
   if (record.comment !== undefined) data.comment = record.comment;
   if (record.decidedBy !== undefined) data.decidedBy = record.decidedBy;
+  if (record.answers !== undefined) data.answers = record.answers;
   return data;
 }
 

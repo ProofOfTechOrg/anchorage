@@ -7,6 +7,7 @@
 // concurrent Workers.
 
 import { d1Changes } from '../do-runner/d1-storage.js';
+import { validateAnswerSchema, validateAnswers } from './answer-schema.js';
 import {
   isExecutionPrincipalId,
   isExecutionPrincipalKind,
@@ -88,6 +89,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     decided_by TEXT,
     decision TEXT,
     comment TEXT,
+    answers_schema TEXT,
+    answers TEXT,
     delegated_to TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -148,6 +151,8 @@ interface ApprovalRow {
   decided_by: string | null;
   decision: string | null;
   comment: string | null;
+  answers_schema: string | null;
+  answers: string | null;
   delegated_to: string | null;
   created_at: string;
   updated_at: string;
@@ -163,6 +168,7 @@ const PATCH_COLUMNS: Record<keyof ApprovalPatch, string> = {
   decidedBy: 'decided_by',
   decision: 'decision',
   comment: 'comment',
+  answers: 'answers',
   delegatedTo: 'delegated_to',
   updatedAt: 'updated_at',
   claimedAt: 'claimed_at',
@@ -322,7 +328,7 @@ function buildPatchSets(patch: ApprovalPatch): {
     const value = patch[field];
     if (value !== undefined) {
       sets.push(`${column} = ?`);
-      values.push(value);
+      values.push(field === 'answers' ? JSON.stringify(value) : value);
     }
   }
   return { sets, values };
@@ -425,6 +431,26 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
   if (row.decision !== null)
     record.decision = row.decision as ApprovalRecord['decision'];
   if (row.comment !== null) record.comment = row.comment;
+  try {
+    if (row.answers_schema !== null && row.answers_schema !== undefined) {
+      record.answersSchema = validateAnswerSchema(
+        JSON.parse(row.answers_schema),
+      );
+    }
+    if (row.answers !== null && row.answers !== undefined) {
+      if (record.answersSchema === undefined) {
+        throw new Error('answers without an answers schema');
+      }
+      record.answers = validateAnswers(
+        record.answersSchema,
+        JSON.parse(row.answers),
+      );
+    }
+  } catch {
+    throw new Error(
+      `approval '${row.id}' has invalid stored answers or schema`,
+    );
+  }
   if (row.delegated_to !== null) record.delegatedTo = row.delegated_to;
   if (row.claimed_at !== null) record.claimedAt = row.claimed_at;
   if (row.decided_at !== null) record.decidedAt = row.decided_at;
@@ -514,7 +540,13 @@ export async function createApprovalSchema(
       if (!isDuplicateColumn(error)) throw error;
     }
   }
-  for (const column of ['grant_scope', 'tool_call_id', 'requested_by_kind']) {
+  for (const column of [
+    'grant_scope',
+    'tool_call_id',
+    'requested_by_kind',
+    'answers_schema',
+    'answers',
+  ]) {
     try {
       await db.prepare(`ALTER TABLE ${TABLE} ADD COLUMN ${column} TEXT`).run();
     } catch (error) {
@@ -599,23 +631,29 @@ export class D1ApprovalStore implements ApprovalStore {
       snapshot.decidedAt ?? null,
       snapshot.escalatedAt ?? null,
       snapshot.slaDeadlineAt ?? null,
+      snapshot.answersSchema === undefined
+        ? null
+        : JSON.stringify(snapshot.answersSchema),
+      snapshot.answers === undefined ? null : JSON.stringify(snapshot.answers),
     ];
+    const insertInto = `INSERT INTO ${TABLE} (
+      id, workflow_id, run_id, step_key, step_path,
+      suspended_at, resumed_at, resume_count, run_scoped, title, summary,
+      resume_target, payload, connectors, grant_scope, tool_call_id,
+      priority, status, requested_by, requested_by_kind, claimed_by,
+      decided_by, decision, comment, delegated_to, created_at, updated_at,
+      claimed_at, decided_at, escalated_at, sla_deadline_at, answers_schema, answers
+    )`;
+    const placeholders = values.map(() => '?').join(', ');
     const insert = async (): Promise<unknown> => {
       const fenced = this.#workflowSnapshotTable !== undefined;
       const statement = this.#db
         .prepare(
-          `INSERT INTO ${TABLE} (
-            id, workflow_id, run_id, step_key, step_path,
-            suspended_at, resumed_at, resume_count, run_scoped, title, summary,
-            resume_target, payload, connectors, grant_scope, tool_call_id,
-            priority, status, requested_by, requested_by_kind, claimed_by,
-            decided_by, decision, comment, delegated_to, created_at, updated_at,
-            claimed_at, decided_at, escalated_at, sla_deadline_at
-          ) ${
+          `${insertInto} ${
             fenced
-              ? `SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+              ? `SELECT ${placeholders}
                  WHERE ${runTerminalFence(this.#workflowSnapshotTable as string, '?', '?')}`
-              : 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+              : `VALUES (${placeholders})`
           }`,
         )
         .bind(
@@ -633,16 +671,7 @@ export class D1ApprovalStore implements ApprovalStore {
           throw error;
         }
         outcome = await this.#db
-          .prepare(
-            `INSERT INTO ${TABLE} (
-              id, workflow_id, run_id, step_key, step_path,
-              suspended_at, resumed_at, resume_count, run_scoped, title, summary,
-              resume_target, payload, connectors, grant_scope, tool_call_id,
-              priority, status, requested_by, requested_by_kind, claimed_by,
-              decided_by, decision, comment, delegated_to, created_at, updated_at,
-              claimed_at, decided_at, escalated_at, sla_deadline_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
+          .prepare(`${insertInto} VALUES (${placeholders})`)
           .bind(...values)
           .run();
       }

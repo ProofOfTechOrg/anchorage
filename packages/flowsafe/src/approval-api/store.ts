@@ -49,6 +49,7 @@ export interface ApprovalPatch {
   decidedBy?: string;
   decision?: ApprovalRecord['decision'];
   comment?: string;
+  answers?: ApprovalRecord['answers'];
   delegatedTo?: string;
   updatedAt: string;
   claimedAt?: string;
@@ -390,7 +391,8 @@ export class InMemoryApprovalStore implements ApprovalStore {
     const updated: ApprovalRecord = { ...current };
     for (const [field, value] of Object.entries(patch)) {
       if (value !== undefined) {
-        (updated as unknown as Record<string, unknown>)[field] = value;
+        (updated as unknown as Record<string, unknown>)[field] =
+          field === 'answers' ? structuredClone(value) : value;
       }
     }
     this.#records.set(id, updated);

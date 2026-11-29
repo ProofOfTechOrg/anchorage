@@ -63,6 +63,38 @@ The HTTP create route is disabled by default. If a host enables it, the router r
 
 Do not derive a workflow suspension's `connectors` array from workflow input, model output, signal attributes, or another client-controlled value. Durable-agent `toolName` and `toolCallId` come from Mastra's persisted approval payload in one of its two supported shapes.
 
+## Collect answers with a decision
+
+To ask a reviewer for typed input, set `flowsafe.answersSchema` in the step's suspend payload. Import `SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY` from `@proofoftech/flowsafe/do-runner/constants` to set the key. Keep the descriptor and its enclosing payload workflow-authored. Spreading untrusted data into a suspend payload can let it set reserved fields such as this key or the timer key.
+
+```typescript
+await suspend({
+  [SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY]: {
+    version: 1,
+    fields: [
+      { kind: 'text', id: 'note', label: 'Review note', required: true },
+    ],
+  },
+});
+```
+
+The bridge validates the descriptor before creating the approval. If validation fails, it files a standard approval and emits an `approval.create` error with reason `invalid answers schema`. A host creating approvals in process can set `CreateApprovalInput.answersSchema` directly. The HTTP create route refuses that field.
+
+`AnswerSchema` is a versioned form descriptor with these field kinds. Give each field a unique `id`, a `label`, and a boolean `required` flag.
+
+| Kind | Descriptor options | Answer |
+| --- | --- | --- |
+| `choice` | Nonempty `options` with an `id` and `label` per option, plus a boolean `multiple`. Option IDs must be unique within the field. For multiple choice, `minSelected` and `maxSelected` bound the number of selections. | One option ID, or an array of distinct IDs when `multiple` is true |
+| `text` | Optional `minLength` and `maxLength`. | String |
+| `number` | Optional `min`, `max`, and boolean `integer`. | Finite number |
+| `boolean` | Common field keys. | Boolean |
+
+Version 1 accepts up to 32 fields and 64 options per choice field. Both the descriptor and the submitted answers have a 16,384-byte limit when serialized as UTF-8 JSON. Text has a 4,000-character limit, counted in Unicode code points. Use `answerSchemaToJsonSchema(schema)` from `@proofoftech/flowsafe/approval-api` to render the stored descriptor to JSON Schema for your form.
+
+Send `answers` as an object keyed by field ID with either an approve or reject decision. A missing required answer, an unknown field, or an invalid value returns HTTP 400 with `reason.code` set to `ANSWERS_INVALID`. The response includes `reason.fieldIds` for field-level failures. Supplying answers for an approval without a schema returns HTTP 400 with `ANSWERS_NOT_ACCEPTED`. Either refusal leaves the decision open.
+
+Flowsafe stores the validated values in the same database update as the decision. The default resume body includes them under `answers` when supplied. Include that field in the step's resume schema. Approval decision audit events include the submitted field IDs.
+
 ## Derive grants from stored decisions
 
 `approvalGrantProvider(deploymentStore)` reads approved records on every start or resume. A step-bound grant is available only when these values match the leg being resumed:

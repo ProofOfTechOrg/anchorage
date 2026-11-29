@@ -18,6 +18,40 @@ export type ApprovalStatus =
 
 export type ApprovalDecision = 'approve' | 'reject';
 
+export type AnswerSchema = { version: 1; fields: AnswerField[] };
+
+export type AnswerField =
+  | {
+      kind: 'choice';
+      id: string;
+      label: string;
+      required: boolean;
+      multiple: boolean;
+      options: { id: string; label: string }[];
+      minSelected?: number;
+      maxSelected?: number;
+    }
+  | {
+      kind: 'text';
+      id: string;
+      label: string;
+      required: boolean;
+      minLength?: number;
+      maxLength?: number;
+    }
+  | {
+      kind: 'number';
+      id: string;
+      label: string;
+      required: boolean;
+      min?: number;
+      max?: number;
+      integer?: boolean;
+    }
+  | { kind: 'boolean'; id: string; label: string; required: boolean };
+
+export type AnswerValues = Record<string, string | string[] | number | boolean>;
+
 export type ApprovalPriority = 'low' | 'normal' | 'high' | 'critical';
 
 export type ApprovalGrantScope = 'tool-call' | 'suspension' | 'run';
@@ -219,6 +253,8 @@ export interface ApprovalRecord {
   decidedBy?: string;
   decision?: ApprovalDecision;
   comment?: string;
+  answersSchema?: AnswerSchema;
+  answers?: AnswerValues;
   /** Latest delegation target (also reflected in claimedBy). */
   delegatedTo?: string;
   createdAt: string;
@@ -269,6 +305,7 @@ export interface CreateApprovalInput {
   title: string;
   summary?: string;
   payload?: unknown;
+  answersSchema?: AnswerSchema;
   connectors?: string[];
   /**
    * Mastra tool-call identity captured from a durable-agent suspension.
@@ -578,11 +615,7 @@ export interface BatchDecideItem {
     | 'invalid'
     | 'unavailable'
     | 'error';
-  /**
-   * The fence's `reason` when `code` is `unavailable`, as the single-record
-   * route renders it.
-   */
-  reason?: { readonly code: string };
+  reason?: { readonly code: string; readonly fieldIds?: string[] };
 }
 
 /**

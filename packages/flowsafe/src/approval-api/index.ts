@@ -19,6 +19,14 @@ export {
   createPrincipalActorContext,
   withRegisteredResourceOwner,
 } from './actor-context.js';
+export {
+  AnswersInvalidError,
+  AnswersNotAcceptedError,
+  answerSchemaToJsonSchema,
+  InvalidAnswerSchemaError,
+  validateAnswerSchema,
+  validateAnswers,
+} from './answer-schema.js';
 export type {
   ApprovalActor,
   ApprovalAuditEvent,
@@ -142,6 +150,9 @@ export {
   InMemoryApprovalStoreFactory,
 } from './store-factory.js';
 export type {
+  AnswerField,
+  AnswerSchema,
+  AnswerValues,
   ApprovalCursor,
   ApprovalDecision,
   ApprovalGrantScope,

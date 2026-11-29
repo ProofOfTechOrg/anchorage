@@ -3,6 +3,7 @@
 import { agentGateGrantRequest } from '../agent-runner/approval-shapes.js';
 import {
   type ActorContext,
+  type AnswerSchema,
   type ApprovalActor,
   type ApprovalAuditSink,
   type ApprovalDecision,
@@ -10,6 +11,7 @@ import {
   type ApprovalResumeTarget,
   type ApprovalService,
   approvalCursor,
+  InvalidAnswerSchemaError,
   MAX_APPROVAL_LIST_LIMIT,
   OPEN_STATUSES,
   principalActor,
@@ -17,7 +19,9 @@ import {
   stepKeyOf,
   type TrustedAutomationPrincipal,
   trustAutomationPrincipal,
+  validateAnswerSchema,
 } from '../approval-api/index.js';
+import { SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY } from '../do-runner/constants.js';
 import type {
   DurableObjectRunLifecycleHooks,
   RunSummary,
@@ -174,6 +178,24 @@ export async function queueApprovalForSuspension(
     const grantIdentity = requestedGrantIdentity(stepPayload);
     const { connectors } = grantIdentity;
     try {
+      let answersSchema: AnswerSchema | undefined;
+      let answersSchemaError: InvalidAnswerSchemaError | undefined;
+      if (
+        stepPayload !== null &&
+        typeof stepPayload === 'object' &&
+        Object.hasOwn(stepPayload, SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY)
+      ) {
+        try {
+          answersSchema = validateAnswerSchema(
+            (stepPayload as Record<string, unknown>)[
+              SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY
+            ],
+          );
+        } catch (error) {
+          if (!(error instanceof InvalidAnswerSchemaError)) throw error;
+          answersSchemaError = error;
+        }
+      }
       const { record } = await service.createAsPrincipal(
         {
           workflowId,
@@ -184,6 +206,7 @@ export async function queueApprovalForSuspension(
           resumeCount: summary.resumeCount?.[stepKey],
           title: `Approve '${workflowId}' run`,
           payload: summary.suspendPayload,
+          ...(answersSchema === undefined ? {} : { answersSchema }),
           connectors: connectors.length > 0 ? connectors : undefined,
           toolCallId: grantIdentity.toolCallId,
           requestedBy,
@@ -194,6 +217,7 @@ export async function queueApprovalForSuspension(
         },
         systemPrincipal,
         resumeTarget,
+        answersSchemaError ? { answersSchemaError } : undefined,
       );
       records.push(record);
     } catch (error) {

@@ -10,6 +10,7 @@
 
 import {
   codedReason,
+  DoStatusError,
   isPublishedRefusal,
   isRefusalStatus,
 } from '../do-runner/do-status-error.js';
@@ -24,6 +25,13 @@ import {
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
 import { validateTablePrefix } from '../do-runner/table-prefix.js';
 import { internalErrorMessage } from '../internal-error-response.js';
+import {
+  AnswersInvalidError,
+  AnswersNotAcceptedError,
+  type InvalidAnswerSchemaError,
+  validateAnswerSchema,
+  validateAnswers,
+} from './answer-schema.js';
 import type {
   ApprovalActor,
   ApprovalAuditSink,
@@ -293,15 +301,35 @@ export class ApprovalService {
     input: CreateApprovalInput,
     principal: TrustedAutomationPrincipal,
     resumeTarget?: ApprovalResumeTarget,
+    options?: { answersSchemaError?: InvalidAnswerSchemaError },
   ): Promise<{ record: ApprovalRecord; created: boolean }> {
     this.#authorizeAutomated(principal, 'approval.create', 'approval');
-    return this.#createAuthorized(
+    const actor = principalActor(principal);
+    const provenance = principalAuditFields(principal);
+    const result = await this.#createAuthorized(
       input,
-      principalActor(principal),
+      actor,
       principal.kind,
       resumeTarget,
-      principalAuditFields(principal),
+      provenance,
     );
+    if (options?.answersSchemaError) {
+      this.#record(
+        actor,
+        'approval.create',
+        `approval:${result.record.id}`,
+        'error',
+        {
+          reason: options.answersSchemaError.message,
+          detail: {
+            workflowId: result.record.workflowId,
+            runId: result.record.runId,
+            ...provenance,
+          },
+        },
+      );
+    }
+    return result;
   }
 
   async #createAuthorized(
@@ -351,6 +379,9 @@ export class ApprovalService {
     if (input.runScoped !== undefined) record.runScoped = input.runScoped;
     if (input.summary !== undefined) record.summary = input.summary;
     if (input.payload !== undefined) record.payload = input.payload;
+    if (input.answersSchema !== undefined) {
+      record.answersSchema = validateAnswerSchema(input.answersSchema);
+    }
     if (resumeTarget !== undefined) {
       record.resumeTarget = this.#canonicalResumeTarget(resumeTarget);
     }
@@ -531,7 +562,7 @@ export class ApprovalService {
 
   async decide(
     id: string,
-    input: { decision: ApprovalDecision; comment?: string },
+    input: { decision: ApprovalDecision; comment?: string; answers?: unknown },
     actor: ApprovalActor,
   ): Promise<DecideResult> {
     const authorized = this.#authorize(
@@ -542,12 +573,9 @@ export class ApprovalService {
     );
     this.#assertDecisionInput(input);
     const admitted = await this.#assertDecidable(id);
-    // Role-scoped SoD: an exempt decider (allowSelfDecision: true, or a role
-    // named in { roles }) skips the pre-read entirely; everyone else keeps
-    // today's read-then-CAS self-request denial.
+    const existing = await this.#store.get(id);
+    if (!existing) throw new UnknownApprovalError(id);
     if (!selfDecisionExempts(this.#allowSelfDecision, authorized.role)) {
-      const existing = await this.#store.get(id);
-      if (!existing) throw new UnknownApprovalError(id);
       // requestedBy and requestedByKind are immutable after create, so this
       // read-then-CAS has no TOCTOU hazard. Missing kind denotes a legacy row
       // and is treated as human: ambiguity must preserve the SoD bar, not let
@@ -641,6 +669,18 @@ export class ApprovalService {
       updatedAt: now,
     };
     if (input.comment !== undefined) patch.comment = input.comment;
+    if (OPEN_STATUSES.includes(existing.status)) {
+      const answers = input.answers;
+      if (existing.answersSchema === undefined) {
+        if (answers !== undefined) throw new AnswersNotAcceptedError();
+      } else {
+        const validated = validateAnswers(
+          existing.answersSchema,
+          answers === undefined ? {} : answers,
+        );
+        if (answers !== undefined) patch.answers = validated;
+      }
+    }
     await this.#assertRetainedDecidable(admitted);
     const updated = await this.#transitionOrExplain(id, 'decide', authorized, {
       from: OPEN_STATUSES,
@@ -677,6 +717,9 @@ export class ApprovalService {
         ...(updated.toolCallId === undefined
           ? {}
           : { toolCallId: updated.toolCallId }),
+        ...(updated.answers === undefined
+          ? {}
+          : { answerFieldIds: Object.keys(updated.answers) }),
         ...(selfDecision ? { selfDecision: true } : {}),
       },
     });
@@ -712,7 +755,7 @@ export class ApprovalService {
    */
   async decideBatch(
     ids: readonly string[],
-    input: { decision: ApprovalDecision; comment?: string },
+    input: { decision: ApprovalDecision; comment?: string; answers?: unknown },
     actor: ApprovalActor,
   ): Promise<BatchDecideResult> {
     const authorized = this.#authorize(
@@ -759,7 +802,10 @@ export class ApprovalService {
               ? internalErrorMessage('approvals.batch', error)
               : errorMessage(error),
           code,
-          ...(isExecutionFenceRefusal(error) ? { reason: error.reason } : {}),
+          ...((code === 'invalid' && error instanceof DoStatusError) ||
+          isExecutionFenceRefusal(error)
+            ? { reason: error.reason }
+            : {}),
         });
       }
     }
@@ -1333,7 +1379,13 @@ export function approvalErrorCode(
   if (error instanceof UnknownApprovalError) return 'not-found';
   if (error instanceof ApprovalConflictError) return 'conflict';
   if (error instanceof ApprovalAuthzError) return 'forbidden';
-  if (error instanceof InvalidApprovalInputError) return 'invalid';
+  if (
+    error instanceof InvalidApprovalInputError ||
+    error instanceof AnswersInvalidError ||
+    error instanceof AnswersNotAcceptedError
+  ) {
+    return 'invalid';
+  }
   return 'error';
 }
 
