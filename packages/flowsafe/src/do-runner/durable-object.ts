@@ -177,11 +177,10 @@ export interface DurableObjectRunLifecycleHooks {
    *
    * Best effort, one attempt: a failure is logged and never retried, and a
    * host read with approval reconciliation files what it missed, so it must be
-   * idempotent beside that read. A failed read or hook, an eviction between the
-   * resume and this call, a resume that throws after its result was saved (the
-   * later wake names no ended suspension), or a host status read that files
-   * from a summary taken before the resume leaves the ended suspension's
-   * record open, and the SLA sweep escalates it.
+   * idempotent beside that read. Host reconciliation can use an authoritative
+   * read after filing to withdraw an approval that arrived after the close.
+   * A failed read or hook, an eviction before this call, or a resume that
+   * throws after saving its result can leave an ended approval for the SLA sweep.
    */
   reconcileApprovals?(
     workflowId: string,
@@ -2873,6 +2872,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       const summary = await runtime.status(workflowId, runId);
       if (!summary) return json({ error: 'run not found' }, 404);
       return json(await this.#withSuspensionTimers(workflowId, summary));
+    }
+    if (
+      request.method === 'GET' &&
+      segments.length === 4 &&
+      action === 'authoritative-status' &&
+      workflowId &&
+      runId
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      const summary = await this.#authoritativeStatusOrUnreadable(
+        this.#ensureRuntime(),
+        workflowId,
+        runId,
+      );
+      return summary === null
+        ? new Response(null, { status: 204 })
+        : json(summary);
     }
     if (
       request.method === 'GET' &&

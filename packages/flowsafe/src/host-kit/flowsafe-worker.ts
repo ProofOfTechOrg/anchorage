@@ -2099,6 +2099,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           reconcileApprovals: reconcileApprovalsOnStatusDetached(
             config.systemPrincipalId,
             waitUntil,
+            { readCurrentSummary: topology.authoritativeStatus },
           ),
         })(request);
         if (runResponse) return runResponse;
