@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 
 import { Agent, createSignal } from '@mastra/core/agent';
 import { MessageList } from '@mastra/core/agent/message-list';
+import { createScorer } from '@mastra/core/evals';
 import type { MastraModelConfig } from '@mastra/core/llm';
 import { MockMemory } from '@mastra/core/memory';
 import type {
@@ -17,6 +18,7 @@ import type {
 import { RequestContext } from '@mastra/core/request-context';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
+import { createWorkflow } from '@mastra/core/workflows';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -2247,6 +2249,8 @@ describe('guarded construction and processor validation', () => {
       allowedPrincipalKinds: ['human'],
       authorize: () => true,
       allowedInputAssetOrigins: [],
+      allowedProviders: undefined,
+      allowedModelHosts: undefined,
       policies: [],
       audit: new AuditLogger(),
       maxSteps: 2,
@@ -2293,6 +2297,8 @@ const GUARDED_CONFIG_FIELDS = [
   'allowedPrincipalKinds',
   'authorize',
   'allowedInputAssetOrigins',
+  'allowedProviders',
+  'allowedModelHosts',
   'policies',
   'audit',
   'maxSteps',
@@ -2325,6 +2331,197 @@ const GUARDED_CONFIG_FIELDS = [
   'notifications',
   'transform',
 ].join(', ');
+
+describe('guarded model allowlists', () => {
+  function expectModelRefusal(
+    config: Partial<GuardedAgentConfig<'writer'>>,
+    message: RegExp,
+  ) {
+    expect(() => guarded(config)).toThrow(
+      expect.objectContaining({
+        name: 'TypeError',
+        message: expect.stringMatching(message),
+      }),
+    );
+  }
+
+  it('constructs with a listed routed provider and its documented host', () => {
+    const agent = guarded({
+      model: 'openai/gpt-5',
+      allowedProviders: ['openai'],
+      allowedModelHosts: ['api.openai.com'],
+    });
+
+    expect(isGuardedAgentHandle(agent)).toBe(true);
+  });
+
+  it('constructs with an SDK model that declares a listed base URL', () => {
+    const model = Object.assign(testModel(), {
+      baseURL: 'https://models.example/v1',
+    });
+
+    const agent = guarded({
+      model,
+      allowedProviders: ['breakwater-test'],
+      allowedModelHosts: ['models.example'],
+    });
+
+    expect(isGuardedAgentHandle(agent)).toBe(true);
+  });
+
+  it('refuses an unlisted provider', () => {
+    expectModelRefusal(
+      { model: 'anthropic/claude-sonnet-4-6', allowedProviders: ['openai'] },
+      /model .*allowedProviders/,
+    );
+  });
+
+  it('refuses an unlisted explicit model host', () => {
+    expectModelRefusal(
+      {
+        model: { id: 'openai/gpt-5', url: 'https://models.example/v1' },
+        allowedProviders: ['openai'],
+        allowedModelHosts: ['api.openai.com'],
+      },
+      /model .*allowedModelHosts/,
+    );
+  });
+
+  it('refuses a dynamic model without calling its resolver', () => {
+    const resolveModel = vi.fn(() => testModel());
+
+    expectModelRefusal(
+      { model: resolveModel, allowedProviders: ['breakwater-test'] },
+      /model .*determined/,
+    );
+    expect(resolveModel).not.toHaveBeenCalled();
+  });
+
+  it('refuses an SDK model whose base URL is unavailable', () => {
+    expectModelRefusal(
+      { allowedModelHosts: ['api.openai.com'] },
+      /model .*model host/,
+    );
+  });
+
+  it('refuses an unlisted fallback even when it is disabled', () => {
+    expectModelRefusal(
+      {
+        model: [
+          { model: 'openai/gpt-5' },
+          { model: 'anthropic/claude-sonnet-4-6', enabled: false },
+        ],
+        allowedProviders: ['openai'],
+      },
+      /model\[1\]\.model .*allowedProviders/,
+    );
+  });
+
+  it('refuses a scorer judge on an unlisted provider', () => {
+    const scorer = createScorer({
+      id: 'judge',
+      description: 'Scores a reply.',
+      judge: {
+        model: 'anthropic/claude-sonnet-4-6',
+        instructions: 'Score the reply.',
+      },
+    }).generateScore({
+      description: 'Checks the reply.',
+      createPrompt: () => 'Score the reply.',
+    });
+
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        scorers: { judge: { scorer } },
+        allowedProviders: ['openai'],
+      },
+      /scorers\["judge"\]\.judge\.model .*allowedProviders/,
+    );
+  });
+
+  it('refuses an unlisted sub-agent model', () => {
+    const child = new Agent({
+      id: 'child',
+      name: 'Child',
+      model: 'anthropic/claude-sonnet-4-6',
+      instructions: 'Answer the request.',
+    });
+
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        agents: { child },
+        allowedProviders: ['openai'],
+      },
+      /agents\["child"\]\.model .*allowedProviders/,
+    );
+  });
+
+  it('refuses an unlisted observational memory model', () => {
+    const memory = new MockMemory({
+      options: {
+        observationalMemory: {
+          observation: { model: 'openai/gpt-5' },
+          reflection: { model: 'anthropic/claude-sonnet-4-6' },
+        },
+      },
+    });
+
+    expectModelRefusal(
+      { model: 'openai/gpt-5', memory, allowedProviders: ['openai'] },
+      /memory\.observationalMemory\.reflection\.model .*allowedProviders/,
+    );
+  });
+
+  it('refuses a memory embedder on an unlisted provider', () => {
+    const memory = new MockMemory();
+    memory.setEmbedder({
+      specificationVersion: 'v2',
+      provider: 'embedder',
+      modelId: 'test',
+      maxEmbeddingsPerCall: 1,
+      supportsParallelCalls: true,
+      doEmbed: async () => ({ embeddings: [[1]] }),
+    });
+
+    expectModelRefusal(
+      { model: 'openai/gpt-5', memory, allowedProviders: ['openai'] },
+      /memory\.embedder .*allowedProviders/,
+    );
+  });
+
+  it('refuses an unlisted workflow agent model', () => {
+    const editor = new Agent({
+      id: 'editor',
+      name: 'Editor',
+      model: 'anthropic/claude-sonnet-4-6',
+      instructions: 'Edit the reply.',
+    });
+    const workflow = createWorkflow({
+      id: 'edit',
+      inputSchema: z.object({ prompt: z.string() }),
+      outputSchema: z.object({ text: z.string() }),
+    })
+      .agent(editor)
+      .commit();
+
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        workflows: { edit: workflow },
+        allowedProviders: ['openai'],
+      },
+      /workflows\["edit"\]\.steps\["editor"\]\.agent\.model .*allowedProviders/,
+    );
+  });
+
+  it('keeps accepting dynamic models when neither allowlist is set', () => {
+    const agent = guarded({ model: () => testModel() });
+
+    expect(isGuardedAgentHandle(agent)).toBe(true);
+  });
+});
 
 describe('guarded durable interop and brand', () => {
   it.each([

@@ -12,7 +12,17 @@ import type {
   MastraDBMessage,
   MessageListInput,
 } from '@mastra/core/agent/message-list';
-import type { MastraMemory } from '@mastra/core/memory';
+import { Classifier } from '@mastra/core/classifier';
+import { MastraScorer } from '@mastra/core/evals';
+import {
+  defaultGateways,
+  findGatewayForModel,
+  MastraGateway,
+  type MastraModelGatewayInterface,
+  ModelRouterLanguageModel,
+  ModelsDevGateway,
+} from '@mastra/core/llm';
+import { MastraMemory } from '@mastra/core/memory';
 import type {
   ComputeStateSignalArgs,
   ErrorProcessorOrWorkflow,
@@ -30,6 +40,11 @@ import {
   RequestContext,
 } from '@mastra/core/request-context';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
+import {
+  getEntryWorkflow,
+  type StepFlowEntry,
+  Workflow,
+} from '@mastra/core/workflows';
 import { z } from 'zod';
 
 import { type AuditLogger, agentAuditDetail } from '../audit/index.js';
@@ -427,6 +442,10 @@ export type GuardedAgentConfig<
    * This is independent of connector egress allowlists.
    */
   allowedInputAssetOrigins?: readonly string[];
+  /** Provider IDs permitted for statically configured models. */
+  allowedProviders?: readonly string[];
+  /** Endpoint hostnames permitted for statically configured models. */
+  allowedModelHosts?: readonly string[];
   /** Mandatory input and output policies, evaluated in array order. */
   policies: readonly PolicyEvaluator[];
   /** Required failure-isolated audit logger for every mandatory gate. */
@@ -452,6 +471,8 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   allowedPrincipalKinds: true,
   authorize: true,
   allowedInputAssetOrigins: true,
+  allowedProviders: true,
+  allowedModelHosts: true,
   policies: true,
   audit: true,
   maxSteps: true,
@@ -569,6 +590,390 @@ function assertGuardedMemoryTitleDisabled(memory: MastraMemory): void {
       "createGuardedAgent: disable generateTitle on the guarded agent's Memory",
     );
   }
+}
+
+type ModelSlots = {
+  model: unknown;
+  agents?: unknown;
+  scorers?: unknown;
+  memory?: unknown;
+  workflows?: unknown;
+};
+
+const guardedModelSlots = new WeakMap<object, ModelSlots>();
+
+// These bundled SDK defaults apply when the models.dev entry has no URL.
+const modelRouterSdkUrls = new Map([
+  ['anthropic', 'https://api.anthropic.com'],
+  ['cerebras', 'https://api.cerebras.ai'],
+  ['deepinfra', 'https://api.deepinfra.com'],
+  ['gemini', 'https://generativelanguage.googleapis.com'],
+  ['google', 'https://generativelanguage.googleapis.com'],
+  ['openai', 'https://api.openai.com'],
+  ['perplexity', 'https://api.perplexity.ai'],
+  ['togetherai', 'https://api.together.xyz'],
+  ['vercel', 'https://ai-gateway.vercel.sh'],
+  ['xai', 'https://api.x.ai'],
+]);
+
+function modelAllowlistError(slot: string, reason: string): TypeError {
+  return new TypeError(`createGuardedAgent: ${slot} ${reason}`);
+}
+
+function modelEndpointHost(url: unknown): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  try {
+    const endpoint = new URL(url);
+    if (
+      ['http:', 'https:', 'ws:', 'wss:'].includes(endpoint.protocol) &&
+      !endpoint.username &&
+      !endpoint.password
+    ) {
+      return endpoint.hostname;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function readModelAllowlist(
+  name: 'allowedProviders' | 'allowedModelHosts',
+  value: readonly string[] | undefined,
+): ReadonlySet<string> | undefined {
+  if (value === undefined) return undefined;
+  return new Set(
+    readFrozenList(`createGuardedAgent: ${name}`, value, (entry, index) => {
+      const slot = `${name}[${index}]`;
+      if (typeof entry !== 'string' || !/^[^\s*]+$/.test(entry)) {
+        throw modelAllowlistError(slot, 'must be a non-empty string');
+      }
+      if (name === 'allowedProviders') return entry;
+      const host = modelEndpointHost(`https://${entry}`);
+      if (host !== entry.toLowerCase()) {
+        throw modelAllowlistError(slot, 'must be a bare hostname');
+      }
+      return host;
+    }),
+  );
+}
+
+function isModelSlotRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function modelSlotRecord(
+  value: unknown,
+  slot: string,
+): Record<string, unknown> {
+  if (!isModelSlotRecord(value)) {
+    throw modelAllowlistError(slot, 'cannot be determined statically');
+  }
+  return value;
+}
+
+function assertAllowedModels(
+  slots: ModelSlots,
+  providers: ReadonlySet<string> | undefined,
+  hosts: ReadonlySet<string> | undefined,
+  customGateways: readonly MastraModelGatewayInterface[],
+): void {
+  const visitedAgents = new WeakSet<object>();
+  const visitedWorkflows = new WeakSet<object>();
+  const gateways = [...customGateways, ...defaultGateways];
+
+  function checkHost(url: unknown, slot: string): void {
+    if (!hosts) return;
+    const host = modelEndpointHost(url);
+    if (!host) {
+      throw modelAllowlistError(slot, 'has no determinable model host');
+    }
+    if (!hosts.has(host)) {
+      throw modelAllowlistError(
+        slot,
+        'uses a model host outside allowedModelHosts',
+      );
+    }
+  }
+
+  function checkModel(value: unknown, slot: string): void {
+    let provider: string | undefined;
+    let url: unknown;
+    const model =
+      typeof value === 'string' ? undefined : modelSlotRecord(value, slot);
+    if (model && 'specificationVersion' in model) {
+      provider =
+        typeof model.provider === 'string'
+          ? model.provider.split('.')[0]
+          : undefined;
+      url = model.baseURL;
+    } else {
+      const route =
+        typeof value === 'string'
+          ? value
+          : typeof model?.providerId === 'string' &&
+              typeof model.modelId === 'string'
+            ? `${model.providerId}/${model.modelId}`
+            : model?.id;
+      if (typeof route !== 'string') {
+        throw modelAllowlistError(slot, 'has no determinable model provider');
+      }
+      try {
+        provider = new ModelRouterLanguageModel(route, [...customGateways])
+          .provider;
+        url = model?.url;
+        if (hosts && url === undefined) {
+          const gateway = findGatewayForModel(route, gateways);
+          if (
+            gateway instanceof ModelsDevGateway &&
+            defaultGateways.includes(gateway)
+          ) {
+            url = gateway.buildUrl(route) ?? modelRouterSdkUrls.get(provider);
+          } else if (
+            gateway instanceof MastraGateway &&
+            defaultGateways.includes(gateway)
+          ) {
+            // The bundled gateway reads its base URL synchronously behind buildUrl.
+            const readBaseUrl = Reflect.get(gateway, 'getBaseUrl');
+            if (typeof readBaseUrl === 'function') {
+              url = Reflect.apply(readBaseUrl, gateway, []);
+            }
+          }
+        }
+      } catch {
+        throw modelAllowlistError(slot, 'has no determinable model route');
+      }
+    }
+    if (typeof provider !== 'string' || provider.length === 0) {
+      throw modelAllowlistError(slot, 'has no determinable model provider');
+    }
+    if (providers && !providers.has(provider)) {
+      throw modelAllowlistError(
+        slot,
+        'uses a provider outside allowedProviders',
+      );
+    }
+    checkHost(url, slot);
+  }
+
+  function checkTransport(value: unknown, slot: string): void {
+    if (!hosts || value === undefined) return;
+    const options = modelSlotRecord(value, slot);
+    for (const key of ['openai', 'azure']) {
+      const provider = options[key];
+      if (provider === undefined) continue;
+      const { websocket } = modelSlotRecord(provider, `${slot}.${key}`);
+      if (websocket === undefined) continue;
+      const path = `${slot}.${key}.websocket`;
+      const { url } = modelSlotRecord(websocket, path);
+      if (url !== undefined) checkHost(url, path);
+    }
+  }
+
+  function checkModelSelection(value: unknown, slot: string): void {
+    if (!Array.isArray(value)) {
+      checkModel(value, slot);
+      return;
+    }
+    readFrozenList(
+      slot,
+      value,
+      (entry, index) => {
+        const path = `${slot}[${index}]`;
+        const fallback = modelSlotRecord(entry, path);
+        checkModel(fallback.model, `${path}.model`);
+        checkTransport(fallback.providerOptions, `${path}.providerOptions`);
+      },
+      true,
+    );
+  }
+
+  function checkMemory(value: unknown, slot: string): void {
+    if (value === undefined) return;
+    if (!(value instanceof MastraMemory)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (value.embedder !== undefined) {
+      checkModel(value.embedder, `${slot}.embedder`);
+    }
+    const { generateTitle, observationalMemory } =
+      value.getMergedThreadConfig();
+    if (
+      typeof generateTitle === 'object' &&
+      generateTitle.model !== undefined
+    ) {
+      checkModel(generateTitle.model, `${slot}.generateTitle.model`);
+    }
+    if (!observationalMemory) return;
+    const config = observationalMemory === true ? {} : observationalMemory;
+    if (config.enabled === false) return;
+    const path = `${slot}.observationalMemory`;
+    checkModelSelection(
+      config.observation?.model ?? config.model,
+      `${path}.observation.model`,
+    );
+    checkModelSelection(
+      config.reflection?.model ?? config.model,
+      `${path}.reflection.model`,
+    );
+    checkTransport(
+      config.observation?.providerOptions,
+      `${path}.observation.providerOptions`,
+    );
+    checkTransport(
+      config.reflection?.providerOptions,
+      `${path}.reflection.providerOptions`,
+    );
+  }
+
+  function checkScorer(value: unknown, slot: string): void {
+    const { scorer } = modelSlotRecord(value, slot);
+    if (!(scorer instanceof MastraScorer)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    const judge = scorer.judge;
+    if (judge !== undefined) {
+      checkModel(judge.model, `${slot}.judge.model`);
+      checkMemory(judge.memory, `${slot}.judge.memory`);
+    }
+    if (!scorer.getSteps().some((step) => step.type === 'prompt')) return;
+    // The public step summaries omit judge overrides.
+    readFrozenList(
+      `${slot}.steps`,
+      Reflect.get(scorer, 'steps'),
+      (step, index) => {
+        const path = `${slot}.steps[${index}]`;
+        const { isPromptObject, definition } = modelSlotRecord(step, path);
+        if (isPromptObject === false) return;
+        const { judge: override } = modelSlotRecord(definition, path);
+        const stepJudge =
+          override === undefined
+            ? {}
+            : modelSlotRecord(override, `${path}.judge`);
+        if (stepJudge.model !== undefined || judge === undefined) {
+          checkModel(stepJudge.model, `${path}.judge.model`);
+        }
+      },
+    );
+  }
+
+  function checkRecord(
+    value: unknown,
+    slot: string,
+    check: (entry: unknown, path: string) => void,
+  ): void {
+    if (value === undefined) return;
+    for (const [key, entry] of Object.entries(modelSlotRecord(value, slot))) {
+      check(entry, `${slot}[${JSON.stringify(key)}]`);
+    }
+  }
+
+  function checkAgent(value: unknown, slot: string): void {
+    if (!(value instanceof Agent)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (visitedAgents.has(value)) return;
+    visitedAgents.add(value);
+    const nested = guardedModelSlots.get(value);
+    const { model } = value.__getOverridableFields();
+    if (nested) {
+      checkSlots({ ...nested, model }, `${slot}.`);
+      return;
+    }
+    checkModelSelection(model, `${slot}.model`);
+    // Core exposes no static reader for a raw agent's memory, scorers or workflows.
+    throw modelAllowlistError(
+      slot,
+      'has nested model slots that cannot be determined statically',
+    );
+  }
+
+  function checkWorkflowStep(entry: StepFlowEntry, slot: string): void {
+    switch (entry.type) {
+      case 'agent': {
+        const path = `${slot}[${JSON.stringify(entry.id)}]`;
+        checkAgent(entry.agent, `${path}.agent`);
+        break;
+      }
+      case 'classifier': {
+        const path = `${slot}[${JSON.stringify(entry.id)}].classifier`;
+        if (!(entry.classifier instanceof Classifier)) {
+          throw modelAllowlistError(path, 'cannot be determined statically');
+        }
+        checkModel(entry.classifier.model, `${path}.model`);
+        checkTransport(
+          entry.options?.providerOptions,
+          `${path}.providerOptions`,
+        );
+        break;
+      }
+      case 'step': {
+        const path = `${slot}[${JSON.stringify(entry.step.id)}]`;
+        const nested = getEntryWorkflow(entry);
+        if (nested) {
+          checkWorkflow(nested, path);
+        } else if (
+          'component' in entry.step &&
+          entry.step.component === 'AGENT'
+        ) {
+          throw modelAllowlistError(`${path}.agent`, 'cannot be read');
+        }
+        break;
+      }
+      case 'parallel':
+      case 'conditional':
+        for (const step of entry.steps) checkWorkflowStep(step, slot);
+        break;
+      case 'loop':
+      case 'foreach':
+        checkWorkflowStep(entry.step, slot);
+        break;
+      case 'tool':
+      case 'mapping':
+      case 'sleep':
+      case 'sleepUntil':
+        break;
+      default:
+        throw modelAllowlistError(slot, 'contains an unreadable step');
+    }
+  }
+
+  function checkWorkflow(value: unknown, slot: string): void {
+    if (!(value instanceof Workflow)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (visitedWorkflows.has(value)) return;
+    visitedWorkflows.add(value);
+    const graph = value.stepGraph;
+    if (!Array.isArray(graph)) {
+      throw modelAllowlistError(`${slot}.steps`, 'cannot be read');
+    }
+    for (const entry of graph) {
+      if (!entry) {
+        throw modelAllowlistError(
+          `${slot}.steps`,
+          'contains an unreadable step',
+        );
+      }
+      checkWorkflowStep(entry, `${slot}.steps`);
+    }
+    for (const [id, step] of Object.entries(value.steps)) {
+      checkRecord(
+        step.scorers,
+        `${slot}.steps[${JSON.stringify(id)}].scorers`,
+        checkScorer,
+      );
+    }
+  }
+
+  function checkSlots(config: ModelSlots, prefix: string): void {
+    checkModelSelection(config.model, `${prefix}model`);
+    checkRecord(config.agents, `${prefix}agents`, checkAgent);
+    checkRecord(config.scorers, `${prefix}scorers`, checkScorer);
+    checkMemory(config.memory, `${prefix}memory`);
+    checkRecord(config.workflows, `${prefix}workflows`, checkWorkflow);
+  }
+
+  checkSlots(slots, '');
 }
 
 function readAllowedInputAssetOrigins(value: unknown): readonly string[] {
@@ -1341,6 +1746,8 @@ class GuardedAgent<
       allowedPrincipalKinds: _allowedPrincipalKinds,
       authorize,
       allowedInputAssetOrigins: _allowedInputAssetOrigins,
+      allowedProviders: configuredProviders,
+      allowedModelHosts: configuredModelHosts,
       policies: _policies,
       audit,
       maxSteps: _maxSteps,
@@ -1350,6 +1757,26 @@ class GuardedAgent<
       structuredOutput: _structuredOutput,
       ...agentConfig
     } = options;
+    const modelSlots = {
+      model: agentConfig.model,
+      agents: agentConfig.agents,
+      scorers: agentConfig.scorers,
+      memory: agentConfig.memory,
+      workflows: agentConfig.workflows,
+    };
+    const providers = readModelAllowlist(
+      'allowedProviders',
+      configuredProviders,
+    );
+    const hosts = readModelAllowlist('allowedModelHosts', configuredModelHosts);
+    if (providers || hosts) {
+      assertAllowedModels(
+        modelSlots,
+        providers,
+        hosts,
+        Object.values(agentConfig.mastra?.listGateways() ?? {}),
+      );
+    }
     const policy = new PolicyEngine({
       policies,
       audit,
@@ -1392,6 +1819,7 @@ class GuardedAgent<
         disableBackgroundTasks: true,
       },
     } as AgentConfig<TAgentId, TTools, undefined, TRequestContext, false>);
+    guardedModelSlots.set(this, modelSlots);
     this.allowedRoles = allowedRoles;
     this.allowedPrincipalKinds = allowedPrincipalKinds;
     this.maxSteps = maxSteps;

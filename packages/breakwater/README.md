@@ -142,6 +142,14 @@ The input policies read the text Mastra renders into the model prompt from the c
 
 The `memory` call option takes only `thread`, a non-empty id or an object whose only field is that id, and `resource`, a non-empty string, and Mastra receives a frozen copy of them; set memory configuration and thread metadata on the agent's `Memory`.
 
+### Model providers and endpoint hosts
+
+Set `allowedProviders: ['openai']` to restrict provider IDs. Set `allowedModelHosts: ['api.openai.com']` to restrict endpoint hostnames. Set both to require both matches. Each list uses exact entries. Hostnames are case-insensitive and take no scheme, port, path, or wildcard. An empty list refuses every model.
+
+Breakwater checks the model, fallback entries, and configured sub-agent, scorer, memory and workflow model slots when it constructs the guarded agent. It resolves routed model IDs through Mastra and checks explicit endpoint URLs when supplied. An SDK model needs an explicit `baseURL` for host validation. A dynamic or unreadable slot raises a `TypeError` that names the slot. This includes raw Mastra sub-agents and workflow agents whose nested configuration Breakwater cannot inspect.
+
+Omit both lists to keep Mastra’s existing model resolution behavior. Keep network egress controls in place for redirects and requests that host code makes directly.
+
 ### Input asset origins
 
 `allowedInputAssetOrigins` lists the `http(s)` origins user file and image parts may name as network URLs, whoever fetches them. The input asset check runs after application input processors and before the policy engine on `generate()`, `stream()`, and the durable loop; it checks the call's input, memory-loaded thread history, and processor additions. It runs again before each model step on the message list as it stands, so signals Mastra drains into a running loop are checked before Mastra downloads their assets. On the durable loop, signals drained before the first model step join the prompt after that step's check and bypass it.
