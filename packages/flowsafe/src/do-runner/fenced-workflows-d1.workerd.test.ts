@@ -1,15 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 /// <reference types="@cloudflare/vitest-pool-workers/types" />
 
+import './core-events-nonce.js';
+
 import { reset } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import type { WorkflowRunState } from '@mastra/core/workflows';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { Mastra } from '@mastra/core/mastra';
+import { RequestContext } from '@mastra/core/request-context';
+import {
+  createStep,
+  createWorkflow,
+  type WorkflowRunState,
+} from '@mastra/core/workflows';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { z } from 'zod';
 
 import { withDeepValue } from '../../test-support/deep-json.js';
+import { createD1Storage } from './d1-storage.js';
 import { FENCED_WORKFLOW_STORAGE } from './fenced-workflow-capability.js';
 import { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
-import { RUN_LIFECYCLE_CONTEXT_KEY } from './run-lifecycle.js';
+import {
+  RUN_LIFECYCLE_CONTEXT_KEY,
+  type RunLifecycleState,
+} from './run-lifecycle.js';
 
 interface TestBindings {
   DB: D1Database;
@@ -114,6 +127,114 @@ async function storeAs(form: (typeof STORED_FORMS)[number]): Promise<void> {
 
 describe('FencedWorkflowsStorageD1 on workerd D1', () => {
   beforeEach(reset);
+
+  it('writes an entry boundary unchanged without a request and pauses with a pending request', async () => {
+    const { domain, capability } = await fencedDomain();
+    const withStoredRun = capability.withStoredRun;
+    if (!withStoredRun) throw new Error('stored run scope missing');
+    const storage = createD1Storage({
+      binding: db(),
+      domains: { workflows: domain },
+    });
+    const schema = z.object({ progress: z.number() });
+    const step = (id: string) =>
+      createStep({
+        id,
+        inputSchema: schema,
+        outputSchema: schema,
+        execute: async ({ inputData }) => ({
+          progress: inputData.progress + 1,
+        }),
+      });
+    const workflow = createWorkflow({
+      id: 'pause-boundary',
+      inputSchema: schema,
+      outputSchema: schema,
+    })
+      .then(step('first'))
+      .then(step('second'))
+      .commit();
+    new Mastra({ storage, workflows: { workflow } });
+
+    let uninterruptedBoundaryWritten = false;
+    const write = domain.persistWorkflowSnapshot.bind(domain);
+    const observer = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        await write(args);
+        const { runId, snapshot } = args;
+        if (
+          runId !== 'unrequested' ||
+          snapshot.status !== 'running' ||
+          snapshot.context.first?.status !== 'success' ||
+          snapshot.context.second !== undefined
+        )
+          return;
+        const stored = await capability.readSnapshot({
+          workflowId: workflow.id,
+          runId,
+        });
+        expect(stored?.snapshot).toBe(JSON.stringify(snapshot));
+        uninterruptedBoundaryWritten = true;
+      });
+    onTestFinished(() => {
+      observer.mockRestore();
+    });
+
+    const start = async (runId: string, lifecycle?: RunLifecycleState) => {
+      const run = await workflow.createRun({ runId });
+      const requestContext = new RequestContext(
+        lifecycle ? [[RUN_LIFECYCLE_CONTEXT_KEY, lifecycle]] : [],
+      );
+      const scope: Parameters<typeof withStoredRun>[0] = {
+        workflowId: workflow.id,
+        runId,
+        rowStored: true,
+        onPauseBoundary: (stamped) => {
+          scope.pauseAbortRevision = stamped.revision;
+          run.abortController.abort();
+        },
+      };
+      return withStoredRun(scope, () =>
+        run.start({ inputData: { progress: 0 }, requestContext }),
+      );
+    };
+
+    await expect(start('unrequested')).resolves.toMatchObject({
+      status: 'success',
+      result: { progress: 2 },
+    });
+    expect(uninterruptedBoundaryWritten).toBe(true);
+
+    await expect(
+      start('requested', {
+        version: 1,
+        revision: 1,
+        pause: {
+          requestedAt: 1,
+          requestedBy: { kind: 'human', id: 'Alice' },
+          reason: 'hold',
+          generation: 1,
+        },
+      }),
+    ).resolves.toMatchObject({ status: 'canceled' });
+    const paused = await domain.loadWorkflowSnapshot({
+      workflowName: workflow.id,
+      runId: 'requested',
+    });
+    expect(paused).toMatchObject({
+      status: 'paused',
+      activePaths: [0],
+      context: { first: { status: 'success', output: { progress: 1 } } },
+      requestContext: {
+        [RUN_LIFECYCLE_CONTEXT_KEY]: {
+          revision: 3,
+          pause: { generation: 3, pausedAt: expect.any(Number) },
+        },
+      },
+    });
+    expect(paused?.context.second).toBeUndefined();
+  });
 
   it.each(
     STORED_FORMS,

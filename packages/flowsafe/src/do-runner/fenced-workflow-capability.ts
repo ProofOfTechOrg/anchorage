@@ -174,6 +174,7 @@ export interface FencedWorkflowAdmissionCapability {
       readonly runId: string;
       rowStored: boolean;
       onPauseBoundary?: (lifecycle: RunLifecycleState) => void;
+      onPauseCommitted?: () => void;
       pauseAbortRevision?: number;
     },
     operation: () => Promise<T>,

@@ -110,7 +110,7 @@ Storage without the fenced workflow capability and agent-target runs also return
 
 A paused run has no executing leg and still counts as unfinished work in drain inventory. The run keeps its deadline and can be terminated. For a scheduled run, pass `"holdsSchedule": true` to acknowledge that `skip` can skip fires and `queue_one` can hold a fire while the run is paused. The request returns `PAUSE_HOLDS_SCHEDULE` when that acknowledgment is missing.
 
-Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tracing span with the same status. Use `isPausedLegFinish(requestContext)` inside `onFinish` to identify this outcome. When a paused run later resumes, Mastra calls `onFinish` again when that leg ends. Before downgrading to a version without pause support, resume or terminate paused runs.
+Mastra calls the workflow's `onFinish` with `status: 'canceled'` and ends its tracing span with the same status. `isPausedLegFinish(requestContext)` returns true when Flowsafe has persisted the pause before `onFinish`. If `shouldPersistSnapshot` filters out the `canceled` snapshot, Flowsafe can still persist the pause after `onFinish`, so the helper returns false in that callback. When a paused run later resumes, Mastra calls `onFinish` again when that leg ends. Before downgrading to a version without pause support, resume or terminate paused runs.
 
 Terminate:
 
