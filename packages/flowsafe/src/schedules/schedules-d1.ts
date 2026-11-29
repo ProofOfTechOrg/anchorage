@@ -518,7 +518,9 @@ function captureSchedulePatch(
     timezone !== undefined ||
     nextFireAt !== undefined;
   const policyChanged =
-    overlapPolicy !== undefined || catchUp !== undefined || jitterMs !== undefined;
+    overlapPolicy !== undefined ||
+    catchUp !== undefined ||
+    jitterMs !== undefined;
   return {
     updatedAt: Date.now(),
     ...(cron !== undefined ? { cron } : {}),
@@ -575,7 +577,9 @@ function isScheduleCatchUp(value: unknown): value is ScheduleCatchUp {
 
 function decodeFirePolicy(
   row: ScheduleRow,
-): Pick<ScheduleExtensions, 'overlapPolicy' | 'catchUp' | 'jitterMs'> | undefined {
+):
+  | Pick<ScheduleExtensions, 'overlapPolicy' | 'catchUp' | 'jitterMs'>
+  | undefined {
   if (row.firePolicy === null) return undefined;
   const policy = parseJsonOrUndefined(row.firePolicy);
   if (policy && typeof policy === 'object' && !Array.isArray(policy)) {
@@ -986,9 +990,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
   }
 
   async #ensureScheduleColumns(): Promise<void> {
-    const statement = this.#db.prepare(
-      `PRAGMA table_info(${this.#schedules})`,
-    );
+    const statement = this.#db.prepare(`PRAGMA table_info(${this.#schedules})`);
     let { results } = await statement.all<{ name: string }>();
     for (const [name, type] of Object.entries(SCHEDULE_ADDED_COLUMNS)) {
       if (results.some((column) => column.name === name)) continue;
@@ -1301,7 +1303,10 @@ export class D1SchedulesStorage extends SchedulesStorage {
           .prepare(
             `SELECT *${priorPolicy} FROM ${this.#schedules} WHERE id COLLATE BINARY = ?1 LIMIT 2`,
           )
-          .bind(id, ...(firePolicyPatch === undefined ? [] : [firePolicyPatch])),
+          .bind(
+            id,
+            ...(firePolicyPatch === undefined ? [] : [firePolicyPatch]),
+          ),
         this.#db
           .prepare(`UPDATE ${this.#schedules} SET ${sets.join(', ')}
         WHERE id COLLATE BINARY = ?${idParameter} AND deletionRequestedAt IS NULL
@@ -1604,7 +1609,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
     );
     try {
       const row = singleScheduleRow(results[2]);
-      const inserted = triggerValues ? singleScheduleRow(results[3]) : undefined;
+      const inserted = triggerValues
+        ? singleScheduleRow(results[3])
+        : undefined;
       if (row) requireScheduleFields(row, { id: scheduleId });
       if (row && triggerValues) {
         requireScheduleFields(inserted, { id: triggerId });
@@ -2119,7 +2126,9 @@ export class D1SchedulesStorage extends SchedulesStorage {
   ): Promise<ScheduleTrigger | null> {
     await this.#ensureSchema();
     const row = await this.#db
-      .prepare(`SELECT * FROM ${this.#triggers} WHERE scheduleId = ? AND id = ?`)
+      .prepare(
+        `SELECT * FROM ${this.#triggers} WHERE scheduleId = ? AND id = ?`,
+      )
       .bind(scheduleId, triggerId)
       .first<ScheduleTriggerRow>();
     return row ? rowToTrigger(row) : null;

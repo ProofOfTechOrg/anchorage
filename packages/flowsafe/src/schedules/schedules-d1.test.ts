@@ -30,7 +30,10 @@ import {
   ScheduleMutationConflictError,
   ScheduleMutationOutcomeUnknownError,
 } from './mutation-contract.js';
-import type { FlowsafeSchedule, ScheduleOrigin } from './schedule-extensions.js';
+import type {
+  FlowsafeSchedule,
+  ScheduleOrigin,
+} from './schedule-extensions.js';
 import {
   createScheduleAgentDispatchReceipt,
   D1SchedulesStorage,
@@ -54,7 +57,9 @@ function storeOver(): {
 
 const NOW = Date.parse('2026-07-17T12:00:00.000Z');
 
-function workflowSchedule(overrides: Partial<FlowsafeSchedule> = {}): FlowsafeSchedule {
+function workflowSchedule(
+  overrides: Partial<FlowsafeSchedule> = {},
+): FlowsafeSchedule {
   return {
     id: 'schedule_a',
     target: { type: 'workflow', workflowId: 'wf', inputData: { topic: 'x' } },
@@ -68,7 +73,9 @@ function workflowSchedule(overrides: Partial<FlowsafeSchedule> = {}): FlowsafeSc
   };
 }
 
-function deferredFire(overrides: Partial<ScheduleFireClaim> = {}): ScheduleFireClaim {
+function deferredFire(
+  overrides: Partial<ScheduleFireClaim> = {},
+): ScheduleFireClaim {
   return {
     scheduleId: 'schedule_a',
     expectedNextFireAt: NOW,
@@ -1401,12 +1408,20 @@ describe('schedule storage extensions', () => {
       deletionRequestedAt INTEGER
     )`);
     const legacy = workflowSchedule();
-    sqlite.prepare(`INSERT INTO mastra_schedules (
+    sqlite
+      .prepare(`INSERT INTO mastra_schedules (
       id, target, cron, status, nextFireAt, createdAt, updatedAt, metadata
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      legacy.id, JSON.stringify(legacy.target), legacy.cron, legacy.status,
-      NOW, NOW, NOW, '{}',
-    );
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        legacy.id,
+        JSON.stringify(legacy.target),
+        legacy.cron,
+        legacy.status,
+        NOW,
+        NOW,
+        NOW,
+        '{}',
+      );
     const db = sqliteUnitDatabase(sqlite);
     const first = new D1SchedulesStorage(db);
     const second = new D1SchedulesStorage(db);
@@ -1415,19 +1430,28 @@ describe('schedule storage extensions', () => {
 
     expect(await first.listDueSchedules(NOW)).toEqual([legacy]);
     expect(await second.getSchedule(legacy.id)).toEqual(legacy);
-    await expect(second.updateSchedule(legacy.id, { jitterMs: 250 })).resolves
-      .toMatchObject({ jitterMs: 250 });
+    await expect(
+      second.updateSchedule(legacy.id, { jitterMs: 250 }),
+    ).resolves.toMatchObject({ jitterMs: 250 });
   });
 
   it('round-trips extension state and patches individual fire policies', async () => {
     const { store } = storeOver();
     const catchUp = { maxMissed: 2, windowMs: 60_000 };
     const cron = workflowSchedule({
-      overlapPolicy: 'queue_one', catchUp, jitterMs: 250, admissionRefusals: 2,
-      heldFireAt: NOW - 60_000, nominalFireAt: NOW - 250,
+      overlapPolicy: 'queue_one',
+      catchUp,
+      jitterMs: 250,
+      admissionRefusals: 2,
+      heldFireAt: NOW - 60_000,
+      nominalFireAt: NOW - 250,
     });
     const oneOff = workflowSchedule({
-      id: 'one-off', cron: '', at: NOW, status: 'paused', completedAt: NOW + 500,
+      id: 'one-off',
+      cron: '',
+      at: NOW,
+      status: 'paused',
+      completedAt: NOW + 500,
     });
     await store.createSchedule(cron);
     await store.createSchedule(oneOff);
@@ -1435,11 +1459,15 @@ describe('schedule storage extensions', () => {
     expect(await store.getSchedule(oneOff.id)).toEqual(oneOff);
     expect(await store.getSchedule(cron.id)).toEqual(cron);
     const updated = await store.updateSchedule(cron.id, {
-      overlapPolicy: 'skip', jitterMs: null,
+      overlapPolicy: 'skip',
+      jitterMs: null,
     });
     expect(updated).toMatchObject({
-      overlapPolicy: 'skip', catchUp, heldFireAt: NOW - 60_000,
-      nominalFireAt: NOW - 250, admissionRefusals: 2,
+      overlapPolicy: 'skip',
+      catchUp,
+      heldFireAt: NOW - 60_000,
+      nominalFireAt: NOW - 250,
+      admissionRefusals: 2,
     });
     expect(updated).not.toHaveProperty('jitterMs');
   });
@@ -1451,10 +1479,15 @@ describe('schedule storage extensions', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       for (const malformed of [
-        '{', '[]', '{"overlapPolicy":"skip","catchUp":{"maxMissed":11,"windowMs":60000}}',
-        '{"jitterMs":900001}', '{"overlapPolicy":"never"}',
+        '{',
+        '[]',
+        '{"overlapPolicy":"skip","catchUp":{"maxMissed":11,"windowMs":60000}}',
+        '{"jitterMs":900001}',
+        '{"overlapPolicy":"never"}',
       ]) {
-        sqlite.prepare('UPDATE mastra_schedules SET firePolicy = ?').run(malformed);
+        sqlite
+          .prepare('UPDATE mastra_schedules SET firePolicy = ?')
+          .run(malformed);
         expect(await store.getSchedule(schedule.id)).toEqual(schedule);
       }
       expect(warn).toHaveBeenCalledWith('schedule-fire-policy-malformed', {
@@ -1467,20 +1500,31 @@ describe('schedule storage extensions', () => {
 
   it('completes a one-off from its retry time and admits one claim', async () => {
     const { store } = storeOver();
-    await store.createSchedule(workflowSchedule({
-      cron: '', at: NOW - 60_000, admissionRefusals: 2,
-    }));
+    await store.createSchedule(
+      workflowSchedule({
+        cron: '',
+        at: NOW - 60_000,
+        admissionRefusals: 2,
+      }),
+    );
     const claim = deferredFire({ complete: true });
 
-    expect(await Promise.all([
-      store.claimScheduleFire(claim),
-      store.claimScheduleFire(claim),
-    ])).toEqual([true, false]);
+    expect(
+      await Promise.all([
+        store.claimScheduleFire(claim),
+        store.claimScheduleFire(claim),
+      ]),
+    ).toEqual([true, false]);
     expect(await store.getSchedule(claim.scheduleId)).toMatchObject({
-      status: 'paused', at: NOW - 60_000, nextFireAt: NOW - 60_000,
-      completedAt: NOW + 500, lastRunId: 'run_1',
+      status: 'paused',
+      at: NOW - 60_000,
+      nextFireAt: NOW - 60_000,
+      completedAt: NOW + 500,
+      lastRunId: 'run_1',
     });
-    expect(await store.getSchedule(claim.scheduleId)).not.toHaveProperty('admissionRefusals');
+    expect(await store.getSchedule(claim.scheduleId)).not.toHaveProperty(
+      'admissionRefusals',
+    );
     expect(await store.listDueSchedules(NOW + 60_000)).toEqual([]);
 
     await store.recordTrigger({ ...claim.trigger, outcome: 'published' });
@@ -1491,13 +1535,21 @@ describe('schedule storage extensions', () => {
 
   it('keeps a trigger origin across replacements and later schedule metadata edits', async () => {
     const { store } = storeOver();
-    await store.createSchedule(workflowSchedule({ metadata: { tag: 'original' } }));
+    await store.createSchedule(
+      workflowSchedule({ metadata: { tag: 'original' } }),
+    );
     const claim = deferredFire();
     await store.claimScheduleFire({
-      ...claim, trigger: { ...claim.trigger, metadata: { scheduleOrigin: SCHEDULE_ORIGIN } },
+      ...claim,
+      trigger: {
+        ...claim.trigger,
+        metadata: { scheduleOrigin: SCHEDULE_ORIGIN },
+      },
     });
     await store.recordTrigger({
-      ...claim.trigger, outcome: 'published', metadata: { reason: 'published' },
+      ...claim.trigger,
+      outcome: 'published',
+      metadata: { reason: 'published' },
     });
     expect(await store.getTrigger(claim.scheduleId, 'fire_1')).toMatchObject({
       outcome: 'published',
@@ -1506,10 +1558,19 @@ describe('schedule storage extensions', () => {
     await store.recordTrigger({
       ...claim.trigger,
       outcome: 'published',
-      metadata: { scheduleOrigin: { ...SCHEDULE_ORIGIN, metadata: { tag: 'replacement' } } },
+      metadata: {
+        scheduleOrigin: {
+          ...SCHEDULE_ORIGIN,
+          metadata: { tag: 'replacement' },
+        },
+      },
     });
-    await store.updateSchedule(claim.scheduleId, { metadata: { tag: 'updated' } });
-    expect((await store.getTrigger(claim.scheduleId, 'fire_1'))?.metadata).toEqual({
+    await store.updateSchedule(claim.scheduleId, {
+      metadata: { tag: 'updated' },
+    });
+    expect(
+      (await store.getTrigger(claim.scheduleId, 'fire_1'))?.metadata,
+    ).toEqual({
       scheduleOrigin: SCHEDULE_ORIGIN,
     });
   });
@@ -1520,51 +1581,90 @@ describe('schedule storage extensions', () => {
     const claim = deferredFire();
     const { scheduleId } = claim;
     await store.claimScheduleFire({
-      ...claim, trigger: {
-        ...claim.trigger, metadata: { dispatchState: 'prepared', scheduleOrigin: SCHEDULE_ORIGIN },
+      ...claim,
+      trigger: {
+        ...claim.trigger,
+        metadata: {
+          dispatchState: 'prepared',
+          scheduleOrigin: SCHEDULE_ORIGIN,
+        },
       },
     });
 
-    await store.touchDeferredTrigger('fire_1', scheduleId, 'retrying', { reconcileAttempts: 1 });
-    expect(await store.getTrigger(scheduleId, 'fire_1')).toMatchObject({
-      error: 'retrying', metadata: { scheduleOrigin: SCHEDULE_ORIGIN },
+    await store.touchDeferredTrigger('fire_1', scheduleId, 'retrying', {
+      reconcileAttempts: 1,
     });
-    await expect(store.beginAgentScheduleDispatch(scheduleId, 'fire_1', NOW + 1_000))
-      .resolves.toEqual({ state: 'ready' });
+    expect(await store.getTrigger(scheduleId, 'fire_1')).toMatchObject({
+      error: 'retrying',
+      metadata: { scheduleOrigin: SCHEDULE_ORIGIN },
+    });
+    await expect(
+      store.beginAgentScheduleDispatch(scheduleId, 'fire_1', NOW + 1_000),
+    ).resolves.toEqual({ state: 'ready' });
     expect(await store.getTrigger(scheduleId, 'fire_1')).toMatchObject({
       metadata: { dispatchState: 'executing', scheduleOrigin: SCHEDULE_ORIGIN },
     });
-    await expect(store.failDeferredTrigger('fire_1', scheduleId, 'refused', { reason: 'test-refusal' }))
-      .resolves.toBe(true);
+    await expect(
+      store.failDeferredTrigger('fire_1', scheduleId, 'refused', {
+        reason: 'test-refusal',
+      }),
+    ).resolves.toBe(true);
     expect(await store.getTrigger(scheduleId, 'fire_1')).toMatchObject({
-      outcome: 'failed', metadata: { scheduleOrigin: SCHEDULE_ORIGIN },
+      outcome: 'failed',
+      metadata: { scheduleOrigin: SCHEDULE_ORIGIN },
     });
   });
 
   it('prioritizes due rows over held rows and lists each schedule once', async () => {
     const { store } = storeOver();
     for (const schedule of [
-      workflowSchedule({ id: 'held-old', heldFireAt: NOW - 120_000, nextFireAt: NOW + 60_000 }),
-      workflowSchedule({ id: 'held-new', heldFireAt: NOW - 60_000, nextFireAt: NOW + 60_000 }),
+      workflowSchedule({
+        id: 'held-old',
+        heldFireAt: NOW - 120_000,
+        nextFireAt: NOW + 60_000,
+      }),
+      workflowSchedule({
+        id: 'held-new',
+        heldFireAt: NOW - 60_000,
+        nextFireAt: NOW + 60_000,
+      }),
       workflowSchedule({ id: 'due-and-held', heldFireAt: NOW - 60_000 }),
-      workflowSchedule({ id: 'held-paused', heldFireAt: NOW - 60_000, status: 'paused' }),
-    ]) await store.createSchedule(schedule);
+      workflowSchedule({
+        id: 'held-paused',
+        heldFireAt: NOW - 60_000,
+        status: 'paused',
+      }),
+    ])
+      await store.createSchedule(schedule);
 
-    expect((await store.listDueSchedules(NOW, 1)).map(({ id }) => id)).toEqual(['due-and-held']);
-    expect((await store.listDueSchedules(NOW, 2)).map(({ id }) => id)).toEqual(['due-and-held', 'held-old']);
-    expect((await store.listDueSchedules(NOW)).map(({ id }) => id)).toEqual(['due-and-held', 'held-old', 'held-new']);
+    expect((await store.listDueSchedules(NOW, 1)).map(({ id }) => id)).toEqual([
+      'due-and-held',
+    ]);
+    expect((await store.listDueSchedules(NOW, 2)).map(({ id }) => id)).toEqual([
+      'due-and-held',
+      'held-old',
+    ]);
+    expect((await store.listDueSchedules(NOW)).map(({ id }) => id)).toEqual([
+      'due-and-held',
+      'held-old',
+      'held-new',
+    ]);
   });
 
   it('holds one fire without a trigger and claims the held time without advancing the due time', async () => {
     const { store } = storeOver();
     await store.createSchedule(workflowSchedule({ admissionRefusals: 2 }));
     const hold = {
-      scheduleId: 'schedule_a', expectedNextFireAt: NOW, heldFireAt: NOW,
-      newNextFireAt: NOW + 60_250, nominalFireAt: NOW + 60_000,
+      scheduleId: 'schedule_a',
+      expectedNextFireAt: NOW,
+      heldFireAt: NOW,
+      newNextFireAt: NOW + 60_250,
+      nominalFireAt: NOW + 60_000,
     };
     await expect(store.holdScheduleFire(hold)).resolves.toBe(true);
-    await expect(store.holdScheduleFire({ ...hold, expectedNextFireAt: NOW + 60_250 }))
-      .resolves.toBe(false);
+    await expect(
+      store.holdScheduleFire({ ...hold, expectedNextFireAt: NOW + 60_250 }),
+    ).resolves.toBe(false);
     expect(await store.listTriggers('schedule_a')).toEqual([]);
 
     const claim = deferredFire({ held: true, newNextFireAt: NOW + 120_000 });
@@ -1574,7 +1674,9 @@ describe('schedule storage extensions', () => {
     expect(schedule).not.toHaveProperty('heldFireAt');
     expect(schedule).not.toHaveProperty('admissionRefusals');
     expect(schedule).toMatchObject({
-      nextFireAt: NOW + 60_250, nominalFireAt: NOW + 60_000, lastRunId: 'run_1',
+      nextFireAt: NOW + 60_250,
+      nominalFireAt: NOW + 60_000,
+      lastRunId: 'run_1',
     });
     expect(await store.listTriggers('schedule_a')).toMatchObject([
       { id: 'fire_1', outcome: 'deferred', scheduledFireAt: NOW },
@@ -1585,14 +1687,18 @@ describe('schedule storage extensions', () => {
     const { store } = storeOver();
     await store.createSchedule(workflowSchedule());
     const skip: ScheduleFireSkip = {
-      scheduleId: 'schedule_a', expectedNextFireAt: NOW, newNextFireAt: NOW + 10_000,
+      scheduleId: 'schedule_a',
+      expectedNextFireAt: NOW,
+      newNextFireAt: NOW + 10_000,
       admissionRefusals: 1,
       trigger: { ...deferredFire().trigger, outcome: 'skipped', runId: null },
     };
     await expect(store.skipScheduleFire(skip)).resolves.toBe(true);
     await expect(store.skipScheduleFire(skip)).resolves.toBe(false);
     expect(await store.getSchedule('schedule_a')).toMatchObject({
-      status: 'active', nextFireAt: NOW + 10_000, admissionRefusals: 1,
+      status: 'active',
+      nextFireAt: NOW + 10_000,
+      admissionRefusals: 1,
     });
     expect(await store.listTriggers('schedule_a')).toMatchObject([
       { id: 'fire_1', outcome: 'skipped', runId: null },
@@ -1602,23 +1708,31 @@ describe('schedule storage extensions', () => {
   it('retires a refused one-off in the same write as its skipped trigger', async () => {
     const { store } = storeOver();
     await store.createSchedule(workflowSchedule({ cron: '', at: NOW }));
-    const trigger = { ...deferredFire().trigger, outcome: 'skipped' as const, runId: null };
+    const trigger = {
+      ...deferredFire().trigger,
+      outcome: 'skipped' as const,
+      runId: null,
+    };
 
-    await expect(store.skipScheduleFire({
-      scheduleId: 'schedule_a',
-      expectedNextFireAt: NOW,
-      newNextFireAt: NOW,
-      status: 'paused',
-      completedAt: NOW + 500,
-      admissionRefusals: 0,
-      trigger,
-    })).resolves.toBe(true);
+    await expect(
+      store.skipScheduleFire({
+        scheduleId: 'schedule_a',
+        expectedNextFireAt: NOW,
+        newNextFireAt: NOW,
+        status: 'paused',
+        completedAt: NOW + 500,
+        admissionRefusals: 0,
+        trigger,
+      }),
+    ).resolves.toBe(true);
 
     expect(await store.getSchedule('schedule_a')).toMatchObject({
-      status: 'paused', completedAt: NOW + 500,
+      status: 'paused',
+      completedAt: NOW + 500,
     });
     expect(await store.getTrigger('schedule_a', 'fire_1')).toMatchObject({
-      outcome: 'skipped', runId: null,
+      outcome: 'skipped',
+      runId: null,
     });
   });
 
@@ -1626,16 +1740,22 @@ describe('schedule storage extensions', () => {
     const { store } = storeOver();
     const schedule = workflowSchedule();
     await store.createSchedule(schedule);
-    const trigger = { ...deferredFire().trigger, outcome: 'skipped' as const, runId: null };
+    const trigger = {
+      ...deferredFire().trigger,
+      outcome: 'skipped' as const,
+      runId: null,
+    };
     await store.recordTrigger({ ...trigger, outcome: 'failed' });
 
-    await expect(store.skipScheduleFire({
-      scheduleId: schedule.id,
-      expectedNextFireAt: NOW,
-      newNextFireAt: NOW + 60_000,
-      admissionRefusals: 1,
-      trigger,
-    })).rejects.toBeInstanceOf(ScheduleMutationOutcomeUnknownError);
+    await expect(
+      store.skipScheduleFire({
+        scheduleId: schedule.id,
+        expectedNextFireAt: NOW,
+        newNextFireAt: NOW + 60_000,
+        admissionRefusals: 1,
+        trigger,
+      }),
+    ).rejects.toBeInstanceOf(ScheduleMutationOutcomeUnknownError);
 
     expect(await store.listDueSchedules(NOW)).toEqual([schedule]);
     expect(await store.getTrigger(schedule.id, 'fire_1')).toMatchObject({
@@ -1644,15 +1764,31 @@ describe('schedule storage extensions', () => {
   });
 
   it.each([
-    ['hold', (store: D1SchedulesStorage) => store.holdScheduleFire({
-      scheduleId: 'schedule_a', expectedNextFireAt: NOW,
-      newNextFireAt: NOW + 60_000, heldFireAt: NOW,
-    })],
-    ['skip', (store: D1SchedulesStorage) => store.skipScheduleFire({
-      scheduleId: 'schedule_a', expectedNextFireAt: NOW,
-      newNextFireAt: NOW + 60_000, admissionRefusals: 1,
-      trigger: { ...deferredFire().trigger, outcome: 'skipped', runId: null },
-    })],
+    [
+      'hold',
+      (store: D1SchedulesStorage) =>
+        store.holdScheduleFire({
+          scheduleId: 'schedule_a',
+          expectedNextFireAt: NOW,
+          newNextFireAt: NOW + 60_000,
+          heldFireAt: NOW,
+        }),
+    ],
+    [
+      'skip',
+      (store: D1SchedulesStorage) =>
+        store.skipScheduleFire({
+          scheduleId: 'schedule_a',
+          expectedNextFireAt: NOW,
+          newNextFireAt: NOW + 60_000,
+          admissionRefusals: 1,
+          trigger: {
+            ...deferredFire().trigger,
+            outcome: 'skipped',
+            runId: null,
+          },
+        }),
+    ],
   ] as const)('fences a %s when the deployment starts draining before the batch', async (_operation, mutate) => {
     const fixture = await mutationFixture();
     const before = rawScheduleState(fixture);
@@ -1660,26 +1796,40 @@ describe('schedule storage extensions', () => {
       await moveFence(fixture.fence, 'draining');
     };
 
-    await expect(mutate(fixture.store)).rejects.toBeInstanceOf(ExecutionFencedError);
+    await expect(mutate(fixture.store)).rejects.toBeInstanceOf(
+      ExecutionFencedError,
+    );
     expect(rawScheduleState(fixture)).toEqual(before);
   });
 
   it('skips the expected held time while keeping its successor armed', async () => {
     const { store } = storeOver();
-    await store.createSchedule(workflowSchedule({
-      heldFireAt: NOW, nextFireAt: NOW + 60_000, nominalFireAt: NOW + 60_000,
-    }));
+    await store.createSchedule(
+      workflowSchedule({
+        heldFireAt: NOW,
+        nextFireAt: NOW + 60_000,
+        nominalFireAt: NOW + 60_000,
+      }),
+    );
     const skip: ScheduleFireSkip = {
-      scheduleId: 'schedule_a', expectedNextFireAt: NOW + 60_000, expectedHeldFireAt: NOW,
-      newNextFireAt: NOW + 120_000, status: 'paused', admissionRefusals: 0,
+      scheduleId: 'schedule_a',
+      expectedNextFireAt: NOW + 60_000,
+      expectedHeldFireAt: NOW,
+      newNextFireAt: NOW + 120_000,
+      status: 'paused',
+      admissionRefusals: 0,
       trigger: { ...deferredFire().trigger, outcome: 'skipped', runId: null },
     };
-    await expect(store.skipScheduleFire({ ...skip, expectedHeldFireAt: NOW - 1 })).resolves.toBe(false);
+    await expect(
+      store.skipScheduleFire({ ...skip, expectedHeldFireAt: NOW - 1 }),
+    ).resolves.toBe(false);
     await expect(store.skipScheduleFire(skip)).resolves.toBe(true);
     const schedule = await store.getSchedule('schedule_a');
     expect(schedule).not.toHaveProperty('heldFireAt');
     expect(schedule).toMatchObject({
-      status: 'paused', nextFireAt: NOW + 60_000, nominalFireAt: NOW + 60_000,
+      status: 'paused',
+      nextFireAt: NOW + 60_000,
+      nominalFireAt: NOW + 60_000,
     });
     expect(await store.listTriggers('schedule_a')).toMatchObject([
       { id: 'fire_1', outcome: 'skipped', scheduledFireAt: NOW },
@@ -1688,16 +1838,23 @@ describe('schedule storage extensions', () => {
 
   it.each([
     ['pause', (store: D1SchedulesStorage) => store.pauseSchedule('schedule_a')],
-    ['timing update', (store: D1SchedulesStorage) => store.updateSchedule(
-      'schedule_a', { cron: '*/5 * * * *', nextFireAt: NOW + 300_000 },
-    )],
+    [
+      'timing update',
+      (store: D1SchedulesStorage) =>
+        store.updateSchedule('schedule_a', {
+          cron: '*/5 * * * *',
+          nextFireAt: NOW + 300_000,
+        }),
+    ],
   ] as const)('clears a held fire on %s', async (_operation, mutate) => {
     const { store } = storeOver();
     await store.createSchedule(workflowSchedule({ heldFireAt: NOW - 60_000 }));
 
     await mutate(store);
 
-    expect(await store.getSchedule('schedule_a')).not.toHaveProperty('heldFireAt');
+    expect(await store.getSchedule('schedule_a')).not.toHaveProperty(
+      'heldFireAt',
+    );
   });
 
   it('finds the latest dispatch across deferred and published outcomes', async () => {
@@ -1705,15 +1862,40 @@ describe('schedule storage extensions', () => {
     await store.createSchedule(workflowSchedule());
     await store.createSchedule(workflowSchedule({ id: 'other' }));
     const trigger = deferredFire().trigger;
-    await store.recordTrigger({ ...trigger, id: 'published', outcome: 'published' });
-    await store.recordTrigger({ ...trigger, id: 'deferred', actualFireAt: NOW + 1_000 });
-    await store.recordTrigger({ ...trigger, id: 'skipped', outcome: 'skipped', actualFireAt: NOW + 2_000 });
-    await store.recordTrigger({ ...trigger, id: 'other-dispatch', scheduleId: 'other' });
+    await store.recordTrigger({
+      ...trigger,
+      id: 'published',
+      outcome: 'published',
+    });
+    await store.recordTrigger({
+      ...trigger,
+      id: 'deferred',
+      actualFireAt: NOW + 1_000,
+    });
+    await store.recordTrigger({
+      ...trigger,
+      id: 'skipped',
+      outcome: 'skipped',
+      actualFireAt: NOW + 2_000,
+    });
+    await store.recordTrigger({
+      ...trigger,
+      id: 'other-dispatch',
+      scheduleId: 'other',
+    });
 
-    expect(await store.latestDispatchedTrigger('schedule_a')).toMatchObject({ id: 'deferred' });
+    expect(await store.latestDispatchedTrigger('schedule_a')).toMatchObject({
+      id: 'deferred',
+    });
     expect(await store.getTrigger('other', 'published')).toBeNull();
-    await store.recordTrigger({ ...trigger, id: 'deferred', outcome: 'failed' });
-    expect(await store.latestDispatchedTrigger('schedule_a')).toMatchObject({ id: 'published' });
+    await store.recordTrigger({
+      ...trigger,
+      id: 'deferred',
+      outcome: 'failed',
+    });
+    expect(await store.latestDispatchedTrigger('schedule_a')).toMatchObject({
+      id: 'published',
+    });
   });
 });
 
