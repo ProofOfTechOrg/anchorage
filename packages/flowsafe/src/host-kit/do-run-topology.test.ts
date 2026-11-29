@@ -758,6 +758,7 @@ describe('protected replay workflow transport', () => {
       key: 'key-1',
       state: 'started' as const,
       binding: { kind: 'unbound' as const },
+      abandoned: false,
       owner: { kind: 'human' as const, id: 'actor-1' },
       targetKind: 'workflow' as const,
       targetId: 'workflow-1',

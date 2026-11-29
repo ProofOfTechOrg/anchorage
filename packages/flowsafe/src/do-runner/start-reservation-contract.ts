@@ -128,6 +128,7 @@ export function captureReservation(
   });
   if (
     record(binding).kind !== 'unbound' ||
+    !isStartReservationState(state) ||
     (expectedState === 'nonterminal'
       ? state !== 'reserved' && state !== 'started'
       : state !== expectedState) ||
