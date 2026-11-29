@@ -13,3 +13,7 @@ export {
   SUSPENSION_TIMEOUT_RESUME_KEY,
   SUSPENSION_TIMER_PAYLOAD_KEY,
 } from './suspension-deadline.js';
+export {
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
+  SUSPENSION_QUESTION_PAYLOAD_KEY,
+} from './suspension-kinds.js';

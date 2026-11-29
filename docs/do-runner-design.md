@@ -438,6 +438,12 @@ Branch on `isSuspensionTimeoutResumeData()` rather than the literal key. A step 
 
 A step that sets `flowsafe.timer` (`SUSPENSION_TIMER_PAYLOAD_KEY`) to `true` beside an armable deadline waits as a timer: the run object resumes it when the deadline expires, and the approval bridges file no approval for it. A run that outlasts one invocation waits this way between steps.
 
+`RunSummary.suspensionKinds` maps dot-joined step paths to the kinds of suspension the run object handles. If you maintain your own approval bridge, skip the paths in this map and continue to skip `suspensionTimers` for compatibility with older runners.
+
+- `timer` for an armed timer, also listed in `suspensionTimers`
+- `question` for a step waiting for an answer, marked by `flowsafe.question`
+- `children` for a step waiting for child runs, marked by `flowsafe.awaitChildren`
+
 The run object decides which steps are timers, from the payload's marker and its own wake state, because only it arms and abandons their wakes. Its start, recovered start, resume, status, dispatch-status and protected-replay responses list a step in `RunSummary.suspensionTimers` when:
 
 - the current summary derives an armable deadline for the step, under the same acceptance rules as arming;
@@ -445,11 +451,11 @@ The run object decides which steps are timers, from the payload's marker and its
 - the object's record holds no abandoned entry for this suspension;
 - the object has an alarm scheduled.
 
-The list is derived rather than read from the record, so a status read that runs outside the operation lock, between a leg persisting its suspension and the record write, still lists the timer. Any scheduled alarm counts, because every wake runs the deadline duty. A listed step is one the object holds a wake for, not a promise that its timeout resume succeeds: a resume that keeps failing is abandoned, and the step leaves the list. A read failure lists nothing. `queueApprovalForSuspension` skips a listed step, and `reconcileApprovalsForSummary` supersedes a timer step's stale open records and files nothing in their place, and leaves a step alone when it already has an approval bound to a later suspension than the summary, one with a greater `resumeCount`. WebSocket frames carry no list: no approval bridge reads them.
+The list is derived rather than read from the record, so a status read that runs outside the operation lock, between a leg persisting its suspension and the record write, still lists the timer. Any scheduled alarm counts, because every wake runs the deadline duty. A listed step is one the object holds a wake for, not a promise that its timeout resume succeeds: a resume that keeps failing is abandoned, and the step leaves the list. A read failure omits timer entries. `reconcileApprovalsForSummary` supersedes stale open records for run-object-owned suspensions and files no replacements. It leaves an approval with a greater `resumeCount` than the summary in place. The run object supplies both fields on HTTP responses used for approvals.
 
-Every other case files an ordinary approval, which a decision resumes with `{ approved, comment?, decidedBy? }`: an abandoned timer, a refused deadline, a lost alarm, a runner that fills no list, and a Worker or run object that does not fill or read it. A timer step must therefore accept a decision as well as the timeout envelope, and re-check its wait condition on every resume. The run object files the approval for an abandoned timer, and for the gate a run reaches after a timer, itself: see [approvals the run object files](#approvals-the-run-object-files).
+An unlisted timer falls back to an ordinary approval, which a decision resumes with `{ approved, comment?, decidedBy? }`. This can happen when the run object abandons the timer, refuses its deadline, loses its alarm, or runs with a version of the Worker or run object that does not handle timer summaries. A timer step must therefore accept a decision as well as the timeout envelope, and re-check its wait condition on every resume. The run object files the approval for an abandoned timer, and for the gate a run reaches after a timer, itself: see [approvals the run object files](#approvals-the-run-object-files).
 
-The marker is read from the step's own suspend payload. A step that spreads untrusted data into that payload lets the data make a gate wait without an approval until the deadline, and with `foreach` `concurrency` above 1 the first suspended iteration's payload applies to the batch.
+Set reserved suspend payload keys in trusted workflow code. Spreading untrusted data into the payload can let a step bypass approval. With `foreach` `concurrency` above 1, the first suspended iteration's payload applies to the batch.
 
 ### Approvals the run object files
 

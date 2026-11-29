@@ -688,6 +688,26 @@ describe('queueApprovalForSuspension', () => {
     const open = await store.list({ status: 'pending' });
     expect(open.map(({ stepPath }) => stepPath).sort()).toEqual(filed);
   });
+
+  it('files only the approval gate alongside run-object-owned suspensions', async () => {
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const summary: RunSummary = {
+      runId: 'run-1',
+      status: 'suspended',
+      suspended: [['ask'], ['parallel', 'collect'], ['sleep'], ['gate']],
+      suspensionKinds: {
+        ask: 'question',
+        'parallel.collect': 'children',
+        sleep: 'timer',
+      },
+    };
+
+    await queueApprovalForSuspension(service, 'wf', summary, 'starter', SYSTEM);
+
+    const open = await store.list({ status: 'pending' });
+    expect(open.map(({ stepPath }) => stepPath)).toEqual([['gate']]);
+  });
 });
 
 describe('resumeRunWithRequeue', () => {
@@ -1395,27 +1415,38 @@ describe('reconcileApprovalsForSummary', () => {
     });
   });
 
-  it("supersedes a timer step's stale OPEN record and files nothing in its place", async () => {
-    // #given — gate1 was an approval gate, and now waits as a timer
+  it.each([
+    { label: 'legacy timer', fields: { suspensionTimers: ['gate1'] } },
+    {
+      label: 'question',
+      fields: { suspensionKinds: { gate1: 'question' as const } },
+    },
+    {
+      label: 'children',
+      fields: { suspensionKinds: { gate1: 'children' as const } },
+    },
+  ])('supersedes a stale open approval when the same step changes to $label', async ({
+    fields,
+  }) => {
     const store = new InMemoryApprovalStore();
     const service = new ApprovalService({ store, executionFence: 'none' });
     const [stale] = await queueApprovalForSuspension(
       service,
-      'product-launch',
-      suspendedSummary('acme_run-timer', 'gate1', [], 8000),
+      'wf',
+      suspendedSummary('run-1', 'gate1', [], 8000),
       'starter',
       SYSTEM,
     );
-    const timer: RunSummary = {
-      ...suspendedSummary('acme_run-timer', 'gate1', [], 9000, 1),
-      suspensionTimers: ['gate1'],
+    const summary: RunSummary = {
+      ...suspendedSummary('run-1', 'gate1', [], 9000, 1),
+      ...fields,
     };
 
     // #when
     const filed = await reconcileApprovalsForSummary(
       service,
-      'product-launch',
-      timer,
+      'wf',
+      summary,
       SYSTEM,
     );
 

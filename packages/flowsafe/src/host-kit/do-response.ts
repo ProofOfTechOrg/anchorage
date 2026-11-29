@@ -24,6 +24,7 @@ import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-jo
 import { isRunTerminalErrorCode } from '../do-runner/run-lifecycle.js';
 import { isRunStatus } from '../do-runner/run-terminal-state.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
+import { isSuspensionKind } from '../do-runner/suspension-kinds.js';
 import {
   internalErrorMessage,
   internalErrorResponse,
@@ -244,6 +245,7 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     'suspendedAt',
     'resumedAt',
     'resumeCount',
+    'suspensionKinds',
     'suspensionTimers',
     'createdAt',
     'updatedAt',
@@ -289,6 +291,11 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
       summary.suspensionTimers.some((step) => typeof step !== 'string'))
   )
     invalid();
+  if (summary.suspensionKinds !== undefined) {
+    const map = persistedStartRecord(summary.suspensionKinds);
+    if (!Object.values(map).every(isSuspensionKind)) invalid();
+    summary.suspensionKinds = { ...map };
+  }
   for (const key of ['suspendedAt', 'resumedAt', 'resumeCount']) {
     if (summary[key] === undefined) continue;
     const map = persistedStartRecord(summary[key]);

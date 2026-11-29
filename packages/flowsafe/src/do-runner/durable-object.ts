@@ -116,6 +116,7 @@ import {
   suspensionTimerSteps,
   tombstoned,
 } from './suspension-deadline.js';
+import { suspensionKindsOf } from './suspension-kinds.js';
 
 export interface DurableObjectRunOwner {
   readonly kind: ExecutionPrincipalKind;
@@ -160,9 +161,8 @@ export interface DurableObjectRunLifecycleHooks {
    * "Approvals the run object files"). Called under the object's operation
    * lock with an authoritative summary: from its alarm, and from the resume
    * route when the runtime refuses a resume because its step moved to
-   * another suspension. Steps listed in
-   * `summary.suspensionTimers` are timers the object resumes itself and must
-   * get no approval; `reconcileApprovalsForSummary` skips them.
+   * another suspension. Skip steps identified by `summary.suspensionKinds`
+   * or `summary.suspensionTimers` when filing approvals.
    *
    * After a suspension-deadline resume it is called whatever the run did next,
    * so `summary` need not be suspended, and `ended` names the suspension that
@@ -1400,40 +1400,41 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   }
 
   /**
-   * The summary with its timer steps listed, so approval bridges file nothing
-   * for a step this object will resume itself. It never throws and never
-   * deletes: the lifecycle change behind the response has already persisted,
-   * and the status and replay routes run outside the operation lock. Without a
-   * scheduled wake nothing would resume a timer, so a step this read cannot
-   * vouch for is left out and gets an approval a person can resume.
+   * Without a scheduled wake nothing resumes a timer, so a timer this read
+   * cannot vouch for gets an approval a person can resume.
    */
   async #withSuspensionTimers(
     workflowId: string,
     summary: RunSummary,
   ): Promise<RunSummary> {
+    let timers: string[] = [];
     try {
       // Most suspensions ask for no timer; they pay no storage read.
-      if (suspensionTimerSteps(summary, undefined).length === 0) return summary;
-      const storage = this.state?.storage;
-      if (!storage?.getAlarm || (await storage.getAlarm()) === null)
-        return summary;
-      const steps = suspensionTimerSteps(
-        summary,
-        ownSuspensionDeadlines(
-          parseSuspensionDeadlineRecord(
-            await storage.get<unknown>(SUSPENSION_DEADLINE_STORAGE_KEY),
-          ),
-          workflowId,
-          summary.runId,
-        ),
-      );
-      return steps.length === 0
-        ? summary
-        : { ...summary, suspensionTimers: steps };
+      if (suspensionTimerSteps(summary, undefined).length > 0) {
+        const storage = this.state?.storage;
+        if (storage?.getAlarm && (await storage.getAlarm()) !== null) {
+          timers = suspensionTimerSteps(
+            summary,
+            ownSuspensionDeadlines(
+              parseSuspensionDeadlineRecord(
+                await storage.get<unknown>(SUSPENSION_DEADLINE_STORAGE_KEY),
+              ),
+              workflowId,
+              summary.runId,
+            ),
+          );
+        }
+      }
     } catch (error) {
       console.error('suspension timer read failed', error);
-      return summary;
     }
+    const suspensionKinds = suspensionKindsOf(summary, timers);
+    if (suspensionKinds === undefined) return summary;
+    return {
+      ...summary,
+      ...(timers.length > 0 ? { suspensionTimers: timers } : {}),
+      suspensionKinds,
+    };
   }
 
   /**
