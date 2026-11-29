@@ -47,6 +47,13 @@ export {
   createClaudeCodeConnector,
   createCodexConnector,
 } from './agent-cli/index.js';
+export type { AgentDecisionCode } from './agent-decision.js';
+export {
+  AGENT_DECISION_MESSAGES,
+  AGENT_DECISIONS,
+  agentDecisionRetryable,
+  isAgentDecisionCode,
+} from './agent-decision.js';
 export type {
   AgentAuditContext,
   AuditDurabilityHealth,

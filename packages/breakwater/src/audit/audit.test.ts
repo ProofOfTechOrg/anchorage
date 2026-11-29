@@ -2,6 +2,8 @@
 import { RequestContext } from '@mastra/core/request-context';
 import { describe, expect, it, vi } from 'vitest';
 
+import { createContentPolicyGate } from '../policy-engine/index.js';
+import { authorizeActor } from '../rbac/authorize.js';
 import type {
   AuditEvent,
   AuditLoggerOptions,
@@ -194,6 +196,48 @@ describe('AuditLogger', () => {
       }),
     ]);
     expect(audit.events()).toEqual(exported);
+  });
+
+  it('exports agent decision codes without copying input or opaque failure text', async () => {
+    const exported: AuditEvent[] = [];
+    const audit = new AuditLogger({
+      sink: (event) => {
+        exported.push(event);
+      },
+    });
+    const gate = createContentPolicyGate({
+      audit,
+      policies: [
+        {
+          name: 'content-check',
+          evaluate: ({ text }) => ({ allowed: false, reason: text }),
+        },
+      ],
+    });
+
+    expect(() =>
+      authorizeActor({
+        allowedRoles: ['operator'],
+        allowedPrincipalKinds: ['human'],
+        audit,
+        resource: 'agent:example',
+        resolveActor: () => {
+          throw new Error('private lookup payload');
+        },
+        deny: (reason) => {
+          throw new Error(reason);
+        },
+      }),
+    ).toThrow(/^RBAC_ACTOR_LOOKUP_FAILED:/);
+    await gate({ text: 'private policy input' });
+
+    expect(exported).toMatchObject([
+      { decisionCode: 'RBAC_ACTOR_LOOKUP_FAILED' },
+      { decisionCode: 'POLICY_CONTENT_DENIED' },
+    ]);
+    const serialized = JSON.stringify(exported);
+    expect(serialized).not.toContain('private lookup payload');
+    expect(serialized).not.toContain('private policy input');
   });
 
   it('caps the buffer at maxBuffered, dropping oldest first', () => {
