@@ -8,10 +8,7 @@ import {
 } from '../../test-support/deployment-identity.js';
 import { durableKeyValueStorageFixture } from '../../test-support/durable-key-value-storage.js';
 import type { ExecutionPrincipal } from '../approval-api/principal.js';
-import {
-  D1ResourceOwnershipStore,
-  type ResourceOwnershipDatabase,
-} from '../approval-api/resource-ownership.js';
+import { D1ResourceOwnershipStore } from '../approval-api/resource-ownership.js';
 import type { AnswerSchema } from '../approval-api/types.js';
 import { createDoRunTopology } from '../host-kit/do-run-topology.js';
 import { DurableObjectRunner } from './durable-object.js';
@@ -91,7 +88,10 @@ async function fixture({ reask = false } = {}) {
       return runtime;
     }
     protected runOwnership() {
-      return new D1ResourceOwnershipStore(db as ResourceOwnershipDatabase);
+      return new D1ResourceOwnershipStore({
+        prepare: (query) => db.prepare(query),
+        batch: db.batch,
+      });
     }
   })(durableKeyValueStorageFixture().state, {
     DB: db,
