@@ -26,6 +26,7 @@ import {
   isPauseReason,
   isRunTerminalErrorCode,
 } from '../do-runner/run-lifecycle.js';
+import { isRunRequester } from '../do-runner/run-requester.js';
 import { isRunStatus } from '../do-runner/run-terminal-state.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
 import { isSuspensionKind } from '../do-runner/suspension-kinds.js';
@@ -230,6 +231,7 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     'status',
     'requestedBy',
     'requestedByKind',
+    'runRequester',
     'result',
     'error',
     'errorEnvelope',
@@ -265,6 +267,12 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
       !isExecutionPrincipalKind(summary.requestedByKind))
   )
     invalid();
+  if (summary.runRequester !== undefined) {
+    const { id, kind } = persistedStartRecord(summary.runRequester);
+    const runRequester = { id, kind };
+    if (!isRunRequester(runRequester)) invalid();
+    summary.runRequester = runRequester;
+  }
   for (const key of ['error', 'createdAt', 'updatedAt']) {
     if (summary[key] !== undefined && typeof summary[key] !== 'string')
       invalid();

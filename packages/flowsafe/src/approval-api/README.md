@@ -120,11 +120,12 @@ never resumes a run.
   logged: on the reader's `route-internal-error` line for an answer read from
   a run or thread object, and on the `approvals.resume` line and in the
   `approval.resume` audit event for a failure in process.
-- **Enforce separation of duties by default**: `decide()` rejects the
-  requester and a reviewer who approved an earlier sequential gate in the same
-  run. Parallel gates filed before either decision do not trigger the
-  cross-gate bar. `allowSelfDecision` may exempt every decider or named roles
-  from both checks, and permitted requester self-decisions are audited.
+- **Enforce separation of duties by default.** `decide()` refuses the human
+  requester and the human principal named in `onBehalfOf`. It also refuses a
+  reviewer who approved or rejected an earlier gate of the same run at or
+  before the current gate's creation. The check skips rejections marked as
+  superseded. `allowSelfDecision` can exempt all deciders or named roles.
+  The service audits permitted requester and `onBehalfOf` self-decisions.
 - **Test D1 behavior against SQLite and Workers**: The unit suite runs the D1
   SQL against `node:sqlite`. The Workerd spike verifies suspend, persistence,
   restart, decision, and grant-derived resume on the Workers runtime.
@@ -167,8 +168,8 @@ never resumes a run.
   `createApprovalRouter({ allowCreate: false })`. When a host enables it, the
   route returns 400 for any body containing a server-only field
   (`connectors`, `grantScope`, `toolCallId`, `stepPath`, `suspendedAt`,
-  `resumedAt`, `resumeCount`, `runScoped`, `requestedBy`, `requestedByKind`, or
-  `resumeTarget`), for a `summary` that is not a string, and for a `payload`
+  `resumedAt`, `resumeCount`, `runScoped`, `requestedBy`, `requestedByKind`,
+  `onBehalfOf`, or `resumeTarget`), for a non-string `summary`, and for a `payload`
   nested more than 256 levels deep. It requires write access to the named run
   and forces `requestedBy` to the authenticated actor. A record without
   `stepPath`, explicit `runScoped: true`, or a server-authored `resumeTarget`

@@ -10,6 +10,7 @@ import {
 import { EXECUTION_PRINCIPAL_HEADER } from '../do-runner/execution-principal-header.js';
 import { mintThreadId, resourceIdFromKey } from '../do-runner/memory-id.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import { RUN_REQUESTER_HEADER } from '../do-runner/run-requester.js';
 import {
   type ApprovalActor,
   type ApprovalRole,
@@ -312,6 +313,7 @@ export function createActorResolver(
     if (
       request.headers.has(MUTATION_EPOCH_HEADER) ||
       request.headers.has(EXECUTION_PRINCIPAL_HEADER) ||
+      request.headers.has(RUN_REQUESTER_HEADER) ||
       request.headers.has(DEPLOYMENT_IDENTITY_HEADER) ||
       request.headers.has('x-flowsafe-actor') ||
       request.headers.has('x-flowsafe-role') ||

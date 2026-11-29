@@ -4126,6 +4126,66 @@ describe('RunnerRuntime', () => {
     });
   });
 
+  it('keeps the run requester across resume while updating leg attribution', async () => {
+    const storage = new InMemoryStore();
+    const { runtime } = buildRuntime(storage);
+    const runRequester = { id: 'human-1', kind: 'human' } as const;
+    const runId = 'run-requester-provenance';
+
+    await expect(
+      runtime.start('demo-approval', {
+        runId,
+        inputData: { topic: 'launch' },
+        requestedBy: 'operator-1',
+        requestedByKind: 'human',
+        startIdentity: {
+          owner: { id: 'operator-1', kind: 'human' },
+          target: { id: 'demo-approval', kind: 'workflow' },
+        },
+        runRequester,
+      }),
+    ).resolves.toMatchObject({
+      status: 'suspended',
+      requestedBy: 'operator-1',
+      requestedByKind: 'human',
+      runRequester,
+    });
+
+    const { runtime: resumedRuntime } = buildRuntime(storage);
+    await expect(
+      resumedRuntime.resume('demo-approval', runId, {
+        step: 'approval',
+        resumeData: { approvedBy: 'reviewer-1' },
+        requestedBy: 'reviewer-1',
+        requestedByKind: 'human',
+      }),
+    ).resolves.toMatchObject({
+      status: 'success',
+      requestedBy: 'reviewer-1',
+      requestedByKind: 'human',
+      runRequester,
+    });
+    await expect(
+      resumedRuntime.status('demo-approval', runId),
+    ).resolves.toMatchObject({
+      requestedBy: 'reviewer-1',
+      runRequester,
+    });
+  });
+
+  it('refuses an invalid run requester before executing a step', async () => {
+    const { runtime, counters } = buildRuntime(new InMemoryStore());
+
+    await expect(
+      runtime.start('echo', {
+        runId: 'invalid-run-requester',
+        inputData: { value: 'x' },
+        runRequester: { id: 'human-1', kind: 'system' } as never,
+      }),
+    ).rejects.toBeInstanceOf(InvalidRunRequestError);
+    expect(counters.echoRuns).toBe(0);
+  });
+
   it('rejects a numeric recovery token without RegExp coercion', async () => {
     const { runtime } = buildRuntime(new InMemoryStore());
 
@@ -8542,6 +8602,36 @@ describe('Runtime final fence structural admission', () => {
         f.sql.prepare('SELECT * FROM flowsafe_execution_fence').all(),
     };
   }
+
+  it('stores the run requester in the initial D1 snapshot before engine entry', async () => {
+    const f = await runtimeActivationFixture();
+    const runRequester = { id: 'human-1', kind: 'human' } as const;
+    try {
+      assert(f.capability);
+      const admit = f.capability.withInitialAdmission;
+      let initial: Awaited<ReturnType<typeof f.row>> | undefined;
+      f.capability.withInitialAdmission = async (input, create) => {
+        const result = await admit(input, create);
+        initial = await f.row();
+        return result;
+      };
+
+      await f.runtime.start(f.workflow.id, { ...f.options(), runRequester });
+
+      expect(initial).toMatchObject({
+        status: 'pending',
+        requestContext: {
+          'flowsafe.runProvenance': {
+            requestedBy: 'owner',
+            requestedByKind: 'human',
+            runRequester,
+          },
+        },
+      });
+    } finally {
+      f.close();
+    }
+  });
 
   it.each([
     [

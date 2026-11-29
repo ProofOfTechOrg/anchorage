@@ -84,9 +84,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     status TEXT NOT NULL,
     requested_by TEXT,
     requested_by_kind TEXT,
+    on_behalf_of TEXT,
     claimed_by TEXT,
     decided_by TEXT,
     decision TEXT,
+    superseded INTEGER,
     comment TEXT,
     delegated_to TEXT,
     created_at TEXT NOT NULL,
@@ -144,9 +146,11 @@ interface ApprovalRow {
   status: string;
   requested_by: string | null;
   requested_by_kind: string | null;
+  on_behalf_of: string | null;
   claimed_by: string | null;
   decided_by: string | null;
   decision: string | null;
+  superseded: number | null;
   comment: string | null;
   delegated_to: string | null;
   created_at: string;
@@ -162,6 +166,7 @@ const PATCH_COLUMNS: Record<keyof ApprovalPatch, string> = {
   claimedBy: 'claimed_by',
   decidedBy: 'decided_by',
   decision: 'decision',
+  superseded: 'superseded',
   comment: 'comment',
   delegatedTo: 'delegated_to',
   updatedAt: 'updated_at',
@@ -322,7 +327,7 @@ function buildPatchSets(patch: ApprovalPatch): {
     const value = patch[field];
     if (value !== undefined) {
       sets.push(`${column} = ?`);
-      values.push(value);
+      values.push(field === 'superseded' ? Number(value) : value);
     }
   }
   return { sets, values };
@@ -344,6 +349,10 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
   ) {
     throw new Error(`approval '${row.id}' has invalid connectors`);
   }
+  const onBehalfOf = row.on_behalf_of ?? undefined;
+  if (onBehalfOf !== undefined && !isExecutionPrincipalId(onBehalfOf)) {
+    throw new Error(`approval '${row.id}' has invalid on_behalf_of`);
+  }
   const record: ApprovalRecord = {
     id: row.id,
     workflowId: row.workflow_id,
@@ -352,6 +361,8 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
     connectors,
     priority: row.priority as ApprovalRecord['priority'],
     status: row.status as ApprovalStatus,
+    ...(onBehalfOf === undefined ? {} : { onBehalfOf }),
+    ...(row.superseded === 1 ? { superseded: true as const } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -505,6 +516,7 @@ export async function createApprovalSchema(
     'resumed_at',
     'resume_count',
     'run_scoped',
+    'superseded',
   ]) {
     try {
       await db
@@ -514,7 +526,12 @@ export async function createApprovalSchema(
       if (!isDuplicateColumn(error)) throw error;
     }
   }
-  for (const column of ['grant_scope', 'tool_call_id', 'requested_by_kind']) {
+  for (const column of [
+    'grant_scope',
+    'tool_call_id',
+    'requested_by_kind',
+    'on_behalf_of',
+  ]) {
     try {
       await db.prepare(`ALTER TABLE ${TABLE} ADD COLUMN ${column} TEXT`).run();
     } catch (error) {
@@ -588,9 +605,11 @@ export class D1ApprovalStore implements ApprovalStore {
       snapshot.status,
       snapshot.requestedBy ?? null,
       snapshot.requestedByKind ?? null,
+      snapshot.onBehalfOf ?? null,
       snapshot.claimedBy ?? null,
       snapshot.decidedBy ?? null,
       snapshot.decision ?? null,
+      snapshot.superseded === true ? 1 : null,
       snapshot.comment ?? null,
       snapshot.delegatedTo ?? null,
       snapshot.createdAt,
@@ -600,27 +619,29 @@ export class D1ApprovalStore implements ApprovalStore {
       snapshot.escalatedAt ?? null,
       snapshot.slaDeadlineAt ?? null,
     ];
+    const insertInto = `INSERT INTO ${TABLE} (
+      id, workflow_id, run_id, step_key, step_path,
+      suspended_at, resumed_at, resume_count, run_scoped, title, summary,
+      resume_target, payload, connectors, grant_scope, tool_call_id,
+      priority, status, requested_by, requested_by_kind, on_behalf_of, claimed_by,
+      decided_by, decision, superseded, comment, delegated_to, created_at, updated_at,
+      claimed_at, decided_at, escalated_at, sla_deadline_at
+    )`;
+    const placeholders = values.map(() => '?').join(', ');
+    const unfencedInsert = `${insertInto} VALUES (${placeholders})`;
     const insert = async (): Promise<unknown> => {
-      const fenced = this.#workflowSnapshotTable !== undefined;
       const statement = this.#db
         .prepare(
-          `INSERT INTO ${TABLE} (
-            id, workflow_id, run_id, step_key, step_path,
-            suspended_at, resumed_at, resume_count, run_scoped, title, summary,
-            resume_target, payload, connectors, grant_scope, tool_call_id,
-            priority, status, requested_by, requested_by_kind, claimed_by,
-            decided_by, decision, comment, delegated_to, created_at, updated_at,
-            claimed_at, decided_at, escalated_at, sla_deadline_at
-          ) ${
-            fenced
-              ? `SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                 WHERE ${runTerminalFence(this.#workflowSnapshotTable as string, '?', '?')}`
-              : 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-          }`,
+          this.#workflowSnapshotTable === undefined
+            ? unfencedInsert
+            : `${insertInto} SELECT ${placeholders}
+               WHERE ${runTerminalFence(this.#workflowSnapshotTable, '?', '?')}`,
         )
         .bind(
           ...values,
-          ...(fenced ? [snapshot.workflowId, snapshot.runId] : []),
+          ...(this.#workflowSnapshotTable === undefined
+            ? []
+            : [snapshot.workflowId, snapshot.runId]),
         );
       let outcome: unknown;
       try {
@@ -633,16 +654,7 @@ export class D1ApprovalStore implements ApprovalStore {
           throw error;
         }
         outcome = await this.#db
-          .prepare(
-            `INSERT INTO ${TABLE} (
-              id, workflow_id, run_id, step_key, step_path,
-              suspended_at, resumed_at, resume_count, run_scoped, title, summary,
-              resume_target, payload, connectors, grant_scope, tool_call_id,
-              priority, status, requested_by, requested_by_kind, claimed_by,
-              decided_by, decision, comment, delegated_to, created_at, updated_at,
-              claimed_at, decided_at, escalated_at, sla_deadline_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
+          .prepare(unfencedInsert)
           .bind(...values)
           .run();
       }

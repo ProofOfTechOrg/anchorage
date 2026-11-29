@@ -1,5 +1,31 @@
 # showcase
 
+## 0.0.39
+
+### Patch Changes
+
+- Updated dependencies [9f33adb]
+- Updated dependencies [b1585a9]
+- Updated dependencies [f4e04da]
+  - @proofoftech/flowsafe@0.34.0
+
+## 0.0.38
+
+### Patch Changes
+
+- Updated dependencies [b96fd5f]
+- Updated dependencies [e559fe7]
+- Updated dependencies [d7007c9]
+- Updated dependencies [1fb527c]
+- Updated dependencies [a0ba915]
+- Updated dependencies [79acfa4]
+- Updated dependencies [01b7ecc]
+- Updated dependencies [9160aae]
+- Updated dependencies [3800481]
+- Updated dependencies [98f3053]
+  - @proofoftech/breakwater@0.19.0
+  - @proofoftech/flowsafe@0.33.0
+
 ## 0.0.37
 
 ### Patch Changes

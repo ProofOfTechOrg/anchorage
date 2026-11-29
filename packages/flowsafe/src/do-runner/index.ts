@@ -258,6 +258,7 @@ export type {
   RunTerminalErrorEnvelope,
   RunTerminalStatus,
 } from './run-lifecycle.js';
+export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
   AuthoritativeStartState,
   PauseRunOptions,
