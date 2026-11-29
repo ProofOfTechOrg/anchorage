@@ -2,4 +2,4 @@
 "@proofoftech/flowsafe": patch
 ---
 
-The schedule target policy refuses a stored target of a kind other than `workflow` or `agent` (`unknown-target-kind`, 400), so a row written directly to storage cannot start a workflow without the per-fire catalogue and role check. `ScheduleTargetDecision` widens: `status` may be 400 and `reason` may be `unknown-target-kind`.
+The schedule tick refuses unknown stored target kinds with `unknown-target-kind`, regardless of the host's policy. The built-in schedule target policy also refuses unknown kinds with status 400 and reason `unknown-target-kind`. Both values are now part of `ScheduleTargetDecision`.
