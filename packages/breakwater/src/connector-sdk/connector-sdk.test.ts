@@ -6751,7 +6751,7 @@ describe('connector decision taxonomy', () => {
         permissions: { sideEffect: 'read', rateLimit: '1/min' },
         policies: { rateLimitStore: { increment: () => 2 } },
       },
-      details: { limit: 1, windowMs: 60_000 },
+      details: { limit: 1, windowMs: 60_000, retryAfterMs: expect.any(Number) },
     },
     {
       label: 'missing idempotency key',
