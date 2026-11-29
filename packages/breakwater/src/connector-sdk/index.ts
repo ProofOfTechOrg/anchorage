@@ -1051,6 +1051,7 @@ export function validateConnectorPolicy(
   return Object.freeze({
     audit: policies.audit,
     idempotencyKeyMigration: declaredKeyMigration,
+    policies,
     manifest,
     egress,
     egressEnforcement,
@@ -1099,6 +1100,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   let compiled: ReturnType<typeof validateConnectorPolicy>;
   let audit: AuditLogger | undefined;
   let auditRecord: AuditLogger['record'] | undefined;
+  let readKeyMigration: () => ConnectorPolicies['idempotencyKeyMigration'];
   if ('policyBundle' in config) {
     assertKnownFields(
       `connector ${id}: config`,
@@ -1113,6 +1115,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       );
     }
     compiled = policy;
+    readKeyMigration = () => policy.idempotencyKeyMigration;
     audit = config.audit;
     if (audit !== undefined) {
       const metadata = policyBundleMetadata(bundle);
@@ -1125,11 +1128,12 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       config.permissions,
       config.policies ?? {},
     );
+    const { policies } = compiled;
+    readKeyMigration = () => policies.idempotencyKeyMigration;
     auditRecord = compiled.auditRecord;
     audit = compiled.audit;
   }
   const {
-    idempotencyKeyMigration,
     manifest,
     egress,
     egressEnforcement,
@@ -1780,7 +1784,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
               { code: 'IDEMPOTENCY_CONFLICT' },
             );
           }
-          if (idempotencyKeyMigration !== 'legacy-writers-drained') {
+          if (readKeyMigration() !== 'legacy-writers-drained') {
             deny(
               requestContext,
               'idempotency-key-migration',
@@ -2072,7 +2076,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
         assertLegacyMigrationIdentity(request);
         if (
           !isAmbiguousLegacyIdempotencyIdentity(request) ||
-          idempotencyKeyMigration !== 'legacy-writers-drained'
+          readKeyMigration() !== 'legacy-writers-drained'
         ) {
           throw new TypeError(
             `connector ${id}: ambiguous legacy idempotency migration requires a scoped or colon-bearing key and idempotencyKeyMigration 'legacy-writers-drained'`,

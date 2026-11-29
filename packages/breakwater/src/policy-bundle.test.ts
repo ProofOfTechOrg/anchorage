@@ -7,12 +7,15 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ACTOR_CONTEXT_KEY,
   AuditLogger,
+  type ConnectorPolicies,
   compilePolicyBundle,
   connectorManifest,
   createConnector,
   createGuardedAgent,
+  IDEMPOTENCY_KEY_CONTEXT_KEY,
   InMemoryIdempotencyStore,
   invokeConnector,
+  migrateLegacyConnectorIdempotency,
   type PolicyBundleAgentInput,
   type PolicyBundleConnectorInput,
   type PolicyBundleInput,
@@ -252,6 +255,36 @@ describe('compilePolicyBundle', () => {
     expect(Object.isFrozen(bundle)).toBe(true);
     expect(connectorManifest(connector)?.egress).toEqual(['api.example.com']);
     expect(Object.isFrozen(connectorManifest(connector)?.egress)).toBe(true);
+  });
+
+  it('keeps the bundled migration acknowledgement after source policies change', async () => {
+    const store = new InMemoryIdempotencyStore();
+    const policies: ConnectorPolicies = { idempotencyStore: store };
+    const policyBundle = await compilePolicyBundle({
+      ...metadata,
+      connectors: [
+        connectorPolicy({
+          permissions: { sideEffect: 'read', idempotencyKey: true },
+          policies,
+        }),
+      ],
+      implementations: [{ id: 'store', version: '1', value: store }],
+    });
+    const connector = createConnector({ ...connectorWiring, policyBundle });
+
+    policies.idempotencyKeyMigration = 'legacy-writers-drained';
+
+    const requestContext = new RequestContext();
+    requestContext.set(IDEMPOTENCY_KEY_CONTEXT_KEY, 'operation');
+    await expect(
+      invokeConnector(connector, {}, { requestContext }),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_MIGRATION_REQUIRED' });
+    await expect(
+      migrateLegacyConnectorIdempotency(connector, {
+        idempotencyKey: 'operation:legacy',
+        expectedRecord: { result: 'legacy' },
+      }),
+    ).rejects.toThrow(/idempotencyKeyMigration/);
   });
 
   it('refuses ambiguous inline policy or missing target entries', async () => {

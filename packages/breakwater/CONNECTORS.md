@@ -444,8 +444,8 @@ an unproven row in place: affected calls continue to fail closed. Without the
 acknowledgement, an absent legacy key cannot execute because an old writer
 could still create it after inspection.
 
-`createConnector()` validates `idempotencyKeyMigration` at construction. A
-connector built from caller-held `policies` reads the live property on each
+`createConnector()` validates `idempotencyKeyMigration` at construction for
+inline `policies`. With caller-held `policies`, it reads the live property on each
 execute that reaches the absent-legacy migration gate and on each validated,
 ambiguous `migrate()` attempt that reaches the acknowledgement gate. A replay,
 an `IDEMPOTENCY_CONFLICT` denial, or an `IDEMPOTENCY_LEGACY_AMBIGUOUS` denial
@@ -453,7 +453,8 @@ for an existing legacy key resolves before that execute read. Setting or
 withdrawing the acknowledgement after construction therefore affects the next
 eligible call. A connector built from `singleTenantConnectorPolicies()` reads
 the preset's frozen snapshot, so later changes to the preset inputs do not
-change its acknowledgement.
+change its acknowledgement. A connector built from `policyBundle` uses the
+acknowledgement validated when the bundle was compiled.
 
 For the shipped D1 store, inventory and migrate through the connector-bound
 helpers instead of constructing storage keys or writing ad hoc SQL:
