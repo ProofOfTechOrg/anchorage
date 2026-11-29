@@ -3,6 +3,11 @@
 // ISO-cutoff comparisons execute in SQLite, while the Wrangler harness owns
 // D1 concurrency, transaction, and runtime fidelity.
 
+import {
+  InMemoryDB,
+  InMemoryKnowledgeStorage,
+  InMemoryWorkflowDefinitionsStorage,
+} from '@mastra/core/storage';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
@@ -948,10 +953,9 @@ describe('createD1Storage table prefix', () => {
   it('preserves own, inherited and non-enumerable domain overrides', async () => {
     const binding = sqliteUnitDatabase(openSqlite()) as D1DatabaseBinding;
     const custom = new FencedWorkflowsStorageD1({ binding: binding as never });
-    // @mastra/cloudflare-d1 backs neither of these domains, so a host-supplied
-    // store is the only value either can resolve to.
-    const definitions = { upsert: async () => undefined };
-    const knowledge = { query: async () => [] };
+    const db = new InMemoryDB();
+    const definitions = new InMemoryWorkflowDefinitionsStorage({ db });
+    const knowledge = new InMemoryKnowledgeStorage({ db });
     for (const mode of ['own', 'inherited', 'non-enumerable']) {
       for (const workflows of [false, custom]) {
         const values = {
