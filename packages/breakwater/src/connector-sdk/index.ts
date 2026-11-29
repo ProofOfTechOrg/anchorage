@@ -36,6 +36,10 @@ import {
   readNumberInRange,
   unknownFieldOf,
 } from '../host-input.js';
+import {
+  type PolicyBundle,
+  policyBundleMetadata,
+} from '../policy-bundle-binding.js';
 import type {
   ToolCallContext,
   ToolPolicyEvaluator,
@@ -66,9 +70,11 @@ import {
 } from '../rbac/permission.js';
 import type {
   AtomicIdempotencyStore,
+  BundledConnectorConfig,
   Connector,
   ConnectorConfig,
   ConnectorInvocationOptions,
+  ConnectorPolicies,
   ConnectorRuntime,
   IdempotencyInspection,
   IdempotencyRecord,
@@ -78,6 +84,7 @@ import type {
   PermissionManifest,
   RateLimitStore,
 } from './contracts.js';
+import { D1IdempotencyStore } from './d1-idempotency-store.js';
 import {
   type ConnectorConformanceFactory,
   type ConnectorConformanceOptions,
@@ -116,6 +123,7 @@ import {
 } from './single-tenant-preset.js';
 
 export type {
+  BundledConnectorConfig,
   ConnectorEgressPosture,
   IdempotencyRecord,
   PermissionManifest,
@@ -831,6 +839,17 @@ const CONNECTOR_CONFIG_KEYS = {
   policies: true,
 } satisfies Record<keyof ConnectorConfig, true>;
 
+const BUNDLED_CONNECTOR_CONFIG_KEYS = {
+  id: true,
+  description: true,
+  inputSchema: true,
+  outputSchema: true,
+  execute: true,
+  dryRunExecute: true,
+  policyBundle: true,
+  audit: true,
+} satisfies Record<keyof BundledConnectorConfig, true>;
+
 type ManifestBooleanField = {
   [K in keyof PermissionManifest]-?: NonNullable<
     PermissionManifest[K]
@@ -848,20 +867,16 @@ MANIFEST_BOOLEAN_FIELD_SET satisfies Record<ManifestBooleanField, true> &
     never
   >;
 
-/**
- * Compile a connector: a real Mastra createTool() call whose execute is
- * wrapped with the manifest's enforcement. `requiresApproval` (and the org
- * write policy) compile to Mastra's native `requireApproval` so agent runs
- * pause for approval before execute — but enforcement is the wrapper's
- * grant check, on every caller: an agent-shaped context is forwardable into
- * nested and direct calls, and the native approval outcome is not
- * observable at execute time, so approving a call means minting a structured
- * grant into the requestContext the resumed call executes under.
- */
-export function createConnector<TInput = unknown, TOutput = unknown>(
-  config: ConnectorConfig<TInput, TOutput>,
-): Connector<TInput, TOutput> {
-  const { id } = config;
+/** @internal Compile the policy portion before binding a connector's code. */
+export function validateConnectorPolicy(
+  id: string,
+  permissions: PermissionManifest,
+  configuredPolicies: ConnectorPolicies,
+  declareEvaluator?: (
+    name: string,
+    evaluate: ToolPolicyEvaluator['evaluate'],
+  ) => void,
+) {
   if (typeof id !== 'string' || id.length === 0) {
     throw new TypeError(
       `connector id must be a non-empty string (got ${describeEntry(id)})`,
@@ -880,14 +895,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       `connector id ${JSON.stringify(id)} must not contain whitespace or a control or format character, which an approval pattern cannot contain`,
     );
   }
-  assertKnownFields(`connector ${id}: config`, config, CONNECTOR_CONFIG_KEYS);
-  const configuredPolicies = config.policies ?? {};
   assertKnownFields(
     `connector ${id}: policies`,
     configuredPolicies,
     CONNECTOR_POLICIES_KEYS,
   );
-  const permissions = config.permissions;
   assertKnownFields(
     `connector ${id}: permissions`,
     permissions,
@@ -921,17 +933,6 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     fetch: policies.fetch,
     credentialHeaders: policies.credentialHeaders,
   });
-  const inputSchema = config.inputSchema;
-  const toolInputSchema =
-    inputSchema === undefined
-      ? undefined
-      : pinInputValidationBoundary(inputSchema);
-  const outputSchema = config.outputSchema;
-  const outputValidator =
-    outputSchema === undefined ? undefined : toStandardSchema(outputSchema);
-  // Keep the backing validator and receiver fixed.
-  const outputStandard = outputValidator?.['~standard'];
-  const outputValidate = outputStandard?.validate;
   const store = policies.idempotencyStore;
   if (manifest.idempotencyKey && !store) {
     throw new TypeError(
@@ -946,18 +947,6 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   ) {
     throw new TypeError(
       `connector ${id}: policies.idempotencyKeyMigration must be 'legacy-writers-drained' when provided`,
-    );
-  }
-  // Sampled once here.
-  const dryRunExecute = config.dryRunExecute;
-  if (manifest.dryRun && !dryRunExecute) {
-    throw new TypeError(
-      `connector ${id}: permissions.dryRun requires config.dryRunExecute (the side-effect-free simulation)`,
-    );
-  }
-  if (dryRunExecute && !manifest.dryRun) {
-    throw new TypeError(
-      `connector ${id}: config.dryRunExecute requires permissions.dryRun (the manifest must declare what the connector supports)`,
     );
   }
   if (
@@ -996,10 +985,9 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   }
   const rateLimit =
     rateLimitSpec && rateLimitStore
-      ? { ...rateLimitSpec, store: rateLimitStore }
+      ? Object.freeze({ ...rateLimitSpec, store: rateLimitStore })
       : undefined;
 
-  const auditRecord = validatedPolicies.auditRecord;
   const networkEgressPolicy = policies.networkEgress;
   if (
     networkEgressPolicy != null &&
@@ -1033,12 +1021,18 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
             return entry as ToolPolicyEvaluator;
           },
         );
-  const gates: readonly ToolPolicyEvaluator[] = [
+  const requiresIsolationScope = evaluators.some(isTenantIsolationEvaluator);
+  const gates = Object.freeze([
     ...(networkEgressPolicy != null
-      ? [networkEgress(networkEgressPolicy)]
+      ? [Object.freeze(networkEgress(networkEgressPolicy))]
       : []),
-    ...evaluators,
-  ];
+    ...evaluators.map((evaluator) => {
+      if (declareEvaluator === undefined) return evaluator;
+      const { name, evaluate } = evaluator;
+      declareEvaluator(name, evaluate);
+      return Object.freeze({ name, evaluate: evaluate.bind(evaluator) });
+    }),
+  ]);
   const writePermissions = snapshotWritePermissions(
     `connector ${id}: policies.writePermissions`,
     policies.writePermissions,
@@ -1052,6 +1046,125 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   ) {
     throw new TypeError(
       `connector ${id}: an atomic idempotency store must implement inspect() during the v2 key migration so legacy pending work cannot be mistaken for a miss`,
+    );
+  }
+  return Object.freeze({
+    audit: policies.audit,
+    idempotencyKeyMigration: declaredKeyMigration,
+    policies,
+    manifest,
+    egress,
+    egressEnforcement,
+    requiresIsolationScope,
+    baseEgressGuard,
+    store,
+    rateLimit,
+    needsApproval,
+    gates,
+    auditRecord: validatedPolicies.auditRecord,
+  });
+}
+
+const bundledConnectorPolicies = new WeakMap<
+  PolicyBundle,
+  ReadonlyMap<string, ReturnType<typeof validateConnectorPolicy>>
+>();
+
+/** @internal Register the connector policies of a newly compiled bundle. */
+export function registerBundledConnectorPolicies(
+  bundle: PolicyBundle,
+  connectors: ReadonlyMap<string, ReturnType<typeof validateConnectorPolicy>>,
+): void {
+  if (bundledConnectorPolicies.has(bundle)) {
+    throw new TypeError('A bundle already has registered connector policies');
+  }
+  bundledConnectorPolicies.set(bundle, new Map(connectors));
+}
+
+/**
+ * Compile a connector: a real Mastra createTool() call whose execute is
+ * wrapped with the manifest's enforcement. `requiresApproval` (and the org
+ * write policy) compile to Mastra's native `requireApproval` so agent runs
+ * pause for approval before execute — but enforcement is the wrapper's
+ * grant check, on every caller: an agent-shaped context is forwardable into
+ * nested and direct calls, and the native approval outcome is not
+ * observable at execute time, so approving a call means minting a structured
+ * grant into the requestContext the resumed call executes under.
+ */
+export function createConnector<TInput = unknown, TOutput = unknown>(
+  config:
+    | ConnectorConfig<TInput, TOutput>
+    | BundledConnectorConfig<TInput, TOutput>,
+): Connector<TInput, TOutput> {
+  const { id } = config;
+  let compiled: ReturnType<typeof validateConnectorPolicy>;
+  let audit: AuditLogger | undefined;
+  let auditRecord: AuditLogger['record'] | undefined;
+  let readKeyMigration: () => ConnectorPolicies['idempotencyKeyMigration'];
+  if ('policyBundle' in config) {
+    assertKnownFields(
+      `connector ${id}: config`,
+      config,
+      BUNDLED_CONNECTOR_CONFIG_KEYS,
+    );
+    const bundle = config.policyBundle;
+    const policy = bundledConnectorPolicies.get(bundle)?.get(id);
+    if (!policy) {
+      throw new TypeError(
+        `createConnector: no compiled bundle policy for '${id}'`,
+      );
+    }
+    compiled = policy;
+    readKeyMigration = () => policy.idempotencyKeyMigration;
+    audit = config.audit;
+    if (audit !== undefined) {
+      const metadata = policyBundleMetadata(bundle);
+      auditRecord = AuditLogger.forPolicyBundle(audit, metadata).record;
+    }
+  } else {
+    assertKnownFields(`connector ${id}: config`, config, CONNECTOR_CONFIG_KEYS);
+    compiled = validateConnectorPolicy(
+      id,
+      config.permissions,
+      config.policies ?? {},
+    );
+    const { policies } = compiled;
+    readKeyMigration = () => policies.idempotencyKeyMigration;
+    auditRecord = compiled.auditRecord;
+    audit = compiled.audit;
+  }
+  const {
+    manifest,
+    egress,
+    egressEnforcement,
+    requiresIsolationScope,
+    baseEgressGuard,
+    store,
+    rateLimit,
+    needsApproval,
+    gates,
+  } = compiled;
+  const inputSchema = config.inputSchema;
+  const toolInputSchema =
+    inputSchema === undefined
+      ? undefined
+      : pinInputValidationBoundary(inputSchema);
+  const outputSchema = config.outputSchema;
+  const outputValidator =
+    outputSchema === undefined ? undefined : toStandardSchema(outputSchema);
+  // Keep the backing validator and receiver fixed.
+  const outputStandard = outputValidator?.['~standard'];
+  const outputValidate = outputStandard?.validate;
+  // Sampled once here.
+  const dryRunExecute = config.dryRunExecute;
+  if (manifest.dryRun && !dryRunExecute) {
+    throw new TypeError(
+      `connector ${id}: permissions.dryRun requires config.dryRunExecute (the side-effect-free simulation)`,
+    );
+  }
+  if (dryRunExecute && !manifest.dryRun) {
+    throw new TypeError(
+      `connector ${id}: config.dryRunExecute requires permissions.dryRun (the manifest must declare what the connector supports)`,
     );
   }
   // Concurrent calls sharing a key await the same attempt instead of both
@@ -1671,7 +1784,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
               { code: 'IDEMPOTENCY_CONFLICT' },
             );
           }
-          if (policies.idempotencyKeyMigration !== 'legacy-writers-drained') {
+          if (readKeyMigration() !== 'legacy-writers-drained') {
             deny(
               requestContext,
               'idempotency-key-migration',
@@ -1929,7 +2042,6 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   }
   const connector = tool as Connector<TInput, TOutput>;
 
-  const audit = policies.audit;
   registerConnectorInventory(connector, manifest, {
     id,
     egressEnforcement,
@@ -1938,7 +2050,10 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
     hasExternalAuditSink:
       isInstanceOf(audit, AuditLogger) &&
       AuditLogger.prototype.hasExternalSink.call(audit),
-    requiresIsolationScope: evaluators.some(isTenantIsolationEvaluator),
+    requiresIsolationScope,
+    ...(manifest.idempotencyKey && isInstanceOf(store, D1IdempotencyStore)
+      ? { knownDurableIdempotency: true as const }
+      : {}),
   });
   registerConnectorInvocation(connector);
   if (manifest.idempotencyKey && store) {
@@ -1961,7 +2076,7 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
         assertLegacyMigrationIdentity(request);
         if (
           !isAmbiguousLegacyIdempotencyIdentity(request) ||
-          policies.idempotencyKeyMigration !== 'legacy-writers-drained'
+          readKeyMigration() !== 'legacy-writers-drained'
         ) {
           throw new TypeError(
             `connector ${id}: ambiguous legacy idempotency migration requires a scoped or colon-bearing key and idempotencyKeyMigration 'legacy-writers-drained'`,
@@ -2149,7 +2264,6 @@ export type {
   IdempotencyDatabase,
   IdempotencyStatement,
 } from './d1-idempotency-store.js';
-export { D1IdempotencyStore } from './d1-idempotency-store.js';
 export type {
   D1RateLimitStoreOptions,
   RateLimitBatchResult,
@@ -2157,6 +2271,7 @@ export type {
   RateLimitStatement,
 } from './d1-rate-limit-store.js';
 export { D1RateLimitStore } from './d1-rate-limit-store.js';
+export { D1IdempotencyStore };
 export const assertConnectorConformance: <TInput, TOutput>(
   factory: ConnectorConformanceFactory<TInput, TOutput>,
   options: ConnectorConformanceOptions<TInput>,

@@ -47,9 +47,13 @@ import {
 } from '@mastra/core/workflows';
 import { z } from 'zod';
 
-import { type AuditLogger, agentAuditDetail } from '../audit/index.js';
+import { AuditLogger, agentAuditDetail } from '../audit/index.js';
 import { assertKnownFields, readFrozenList } from '../host-input.js';
 import { type Refusal, stopWithoutCallMessages } from '../input-refusal.js';
+import {
+  type PolicyBundle,
+  policyBundleMetadata,
+} from '../policy-bundle-binding.js';
 import { PolicyEngine, type PolicyEvaluator } from '../policy-engine/index.js';
 import {
   inputAssetUrls,
@@ -68,6 +72,7 @@ import {
 } from '../rbac/authorize.js';
 import {
   ACTOR_CONTEXT_KEY,
+  type Actor,
   actorFromRequestContext,
   RBACMiddleware,
   type Role,
@@ -473,11 +478,37 @@ export type GuardedAgentConfig<
   structuredOutput?: GuardedStructuredOutputOptions;
 };
 
-// Every GuardedAgentConfig key: Breakwater's own options, then the keys it
-// keeps from Mastra's AgentConfig. Mastra ignores a key its config does not
-// declare, so a misspelled one would drop what the host configured; a key
-// Mastra adds or removes fails to compile here.
-const GUARDED_AGENT_CONFIG_KEYS = {
+type GuardedAgentPolicyOptions = Pick<
+  GuardedAgentConfig,
+  | 'allowedRoles'
+  | 'allowedPrincipalKinds'
+  | 'authorize'
+  | 'allowedInputAssetOrigins'
+  | 'allowedProviders'
+  | 'allowedModelHosts'
+  | 'policies'
+  | 'maxSteps'
+  | 'toolChoice'
+>;
+
+/** Resolve an actor from trusted context for a bundle-bound guarded agent. */
+export type PolicyBundleActorResolver = (
+  requestContext: RequestContext | undefined,
+) => Actor | undefined;
+
+/** Wiring for an agent whose policy is selected by its ID from a bundle. */
+export type BundledGuardedAgentConfig<
+  TAgentId extends string = string,
+  TTools extends ToolsInput = ToolsInput,
+  TRequestContext extends Record<string, unknown> | unknown = unknown,
+> = Omit<
+  GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+  keyof GuardedAgentPolicyOptions
+> & {
+  policyBundle: PolicyBundle;
+};
+
+const BUNDLED_AGENT_POLICY_KEYS = {
   allowedRoles: true,
   allowedPrincipalKinds: true,
   authorize: true,
@@ -485,9 +516,18 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   allowedProviders: true,
   allowedModelHosts: true,
   policies: true,
-  audit: true,
   maxSteps: true,
   toolChoice: true,
+} satisfies Record<keyof GuardedAgentPolicyOptions, true>;
+
+// Every GuardedAgentConfig key: Breakwater's own options, then the keys it
+// keeps from Mastra's AgentConfig. Mastra ignores a key its config does not
+// declare, so a misspelled one would drop what the host configured; a key
+// Mastra adds or removes fails to compile here.
+const GUARDED_AGENT_CONFIG_KEYS = {
+  ...BUNDLED_AGENT_POLICY_KEYS,
+  policyBundle: true,
+  audit: true,
   applicationInputProcessors: true,
   applicationOutputProcessors: true,
   structuredOutput: true,
@@ -515,7 +555,7 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   requestContextSchema: true,
   notifications: true,
   transform: true,
-} satisfies Record<keyof GuardedAgentConfig, true>;
+} satisfies Record<keyof GuardedAgentConfig | 'policyBundle', true>;
 
 /**
  * Narrow in-process API for a guarded agent.
@@ -571,7 +611,15 @@ export interface GuardedAgentHandle {
   ): Promise<MastraModelOutput<undefined>>;
 }
 
-const guardedAgentHandles = new WeakSet<object>();
+const guardedAgentHandles = new WeakMap<
+  object,
+  { hasContentPolicies: boolean; hasExternalAuditSink: boolean }
+>();
+
+/** @internal Report the actual policy installation of a guarded agent. */
+export function guardedAgentPolicyCoverage(agent: object) {
+  return guardedAgentHandles.get(agent);
+}
 
 /** Return whether `value` was created by this package's guarded factory. */
 export function isGuardedAgentHandle(
@@ -655,10 +703,12 @@ function modelEndpoint(
 function readModelAllowlist(
   name: 'allowedProviders' | 'allowedModelHosts',
   value: readonly string[] | undefined,
-): ReadonlySet<string> | undefined {
+): readonly string[] | undefined {
   if (value === undefined) return undefined;
-  return new Set(
-    readFrozenList(`createGuardedAgent: ${name}`, value, (entry, index) => {
+  return readFrozenList(
+    `createGuardedAgent: ${name}`,
+    value,
+    (entry, index) => {
       const slot = `${name}[${index}]`;
       if (typeof entry !== 'string' || !/^[^\s*]+$/.test(entry)) {
         throw modelAllowlistError(slot, 'must be a non-empty string');
@@ -677,7 +727,7 @@ function readModelAllowlist(
         );
       }
       return host;
-    }),
+    },
   );
 }
 
@@ -1675,6 +1725,75 @@ function directAuthorizationError(reason: string): never {
 
 const ACTOR_AUTHORIZATION_CONTEXT_KEY = Symbol('breakwater.actorAuthorization');
 
+/** @internal Apply the guarded agent's construction validators to bundle policy. */
+export function snapshotGuardedAgentPolicy(options: GuardedAgentPolicyOptions) {
+  if (!Number.isSafeInteger(options.maxSteps) || options.maxSteps < 1) {
+    throw new TypeError(
+      'createGuardedAgent: maxSteps must be a positive safe integer',
+    );
+  }
+  return Object.freeze({
+    policies: readFrozenList(
+      'createGuardedAgent: policies',
+      options.policies,
+      (entry) => entry as PolicyEvaluator,
+    ),
+    allowedRoles: readAllowedRoles('createGuardedAgent', options.allowedRoles),
+    allowedPrincipalKinds: assertPrincipalKinds(
+      options.allowedPrincipalKinds,
+      'createGuardedAgent',
+    ),
+    authorize: options.authorize,
+    allowedInputAssetOrigins: readAllowedInputAssetOrigins(
+      options.allowedInputAssetOrigins,
+    ),
+    allowedProviders: readModelAllowlist(
+      'allowedProviders',
+      options.allowedProviders,
+    ),
+    allowedModelHosts: readModelAllowlist(
+      'allowedModelHosts',
+      options.allowedModelHosts,
+    ),
+    maxSteps: options.maxSteps,
+    toolChoice: assertToolChoice(options.toolChoice),
+  });
+}
+
+/** @internal Apply the content validators shared by construction and compilation. */
+export function guardedAgentPolicyEngine(
+  id: string,
+  policies: readonly PolicyEvaluator[],
+  audit: AuditLogger,
+): PolicyEngine {
+  return new PolicyEngine({
+    policies,
+    audit,
+    holdBack: true,
+    resource: `agent:${id}`,
+  });
+}
+
+type BundledAgentPolicy = ReturnType<typeof snapshotGuardedAgentPolicy> & {
+  readonly resolveActor?: PolicyBundleActorResolver;
+};
+
+const bundledAgentPolicies = new WeakMap<
+  PolicyBundle,
+  ReadonlyMap<string, BundledAgentPolicy>
+>();
+
+/** @internal Register the agent policies of a newly compiled bundle. */
+export function registerBundledAgentPolicies(
+  bundle: PolicyBundle,
+  agents: ReadonlyMap<string, BundledAgentPolicy>,
+): void {
+  if (bundledAgentPolicies.has(bundle)) {
+    throw new TypeError('A bundle already has registered agent policies');
+  }
+  bundledAgentPolicies.set(bundle, new Map(agents));
+}
+
 class GuardedAgent<
   TAgentId extends string,
   TTools extends ToolsInput,
@@ -1689,8 +1808,9 @@ class GuardedAgent<
   readonly #structuredOutput?: ReturnType<typeof readStructuredOutputBounds>;
   readonly #guardedInput: readonly InputProcessor[];
   readonly #guardedOutput: readonly OutputProcessorOrWorkflow[];
-  readonly #rbac: RBACMiddleware;
+  readonly #rbac: Pick<RBACMiddleware, 'id' | 'processInput'>;
   readonly #authorize?: ActorAuthorizationEvaluator;
+  readonly #resolveActor?: PolicyBundleActorResolver;
   readonly #toolChoice: GuardedToolChoice;
   readonly #allowedProviders?: ReadonlySet<string>;
   readonly #allowedModelHosts?: ReadonlySet<string>;
@@ -1724,7 +1844,11 @@ class GuardedAgent<
     });
   }
 
-  constructor(options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>) {
+  constructor(
+    options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+    bundle?: PolicyBundle,
+    resolveActor?: PolicyBundleActorResolver,
+  ) {
     if (typeof baseResolveInputProcessors !== 'function') {
       throw new TypeError(
         'GuardedAgent: incompatible @mastra/core; Agent.resolveInputProcessors is unavailable',
@@ -1736,19 +1860,24 @@ class GuardedAgent<
       options,
       GUARDED_AGENT_CONFIG_KEYS,
     );
-    if (!options.audit || typeof options.audit.record !== 'function') {
+    const auditLogger = options.audit;
+    if (!auditLogger || typeof auditLogger.record !== 'function') {
       throw new TypeError('createGuardedAgent: audit must be an AuditLogger');
     }
-    if (!Number.isSafeInteger(options.maxSteps) || options.maxSteps < 1) {
-      throw new TypeError(
-        'createGuardedAgent: maxSteps must be a positive safe integer',
-      );
-    }
-    const policies = readFrozenList(
-      'createGuardedAgent: policies',
-      options.policies,
-      (entry) => entry as PolicyEvaluator,
-    );
+    const audit = bundle
+      ? AuditLogger.forPolicyBundle(auditLogger, policyBundleMetadata(bundle))
+      : auditLogger;
+    const {
+      allowedRoles,
+      allowedPrincipalKinds,
+      allowedInputAssetOrigins,
+      allowedProviders,
+      allowedModelHosts,
+      authorize,
+      policies,
+      maxSteps,
+      toolChoice,
+    } = snapshotGuardedAgentPolicy(options);
     const configuredMemory = options.memory;
     if (
       configuredMemory !== undefined &&
@@ -1756,19 +1885,6 @@ class GuardedAgent<
     ) {
       assertGuardedMemoryTitleDisabled(configuredMemory);
     }
-    const allowedRoles = readAllowedRoles(
-      'createGuardedAgent',
-      options.allowedRoles,
-    );
-    const allowedPrincipalKinds = assertPrincipalKinds(
-      options.allowedPrincipalKinds,
-      'createGuardedAgent',
-    );
-    const allowedInputAssetOrigins = readAllowedInputAssetOrigins(
-      options.allowedInputAssetOrigins,
-    );
-    const maxSteps = options.maxSteps;
-    const toolChoice = assertToolChoice(options.toolChoice);
     const configuredInputProcessors = validateApplicationProcessors(
       'input',
       options.applicationInputProcessors ?? [],
@@ -1777,7 +1893,7 @@ class GuardedAgent<
     // per-call processors, not listInputProcessors.
     const applicationInputProcessors = Object.freeze(
       configuredInputProcessors.map((processor) =>
-        guardInputProcessor(processor, `agent:${options.id}`, options.audit),
+        guardInputProcessor(processor, `agent:${options.id}`, audit),
       ),
     );
     if (
@@ -1811,12 +1927,12 @@ class GuardedAgent<
     const {
       allowedRoles: _allowedRoles,
       allowedPrincipalKinds: _allowedPrincipalKinds,
-      authorize,
+      authorize: _authorize,
       allowedInputAssetOrigins: _allowedInputAssetOrigins,
-      allowedProviders: configuredProviders,
-      allowedModelHosts: configuredModelHosts,
+      allowedProviders: _allowedProviders,
+      allowedModelHosts: _allowedModelHosts,
       policies: _policies,
-      audit,
+      audit: _audit,
       maxSteps: _maxSteps,
       toolChoice: _toolChoice,
       applicationInputProcessors: _applicationInputProcessors,
@@ -1832,11 +1948,8 @@ class GuardedAgent<
       applicationInputProcessors: configuredInputProcessors,
       applicationOutputProcessors,
     };
-    const providers = readModelAllowlist(
-      'allowedProviders',
-      configuredProviders,
-    );
-    const hosts = readModelAllowlist('allowedModelHosts', configuredModelHosts);
+    const providers = allowedProviders && new Set(allowedProviders);
+    const hosts = allowedModelHosts && new Set(allowedModelHosts);
     if (providers || hosts) {
       assertAllowedModels(
         { ...modelSlots, model: agentConfig.model },
@@ -1845,12 +1958,7 @@ class GuardedAgent<
         Object.values(agentConfig.mastra?.listGateways() ?? {}),
       );
     }
-    const policy = new PolicyEngine({
-      policies,
-      audit,
-      holdBack: true,
-      resource: `agent:${options.id}`,
-    });
+    const policy = guardedAgentPolicyEngine(options.id, policies, audit);
     if (!structuredOutput && policy.objectOnlyPolicyNames.length > 0) {
       throw new TypeError(
         `createGuardedAgent: object-only polic${policy.objectOnlyPolicyNames.length === 1 ? 'y' : 'ies'} [${policy.objectOnlyPolicyNames.join(', ')}] cannot be enforced without structuredOutput; enable the option or include 'answer' in each affected policy's channels`,
@@ -1928,8 +2036,31 @@ class GuardedAgent<
         ),
       assetCheck,
     );
-    this.#rbac = rbac;
+    this.#rbac = resolveActor
+      ? {
+          id: rbac.id,
+          processInput: (args) => {
+            const context = args.requestContext;
+            const actor = authorizeActor({
+              allowedRoles,
+              allowedPrincipalKinds,
+              audit,
+              resource: `agent:${options.id}`,
+              requestContext: context,
+              resolveActor: () => resolveActor(context),
+              authorize,
+              deny: (reason) =>
+                stopWithoutCallMessages(args.messageList, {}, () =>
+                  args.abort(reason),
+                ),
+            });
+            context?.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
+            return args.messages;
+          },
+        }
+      : rbac;
     this.#authorize = authorize;
+    this.#resolveActor = resolveActor;
     this.#toolChoice = toolChoice;
     this.#guardedInput = Object.freeze([
       ...applicationInputProcessors,
@@ -1955,6 +2086,15 @@ class GuardedAgent<
       processInputStep: failMemory,
     };
     this.disableBackgroundTasks();
+    guardedAgentHandles.set(
+      this,
+      Object.freeze({
+        hasExternalAuditSink:
+          auditLogger instanceof AuditLogger &&
+          AuditLogger.prototype.hasExternalSink.call(auditLogger),
+        hasContentPolicies: policies.length > 0,
+      }),
+    );
   }
 
   #assertAllowedModels(requestContext?: RequestContext): void {
@@ -2218,20 +2358,22 @@ class GuardedAgent<
   }
 
   #preauthorize(callerContext: RequestContext) {
-    const requestContext = this.#authorize
-      ? new RequestContext(callerContext.entries())
-      : callerContext;
+    const requestContext =
+      this.#authorize || this.#resolveActor
+        ? new RequestContext(callerContext.entries())
+        : callerContext;
+    const resolveActor = this.#resolveActor ?? actorFromRequestContext;
     const actor = authorizeActor({
       allowedRoles: this.allowedRoles,
       allowedPrincipalKinds: this.allowedPrincipalKinds,
       audit: this.#audit,
       resource: `agent:${this.id}`,
       requestContext,
-      resolveActor: () => actorFromRequestContext(requestContext),
+      resolveActor: () => resolveActor(requestContext),
       authorize: this.#authorize,
       deny: directAuthorizationError,
     });
-    if (this.#authorize !== undefined) {
+    if (requestContext !== callerContext) {
       requestContext.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
     }
     return { actor, requestContext };
@@ -2246,7 +2388,7 @@ class GuardedAgent<
     const { requestContext } = this.#preauthorize(options.requestContext);
     this.#assertAllowedModels(requestContext);
     const inputProcessors = [...this.#guardedInput];
-    if (this.#authorize !== undefined) {
+    if (requestContext !== options.requestContext) {
       // A private context property keeps the decision out of request-context schemas.
       const decision = Symbol();
       Object.defineProperty(requestContext, ACTOR_AUTHORIZATION_CONTEXT_KEY, {
@@ -2292,9 +2434,29 @@ export function createGuardedAgent<
   TTools extends ToolsInput = ToolsInput,
   TRequestContext extends Record<string, unknown> | unknown = unknown,
 >(
-  options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+  options:
+    | GuardedAgentConfig<TAgentId, TTools, TRequestContext>
+    | BundledGuardedAgentConfig<TAgentId, TTools, TRequestContext>,
 ): GuardedAgentHandle {
-  const agent = new GuardedAgent(options);
-  guardedAgentHandles.add(agent);
-  return agent as unknown as GuardedAgentHandle;
+  if (!('policyBundle' in options)) {
+    return new GuardedAgent(options) as unknown as GuardedAgentHandle;
+  }
+  const { policyBundle: bundle, ...wiring } = options;
+  const policy = bundledAgentPolicies.get(bundle)?.get(options.id);
+  if (!policy) {
+    throw new TypeError(
+      `createGuardedAgent: no compiled bundle policy for '${options.id}'`,
+    );
+  }
+  for (const key of Object.keys(BUNDLED_AGENT_POLICY_KEYS)) {
+    if (Object.hasOwn(wiring, key)) {
+      throw new TypeError(`createGuardedAgent: '${key}' belongs in the bundle`);
+    }
+  }
+  const { resolveActor, ...configuration } = policy;
+  return new GuardedAgent(
+    { ...wiring, ...configuration },
+    bundle,
+    resolveActor,
+  ) as unknown as GuardedAgentHandle;
 }

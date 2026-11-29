@@ -18,6 +18,7 @@ import type { PublicSchema } from '@mastra/core/schema';
 import type { Tool, ToolExecutionContext } from '@mastra/core/tools';
 
 import type { AuditLogger } from '../audit/index.js';
+import type { PolicyBundle } from '../policy-bundle-binding.js';
 import type {
   NetworkEgressOptions,
   SideEffect,
@@ -333,6 +334,14 @@ export interface ConnectorConfig<TInput = unknown, TOutput = unknown> {
   permissions: PermissionManifest;
   /** Omit for an ungated connector (classification + audit only). */
   policies?: ConnectorPolicies;
+}
+
+/** Wiring for a connector whose manifest and policies come from a bundle. */
+export interface BundledConnectorConfig<TInput = unknown, TOutput = unknown>
+  extends Omit<ConnectorConfig<TInput, TOutput>, 'permissions' | 'policies'> {
+  policyBundle: PolicyBundle;
+  /** Local audit destination for the connector's decisions. */
+  audit?: AuditLogger;
 }
 
 /** Breakwater connector with the execution function guaranteed at construction. */
