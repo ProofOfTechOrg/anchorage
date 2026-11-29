@@ -10755,7 +10755,8 @@ describe('DurableObjectRunner cooperative pause', () => {
       {
         idFromName: (name: string) => name,
         get: () => ({
-          fetch: (input, init) => fresh.runner.fetch(new Request(input, init)),
+          fetch: (input, options) =>
+            fresh.runner.fetch(new Request(input, options)),
         }),
       },
       TEST_DEPLOYMENT_IDENTITY_SECRET,
