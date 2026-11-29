@@ -81,7 +81,23 @@ it('delivers a committed intent on a later drain and projects its delivery state
   const deliver = vi
     .fn<HumanNotificationDeliver>()
     .mockResolvedValue('delivered');
-  await store.create(approval('first'));
+  await store.create(
+    approval('first', {
+      summary: 'Review context',
+      payload: { step: 'review' },
+      slaDeadlineAt: new Date(START + 1_000).toISOString(),
+      decidedBy: 'reviewer',
+      decision: 'approve',
+      comment: 'Decision comment',
+      answersSchema: {
+        version: 1,
+        fields: [
+          { id: 'reason', kind: 'text', label: 'Reason', required: true },
+        ],
+      },
+      answers: { reason: 'Answer value' },
+    }),
+  );
   expect(deliver).not.toHaveBeenCalled();
   expect(await service.get('first', operator)).toMatchObject({
     deliveryState: 'pending',
@@ -95,7 +111,16 @@ it('delivers a committed intent on a later drain and projects its delivery state
       recordId: 'first',
       event: 'created',
     }),
-    expect.objectContaining({ id: 'first' }),
+    {
+      id: 'first',
+      workflowId: 'workflow',
+      runId: 'run-first',
+      title: 'Review a request',
+      summary: 'Review context',
+      payload: { step: 'review' },
+      priority: 'normal',
+      slaDeadlineAt: new Date(START + 1_000).toISOString(),
+    },
     expect.any(AbortSignal),
   );
   expect(await service.list({}, operator)).toMatchObject([
@@ -150,6 +175,73 @@ it('queues a separate escalation intent and projects its state after creation ha
   });
 });
 
+it('queues each escalation even when two sweeps use the same timestamp', async () => {
+  const { store, service, drain } = harness();
+  const deliver = vi
+    .fn<HumanNotificationDeliver>()
+    .mockResolvedValue('delivered');
+  const slaDeadlineAt = new Date(START - 1).toISOString();
+  const sweep = () =>
+    sweepSLA(store, { systemPrincipal, now: () => new Date(START) });
+  await store.create(
+    approval('first', {
+      slaDeadlineAt,
+      createdAt: new Date(START - 2).toISOString(),
+    }),
+  );
+  await sweep();
+  await drain(deliver);
+
+  await service.claim('first', { id: 'reviewer', role: 'reviewer' });
+  await store.create(approval('later', { slaDeadlineAt }));
+  expect((await sweep()).map((record) => record.id)).toEqual([
+    'first',
+    'later',
+  ]);
+  expect(await sweep()).toEqual([]);
+  expect(await store.get('first')).toMatchObject({
+    status: 'escalated',
+    deliveryState: 'pending',
+  });
+  expect(await store.get('later')).toMatchObject({ status: 'escalated' });
+
+  await drain(deliver);
+  const firstEscalations = deliver.mock.calls
+    .map(([intent]) => intent)
+    .filter(
+      (intent) => intent.recordId === 'first' && intent.event === 'escalated',
+    );
+  expect(firstEscalations).toHaveLength(2);
+  expect(firstEscalations[0]?.id).not.toBe(firstEscalations[1]?.id);
+});
+
+it('retires closed creation intents and escalation intents for claimed approvals', async () => {
+  const { store, service, advance, drain } = harness();
+  await store.create(approval('closed'));
+  await store.transition('closed', ['pending'], {
+    status: 'approved',
+    updatedAt: new Date(START).toISOString(),
+  });
+  await store.create(
+    approval('claimed', { slaDeadlineAt: new Date(START - 1).toISOString() }),
+  );
+  await sweepSLA(store, { systemPrincipal, now: () => new Date(START) });
+  await service.claim('claimed', { id: 'reviewer', role: 'reviewer' });
+  const deliver = vi
+    .fn<HumanNotificationDeliver>()
+    .mockResolvedValue('delivered');
+
+  await drain(deliver);
+  expect(
+    deliver.mock.calls.map(([intent]) => [intent.recordId, intent.event]),
+  ).toEqual([['claimed', 'created']]);
+  expect(await store.get('closed')).toMatchObject({
+    deliveryState: 'delivered',
+  });
+  advance(60_000);
+  expect(await drain(deliver)).toMatchObject({ due: 0 });
+});
+
 it('deduplicates the intent when an approval create replays a captured suspension', async () => {
   const { store, drain } = harness();
   const deliver = vi
@@ -199,6 +291,7 @@ it('holds the claim through delivery and redelivers the same id after a crash be
     .fn<HumanNotificationDeliver>()
     .mockResolvedValue('delivered');
   sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF state ON ${TABLE}
+    WHEN NEW.state = 'delivered'
     BEGIN SELECT RAISE(ABORT, 'acknowledgement interrupted'); END`);
   const deliver = vi.fn<HumanNotificationDeliver>(async () => {
     await drain(other);
@@ -217,6 +310,41 @@ it('holds the claim through delivery and redelivers the same id after a crash be
   expect(await store.get('first')).toMatchObject({
     deliveryState: 'delivered',
   });
+});
+
+it('counts lost acknowledgements against the retry cap and delivers earlier-due work first', async () => {
+  const { sqlite, store, drain, now, advance } = harness();
+  const deliver = vi
+    .fn<HumanNotificationDeliver>()
+    .mockResolvedValue('delivered');
+  await store.create(approval('first'));
+  sqlite.exec(`CREATE TRIGGER fail_ack BEFORE UPDATE OF state ON ${TABLE}
+    WHEN NEW.record_id = 'first' AND NEW.state = 'delivered'
+    BEGIN SELECT RAISE(ABORT, 'acknowledgement interrupted'); END`);
+
+  await expect(drain(deliver)).rejects.toThrow('acknowledgement interrupted');
+  advance(1);
+  await store.create(
+    approval('later', { createdAt: new Date(now()).toISOString() }),
+  );
+  advance(59_999);
+  for (let claim = 2; claim <= 10; claim++) {
+    await expect(drain(deliver)).rejects.toThrow('acknowledgement interrupted');
+    advance(60_000);
+  }
+
+  expect(await drain(deliver)).toMatchObject({ failed: 1 });
+  expect(await store.get('first')).toMatchObject({ deliveryState: 'failed' });
+  expect(await store.get('later')).toMatchObject({
+    deliveryState: 'delivered',
+  });
+  expect(
+    deliver.mock.calls.map(([intent]) => [intent.recordId, intent.attempts]),
+  ).toEqual([
+    ['first', 1],
+    ['later', 1],
+    ...[2, 3, 4, 5, 6, 7, 8, 9, 10].map((attempt) => ['first', attempt]),
+  ]);
 });
 
 it('aborts a hung delivery after ten seconds and retries it', async () => {

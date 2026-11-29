@@ -180,11 +180,15 @@ When constructing `ApprovalService` or `buildHostApprovalService` directly, supp
 
 ### Durable delivery
 
-Configure `humanNotifications.deliver` and `maintenance.humanNotificationIntervalMs` to deliver human notifications from the [maintenance Durable Object](deployment-reference.md#alarm-driven-maintenance). Flowsafe commits a notification intent in the same D1 batch as each new approval or SLA escalation. You can use `notify` alongside durable delivery.
+Configure `humanNotifications.deliver` and `maintenance.humanNotificationIntervalMs` to deliver human notifications from the [maintenance Durable Object](deployment-reference.md#alarm-driven-maintenance). Flowsafe commits an intent in the same D1 batch as each new approval or SLA escalation. Creation uses the key `approval:<id>:created`. Each escalation uses `approval:<id>:escalated:<count>`, where the approval's counter advances in the same batch. You can use `notify` alongside durable delivery.
 
-Your delivery function receives the intent, the current approval record, and an `AbortSignal`. Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s and retries timeouts. Delivery is at least once. Deduplicate by `intent.id` because a crash after the transport accepts a notification can trigger another delivery with the same ID.
+Flowsafe re-reads the approval before delivery. Creation intents apply while the approval is open. Escalation intents apply while its status is `escalated`. Flowsafe retires obsolete intents without calling the delivery function.
 
-Approval reads include `deliveryState` when an intent is retained and durable notifications are enabled. The state describes the escalation intent when present, or the creation intent otherwise. It is `pending` while delivery is outstanding, `delivered` after acknowledgement, or `failed` after ten unsuccessful attempts.
+Your delivery function receives the intent, an approval projection, and an `AbortSignal`. The projection contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. Project or redact workflow-provided `payload` and `summary` before sending them to a lower-trust channel.
+
+Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s or when the tick budget expires, whichever comes first. Each delivery claim counts toward the ten-attempt limit, including claims that expire after a crash. Delivery uses at-least-once semantics, so deduplicate retries by `intent.id`.
+
+Approval reads include `deliveryState` when an intent is retained and durable notifications are enabled. The state comes from the latest retained escalation intent, or the creation intent if no escalation intent remains. It is `pending` while delivery is outstanding, `delivered` after acknowledgement or retirement, or `failed` when attempts are exhausted.
 
 ## Dashboard and live updates
 

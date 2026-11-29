@@ -1449,6 +1449,11 @@ async function settlementAdminResponse<Env extends FlowsafeWorkerEnv>(
 export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
   config: FlowsafeWorkerConfig<Env>,
 ): FlowsafeWorker<Env> {
+  const humanNotificationInterval =
+    config.maintenance.humanNotificationIntervalMs;
+  if (humanNotificationInterval === 1) {
+    throw new Error('humanNotificationIntervalMs must be at least 2');
+  }
   const epochSource = config.mutationEpoch;
   if (typeof epochSource !== 'function') normalizeMutationEpoch(epochSource);
   const storageTablePrefix = validateTablePrefix(
@@ -1785,37 +1790,60 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         error: 'humanNotification duty requires humanNotifications',
       };
     }
-    try {
-      const epoch = normalizeMutationEpoch(
-        typeof epochSource === 'function' ? epochSource(env) : epochSource,
-      );
-      const fence = await executionFenceForEnv(env).read();
-      assertMutationEpoch(fence, epoch);
-      if (!admitsDrainableExecution(fence)) {
-        return { ok: true, value: undefined };
+    const drain = async (signal: AbortSignal) => {
+      try {
+        const epoch = normalizeMutationEpoch(
+          typeof epochSource === 'function' ? epochSource(env) : epochSource,
+        );
+        const fence = await executionFenceForEnv(env).read();
+        assertMutationEpoch(fence, epoch);
+        if (!admitsDrainableExecution(fence)) return;
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            type: 'human-notification-fence-error',
+            reason: hostErrorText(error, true),
+          }),
+        );
+        return;
       }
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          type: 'human-notification-fence-error',
-          reason: hostErrorText(error, true),
-        }),
-      );
-      return { ok: true, value: undefined };
-    }
-    const store = approvalFactory(env).store();
-    const result = await drainHumanNotifications({
-      db: env.DB,
-      getApproval: (id) => store.get(id),
-      deliver: notifications.deliver(env),
+      if (signal.aborted) return;
+      const store = approvalFactory(env).store();
+      return drainHumanNotifications({
+        db: env.DB,
+        getApproval: (id) => store.get(id),
+        deliver: notifications.deliver(env),
+        signal,
+      });
+    };
+    const maxBudgetMs = 20_000;
+    const budgetMs =
+      humanNotificationInterval === undefined
+        ? maxBudgetMs
+        : Math.min(maxBudgetMs, Math.floor(humanNotificationInterval / 2));
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(undefined);
+        controller.abort();
+      }, budgetMs);
     });
-    console.log(
-      JSON.stringify({
-        type: 'human-notification',
-        trigger: 'humanNotification',
-        result,
-      }),
-    );
+    try {
+      const result = await Promise.race([drain(controller.signal), deadline]);
+      if (result || controller.signal.aborted) {
+        console.log(
+          JSON.stringify({
+            type: 'human-notification',
+            trigger: 'humanNotification',
+            result,
+            budgetExhausted: controller.signal.aborted || undefined,
+          }),
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
     return { ok: true, value: undefined };
   }
 
@@ -2634,22 +2662,27 @@ export function createFlowsafeMaintenanceDurableObject<
       await verifyDurableObjectDeploymentIdentity(this.#state, this.#env);
       const now = Date.now();
       const health = await this.#health(now);
-      const duty = DUTY_ORDER.find((candidate) => {
-        const dueAt = nextAt(health, candidate);
-        return (
+      let duty: MaintenanceDuty | undefined;
+      let dueAt = Infinity;
+      for (const candidate of DUTY_ORDER) {
+        const candidateAt = nextAt(health, candidate);
+        if (
           intervals[candidate] !== undefined &&
-          dueAt !== undefined &&
-          dueAt <= now
-        );
-      });
+          candidateAt !== undefined &&
+          candidateAt <= now &&
+          candidateAt < dueAt
+        ) {
+          duty = candidate;
+          dueAt = candidateAt;
+        }
+      }
       if (!duty) {
         await this.#persistAndArm(health, nextAlarmAt(health, intervals));
         return;
       }
 
       const interval = intervals[duty];
-      const dueAt = nextAt(health, duty);
-      if (interval === undefined || dueAt === undefined) {
+      if (interval === undefined) {
         throw new Error(`maintenance duty '${duty}' has no schedule`);
       }
       setNextAt(health, duty, advancePast(dueAt, interval, now));

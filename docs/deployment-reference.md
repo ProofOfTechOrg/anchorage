@@ -304,7 +304,7 @@ The fixed maintenance Durable Object schedules these independent duties:
 7. Remote-step notification recovery, when enabled
 8. Remote-step expiry, when enabled
 
-Each alarm persists its successor before running exactly one due duty. If several duties are due, the object schedules an immediate follow-up alarm. A termination during one duty cannot starve another duty or break the alarm chain.
+Each alarm persists its successor before running the duty with the earliest due time. Duties with the same due time run in the order listed above. If several duties are due, the object schedules an immediate follow-up alarm.
 
 Within the purge invocation, each domain is failure-isolated:
 
@@ -317,9 +317,9 @@ Within the purge invocation, each domain is failure-isolated:
 - terminal background tasks;
 - host-owned extra duties.
 
-For [durable human notifications](approval-system.md#durable-delivery), configure `humanNotifications.deliver` to return the delivery function for the current environment. Set `maintenance.humanNotificationIntervalMs` to a positive integer in milliseconds and pass `humanNotifications` in the runner lifecycle configuration as well. The approval D1 binding must support transactional `batch`. Flowsafe creates `flowsafe_human_notification_intents` on demand.
+For [durable human notifications](approval-system.md#durable-delivery), configure `humanNotifications.deliver` to return the delivery function for the current environment. Set `maintenance.humanNotificationIntervalMs` to an integer of at least 2 ms and pass `humanNotifications` in the runner lifecycle configuration as well. The approval D1 binding must support transactional `batch`. Flowsafe creates `flowsafe_human_notification_intents` on demand.
 
-The duty runs while the execution fence is `open` or `draining` and attempts up to 25 intents per tick. Pending intents appear as `pending-human-notifications` in the drain inventory, including those awaiting a retry or held by a delivery claim. Read `nextHumanNotificationAt`, `lastHumanNotificationAt`, `lastHumanNotificationAttemptAt`, and `lastHumanNotificationError` at `GET /admin/maintenance-status`.
+The duty runs while the execution fence is `open` or `draining` and processes up to 25 intents per tick. Each tick stops waiting after half the configured interval, rounded down, or 20s, whichever is shorter. Pending intents appear as `pending-human-notifications` in the drain inventory, including those awaiting a retry or held by a delivery claim. Read `nextHumanNotificationAt`, `lastHumanNotificationAt`, `lastHumanNotificationAttemptAt`, and `lastHumanNotificationError` at `GET /admin/maintenance-status`.
 
 If your host uses a remote-step journal, configure `remoteStepExpiryTick` to return `createRemoteStepExpirySweep({ journal })` from `@proofoftech/flowsafe/host-kit`. Set `maintenance.remoteStepExpiryIntervalMs` to a positive integer in milliseconds. Configure both settings to enable the duty. The duty runs while the execution fence is `open` or `draining`.
 

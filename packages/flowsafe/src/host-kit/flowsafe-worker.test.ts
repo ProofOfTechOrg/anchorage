@@ -1811,6 +1811,108 @@ describe('createFlowsafeWorker maintenance duties', () => {
     });
   });
 
+  it('shares the notification tick budget across deliveries and leaves further intents pending', async () => {
+    const now = 100_000;
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      vi.setSystemTime(now);
+      capturedLogs();
+      const { env } = makeEnv();
+      const store = approvalStoreFactoryFor(env.DB, undefined, true).store();
+      for (const [index, id] of ['first', 'second', 'third'].entries()) {
+        const at = new Date(now - 3 + index).toISOString();
+        await store.create({
+          id,
+          workflowId: 'wf',
+          runId: `run-${id}`,
+          title: 'Review a request',
+          connectors: [],
+          priority: 'normal',
+          status: 'pending',
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+      const firstDelivery = workerDeferredSignal();
+      const signals: AbortSignal[] = [];
+      const worker = makeWorker({
+        maintenance: {
+          ...config.maintenance,
+          humanNotificationIntervalMs: 1_000,
+        },
+        humanNotifications: {
+          deliver: () => async (_intent, _record, signal) => {
+            signals.push(signal);
+            const result = new Promise<'delivered'>((resolve) => {
+              setTimeout(() => resolve('delivered'), 300);
+            });
+            firstDelivery.release();
+            return result;
+          },
+        },
+      });
+
+      const tick = worker.runMaintenanceDuty('humanNotification', env);
+      await firstDelivery.promise;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, false]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signals.map((signal) => signal.aborted)).toEqual([false, true]);
+      await tick;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(signals).toHaveLength(2);
+      expect(await store.get('third')).toMatchObject({
+        deliveryState: 'pending',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('runs the oldest due maintenance duty when an earlier duty is due again', async () => {
+    const now = 100_000;
+    const interval = 1_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    capturedLogs();
+    const { env } = makeEnv();
+    const recovery = vi.fn(async () => undefined);
+    const expiry = vi.fn(async () => undefined);
+    const tick = vi.fn(async () => {
+      clock.mockReturnValue(Date.now() + interval + 1);
+    });
+    const Maintenance = createFlowsafeMaintenanceDurableObject({
+      ...config,
+      maintenance: {
+        ...config.maintenance,
+        sweepIntervalMs: interval,
+        tickIntervalMs: interval,
+        remoteStepRecoveryIntervalMs: interval,
+        remoteStepExpiryIntervalMs: interval,
+      },
+      scheduleTick: () => tick,
+      remoteStepRecoveryTick: () => recovery,
+      remoteStepExpiryTick: () => expiry,
+    });
+    const maintenance = new Maintenance(maintenanceState(), env);
+    const headers = deploymentIdentityHeaders(env.DEPLOYMENT_IDENTITY_SECRET);
+    await maintenance.fetch(
+      new Request('http://maintenance/ensure', { method: 'POST', headers }),
+    );
+
+    for (let alarm = 0; alarm < 8; alarm++) await maintenance.alarm();
+
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(expiry).toHaveBeenCalledOnce();
+    expect(tick).toHaveBeenCalledOnce();
+    const status = await maintenance.fetch(
+      new Request('http://maintenance/status', { headers }),
+    );
+    expect(await status.json()).toMatchObject({
+      lastDeadlineAttemptAt: now + interval + 1,
+      lastSweepAttemptAt: now + interval + 1,
+    });
+  });
+
   it('idles human notification delivery behind the fence and drains when it reopens', async () => {
     const { env } = makeEnv();
     const deliver = vi.fn(async () => 'delivered' as const);
@@ -1843,7 +1945,7 @@ describe('createFlowsafeWorker maintenance duties', () => {
       await worker.runMaintenanceDuty('humanNotification', env),
     ).toMatchObject({ ok: true });
     expect(deliver).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ event: 'created', attempts: 0 }),
+      expect.objectContaining({ event: 'created', attempts: 1 }),
       expect.objectContaining({ runId: 'run-request' }),
       expect.any(AbortSignal),
     );

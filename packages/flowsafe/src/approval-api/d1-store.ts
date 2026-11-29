@@ -93,6 +93,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     claimed_at TEXT,
     decided_at TEXT,
     escalated_at TEXT,
+    notification_escalation_count INTEGER,
     sla_deadline_at TEXT
   )`,
   `DROP INDEX IF EXISTS ${TABLE}_open_step`,
@@ -530,6 +531,7 @@ export async function createApprovalSchema(
     'resumed_at',
     'resume_count',
     'run_scoped',
+    'notification_escalation_count',
   ]) {
     try {
       await db
@@ -774,7 +776,9 @@ export class D1ApprovalStore implements ApprovalStore {
     if (!this.#notificationBatch) return '*';
     return `*, (SELECT state FROM ${HUMAN_NOTIFICATION_INTENTS_TABLE}
       WHERE record_kind = 'approval' AND record_id = ${TABLE}.id
-      ORDER BY event DESC LIMIT 1) AS delivery_state`;
+      ORDER BY event DESC, CAST(SUBSTR(
+        operation_key, LENGTH('approval:' || record_id || ':escalated:') + 1
+      ) AS INTEGER) DESC LIMIT 1) AS delivery_state`;
   }
 
   async metrics(nowMs: number): Promise<ApprovalMetrics> {
@@ -795,6 +799,11 @@ export class D1ApprovalStore implements ApprovalStore {
     if (from.length === 0) return null;
     await this.#ready();
     const { sets, values } = buildPatchSets(patch);
+    if (this.#notificationBatch && options.humanNotification) {
+      sets.push(
+        'notification_escalation_count = COALESCE(notification_escalation_count, 0) + 1',
+      );
+    }
     const decisionFence =
       options.requireRunDecidable && this.#workflowSnapshotTable
         ? `

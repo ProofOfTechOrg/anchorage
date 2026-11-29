@@ -11,6 +11,7 @@ import {
   type ApprovalDatabase,
   type ApprovalPreparedStatement,
   type ApprovalRecord,
+  OPEN_STATUSES,
   HUMAN_NOTIFICATION_INTENTS_TABLE as TABLE,
 } from './types.js';
 
@@ -23,10 +24,26 @@ export interface HumanNotificationIntent {
   attempts: number;
 }
 
-/** Deliver at least once. Use intent.id to deduplicate repeated attempts. */
+type HumanNotificationApproval = Pick<
+  ApprovalRecord,
+  | 'id'
+  | 'workflowId'
+  | 'runId'
+  | 'title'
+  | 'summary'
+  | 'payload'
+  | 'priority'
+  | 'slaDeadlineAt'
+>;
+
+/**
+ * Use intent.id to deduplicate repeated delivery attempts.
+ * The workflow-provided payload and summary can contain sensitive context.
+ * Project or redact them before sending to a lower-trust channel.
+ */
 export type HumanNotificationDeliver = (
   intent: HumanNotificationIntent,
-  record: ApprovalRecord,
+  record: HumanNotificationApproval,
   signal: AbortSignal,
 ) => Promise<'delivered' | 'retry'>;
 
@@ -104,16 +121,18 @@ export function prepareApprovalNotification(
   at: string,
 ): ApprovalPreparedStatement {
   const time = Date.parse(at);
+  const escalationSuffix =
+    event === 'escalated' ? " || ':' || notification_escalation_count" : '';
   return db
     .prepare(`INSERT INTO ${TABLE}
     (id, operation_key, record_kind, record_id, event, state,
      next_attempt_at, created_at, updated_at)
-    SELECT ?, ?, 'approval', ?, ?, 'pending', ?, ?, ?
-    WHERE changes() = 1 AND EXISTS (SELECT 1 FROM ${APPROVALS_TABLE} WHERE id = ?)`)
+    SELECT ?, ?${escalationSuffix}, 'approval', id, ?, 'pending', ?, ?, ?
+    FROM ${APPROVALS_TABLE} WHERE id = ? AND changes() = 1
+    ON CONFLICT(operation_key) DO NOTHING`)
     .bind(
       crypto.randomUUID(),
       `approval:${recordId}:${event}`,
-      recordId,
       event,
       time,
       time,
@@ -122,23 +141,26 @@ export function prepareApprovalNotification(
     );
 }
 
-type DeliveryOutcome = 'delivered' | 'retry' | 'timeout' | 'error';
+type DeliveryOutcome = 'delivered' | 'retry' | 'timeout' | 'error' | 'not-open';
 
 async function attemptDelivery(
   deliver: HumanNotificationDeliver,
   intent: HumanNotificationIntent,
-  record: ApprovalRecord,
+  record: HumanNotificationApproval,
+  tickSignal: AbortSignal | undefined,
 ): Promise<DeliveryOutcome> {
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abortDelivery!: () => void;
   const timeout = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => {
+    abortDelivery = () => {
       resolve('timeout');
       controller.abort(
         new DOMException('notification delivery timed out', 'TimeoutError'),
       );
-    }, DELIVERY_TIMEOUT_MS);
+    };
   });
+  const timer = setTimeout(abortDelivery, DELIVERY_TIMEOUT_MS);
+  tickSignal?.addEventListener('abort', abortDelivery, { once: true });
   try {
     const result = await Promise.race([
       deliver(intent, record, controller.signal),
@@ -150,6 +172,7 @@ async function attemptDelivery(
     return controller.signal.aborted ? 'timeout' : 'error';
   } finally {
     clearTimeout(timer);
+    tickSignal?.removeEventListener('abort', abortDelivery);
   }
 }
 
@@ -157,22 +180,26 @@ export async function drainHumanNotifications(options: {
   db: ApprovalDatabase;
   getApproval: (id: string) => Promise<ApprovalRecord | null>;
   deliver: HumanNotificationDeliver;
+  signal?: AbortSignal;
   now?: () => number;
 }): Promise<{
   due: number;
   delivered: number;
+  retired: number;
   retried: number;
   failed: number;
 }> {
-  const { db, deliver, getApproval, now = Date.now } = options;
+  const { db, deliver, getApproval, signal, now = Date.now } = options;
+  const counts = { due: 0, delivered: 0, retired: 0, retried: 0, failed: 0 };
   await ensureHumanNotificationSchema(db);
+  if (signal?.aborted) return counts;
   const dueAt = now();
   const { results } = await db
     .prepare(`SELECT id FROM ${TABLE} AS intent
     WHERE record_kind = 'approval' AND state = 'pending' AND next_attempt_at <= ?
       AND (claimed_until IS NULL OR claimed_until <= ?)
       AND EXISTS (SELECT 1 FROM ${APPROVALS_TABLE} WHERE id = intent.record_id)
-    ORDER BY next_attempt_at, id LIMIT ?`)
+    ORDER BY next_attempt_at, attempts, id LIMIT ?`)
     .bind(dueAt, dueAt, MAX_PER_TICK)
     .all<{ id: string }>()
     .catch((error: unknown) => {
@@ -180,20 +207,34 @@ export async function drainHumanNotifications(options: {
         return { results: [] };
       throw error;
     });
-  const counts = { due: results.length, delivered: 0, retried: 0, failed: 0 };
+  counts.due = results.length;
+  const exhausted = `attempts >= ${DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS}`;
   for (const { id } of results) {
+    if (signal?.aborted) break;
     const claimedAt = now();
     const claimedUntil = claimedAt + CLAIM_MS;
+    // Move the due time with the claim so a crash leaves older due work ahead.
     const row = await db
-      .prepare(`UPDATE ${TABLE} SET claimed_until = ?
+      .prepare(`UPDATE ${TABLE}
+      SET state = CASE WHEN ${exhausted} THEN 'failed' ELSE 'pending' END,
+          claimed_until = CASE WHEN ${exhausted} THEN NULL ELSE ? END,
+          attempts = CASE WHEN ${exhausted} THEN attempts ELSE attempts + 1 END,
+          next_attempt_at = ?,
+          updated_at = ?,
+          last_error = CASE WHEN ${exhausted} THEN 'claim-expired' ELSE last_error END
       WHERE id = ? AND state = 'pending' AND next_attempt_at <= ?
         AND (claimed_until IS NULL OR claimed_until <= ?)
       RETURNING id, record_kind, record_id, event, state, attempts`)
-      .bind(claimedUntil, id, claimedAt, claimedAt)
+      .bind(claimedUntil, claimedUntil, claimedAt, id, claimedAt, claimedAt)
       .first<IntentRow>();
     if (!row) continue;
+    if (row.state === 'failed') {
+      counts.failed++;
+      continue;
+    }
+    if (signal?.aborted) break;
     const record = await getApproval(row.record_id);
-    if (!record) continue;
+    if (signal?.aborted) break;
     const intent: HumanNotificationIntent = {
       id: row.id,
       recordKind: row.record_kind,
@@ -202,36 +243,59 @@ export async function drainHumanNotifications(options: {
       state: row.state,
       attempts: row.attempts,
     };
-    const outcome = await attemptDelivery(deliver, intent, record);
-    const attempts = row.attempts + 1;
+    let outcome: DeliveryOutcome = 'not-open';
+    if (
+      record &&
+      (row.event === 'escalated'
+        ? record.status === 'escalated'
+        : OPEN_STATUSES.includes(record.status))
+    ) {
+      outcome = await attemptDelivery(
+        deliver,
+        intent,
+        {
+          id: record.id,
+          workflowId: record.workflowId,
+          runId: record.runId,
+          title: record.title,
+          summary: record.summary,
+          payload: record.payload,
+          priority: record.priority,
+          slaDeadlineAt: record.slaDeadlineAt,
+        },
+        signal,
+      );
+    }
     const state =
-      outcome === 'delivered'
+      outcome === 'delivered' || outcome === 'not-open'
         ? 'delivered'
-        : attempts >= DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS
+        : row.attempts >= DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS
           ? 'failed'
           : 'pending';
     const updatedAt = now();
     const nextAttemptAt =
       state === 'pending'
-        ? updatedAt + notificationRetryDelayMs(attempts)
+        ? updatedAt + notificationRetryDelayMs(row.attempts)
         : updatedAt;
     const result = await db
       .prepare(`UPDATE ${TABLE}
-      SET state = ?, attempts = ?, next_attempt_at = ?, claimed_until = NULL,
+      SET state = ?, next_attempt_at = ?, claimed_until = NULL,
           last_error = ?, updated_at = ?
-      WHERE id = ? AND state = 'pending' AND claimed_until = ?`)
+      WHERE id = ? AND state = 'pending' AND claimed_until = ? AND attempts = ?`)
       .bind(
         state,
-        attempts,
         nextAttemptAt,
         outcome === 'delivered' ? null : outcome,
         updatedAt,
         row.id,
         claimedUntil,
+        row.attempts,
       )
       .run();
-    if (d1Changes(result) === 1)
-      counts[state === 'pending' ? 'retried' : state]++;
+    if (d1Changes(result) === 1) {
+      const count = outcome === 'not-open' ? 'retired' : state;
+      counts[count === 'pending' ? 'retried' : count]++;
+    }
   }
   return counts;
 }
