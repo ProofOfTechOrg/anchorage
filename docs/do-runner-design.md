@@ -177,6 +177,18 @@ Schedule pause and delete, objective clear, reads, termination, cancellation, an
 
 A refused request returns `503` with `reason.code: 'EXECUTION_FENCED'` and the current state. `proof-only` admits only proof-bound operations: webhook and poll ingress cannot identify the target run and remain blocked. The package enforces state names, compare-and-set (CAS), and proof-key requirements, while the host owns transition policy.
 
+#### Draining a 0.31.0 runner
+
+Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps` or `abandoned-start-reservations` categories.
+
+For a 0.31.0 inventory, import `classifyLegacyDrainRow` from `@proofoftech/flowsafe/host-kit/maintenance-capability`. In each sweep, collect the run IDs from the second element of the `key` in every page of `runs`. Include every deployment whose storage prefix shares the database. Pass `{ runIds, coversEveryPrefix: true }` as `liveRuns` only when that sweep covers them all. Pass the observed version, category, entry, and current time in milliseconds to the classifier. Keep every `blocking` row in the drain proof.
+
+The classifier can pass a pending or dispatched remote step, or a workflow step with a retained result, 15 minutes after its deadline if the run is absent from `liveRuns` and the detail shows no operation. It can also pass a `started` reservation 15 minutes after its last update if it has no run ID or its run is absent from that set. The reservation detail omits the start token and binding, so this is evidence of age and run liveness. Use the reservation verdict where starts use D1 and each prefix has a maintenance pass configured. Bound reservations outside D1 still require settlement by their owner.
+
+Classify both complete sweeps at least 60 seconds apart in `draining`, then classify the re-sweep in `migration-locked`. Stop executors that post remote-step results before taking the post-lock sweep. The 0.31.0 `recordResult` checks neither the deadline nor the fence, so a consumed permit can still produce a retained result after the lock.
+
+After promotion, run the replacement runner's reservation maintenance for each D1 prefix and enable its remote-step expiry duty for each journal. The expiry duty processes a bounded batch per pass. If you roll back, keep using the classifier with the 0.31.0 index. The v5 detail identifies `failed` steps settled as `deadline-expired` or `terminal-not-success` with no operation state, so they can pass even if 0.31.0 lists them as work. The v4 detail omits the outcome, and those rows block. Abandoned start reservations read as settled after rollback.
+
 ### Start a run idempotently
 
 An idempotent start stores a caller-supplied `idempotencyKey` before execution and binds it to one server-minted run ID. Callers never supply a run ID. `POST /runs` continues to return `400` when its body contains `runId`; the key is the request handle, not the run identity.

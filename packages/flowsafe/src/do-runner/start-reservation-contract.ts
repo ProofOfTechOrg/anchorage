@@ -19,6 +19,9 @@ export const BOUND_RESERVATION_SETTLEMENT_AGE_MS = 900_000;
 
 export const UNBOUND_RESERVATION_SQL =
   "start_token IS '' AND start_table_prefix IS NULL AND start_workflow_id IS NULL";
+export const LEGACY_RESERVATION_SQL =
+  'start_token IS NULL AND start_table_prefix IS NULL AND start_workflow_id IS NULL';
+export const ABANDONABLE_RESERVATION_SQL = `(${UNBOUND_RESERVATION_SQL} OR (${LEGACY_RESERVATION_SQL} AND run_id = ''))`;
 
 export const START_RESERVATION_STATES = [
   'reserved',
@@ -375,20 +378,21 @@ export function reservationFromRow(
     created_at: createdAt,
     updated_at: updatedAt,
   } = row;
+  const binding = reservationBinding(row, schemaStage);
   if (
     typeof key !== 'string' ||
     !isExecutionPrincipalKind(ownerKind) ||
     !isExecutionPrincipalId(ownerId) ||
     !isStartTargetKind(targetKind) ||
     typeof targetId !== 'string' ||
-    !isPathSafeId(runId) ||
+    (!isPathSafeId(runId) &&
+      !(runId === '' && state === 'terminal' && binding.kind === 'legacy')) ||
     !isStartReservationState(state) ||
     !isEpochMs(createdAt) ||
     !isEpochMs(updatedAt)
   ) {
     throw new Error('start reservation row is malformed');
   }
-  const binding = reservationBinding(row, schemaStage);
   return {
     key,
     owner: { kind: ownerKind, id: ownerId },
