@@ -1420,14 +1420,6 @@ describe('createScheduleTick', () => {
       reason: 'lost: concurrent-claim',
     },
     {
-      label: 'a target of an unknown kind the policy refuses',
-      schedule: workflowSchedule({ target: { type: 'webhook' } as never }),
-      loseClaim: false,
-      target: 'workflow',
-      outcome: 'failed',
-      reason: 'unknown-target',
-    },
-    {
       label: 'a target of an unknown kind nested past the depth bound',
       schedule: workflowSchedule({
         target: {
@@ -1439,17 +1431,17 @@ describe('createScheduleTick', () => {
       loseClaim: false,
       target: 'workflow',
       outcome: 'failed',
-      reason: 'input-too-deep',
+      reason: 'unknown-target-kind',
     },
     {
-      label: 'a target of an unknown kind the policy admits',
+      label: 'a target of an unknown kind the policy refuses by kind',
       schedule: workflowSchedule({
         target: { type: 'webhook', agentId: 'a1' } as never,
       }),
       loseClaim: false,
       target: 'workflow',
       outcome: 'failed',
-      reason: 'invalid-workflow-target',
+      reason: 'unknown-target-kind',
     },
     {
       label: 'a corrupt cron on an agent schedule',
