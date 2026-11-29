@@ -960,6 +960,7 @@ describe('connector unknown fields', () => {
       evaluators: [tenantIsolation()],
       idempotencyStore: new InMemoryIdempotencyStore(),
       rateLimitStore: new InMemoryRateLimitStore(),
+      rateLimitStoreFailure: 'deny',
       audit: new AuditLogger(),
       fetch: async () => new Response(null),
       credentialHeaders: ['X-API-Key'],
@@ -1205,6 +1206,13 @@ const POLICY_READ_CASES: Record<
   rateLimitStore: {
     permissions: { sideEffect: 'write', rateLimit: '2/min' },
     policies: { rateLimitStore: new InMemoryRateLimitStore() },
+  },
+  rateLimitStoreFailure: {
+    permissions: { sideEffect: 'write', rateLimit: '2/min' },
+    policies: {
+      rateLimitStore: new InMemoryRateLimitStore(),
+      rateLimitStoreFailure: 'deny',
+    },
   },
   networkEgress: {
     policies: { networkEgress: { allowedDomains: ['api.salesforce.com'] } },
