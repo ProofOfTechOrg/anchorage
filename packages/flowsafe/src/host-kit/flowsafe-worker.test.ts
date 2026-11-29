@@ -1712,7 +1712,7 @@ describe('createFlowsafeWorker maintenance duties', () => {
     env.MAINTENANCE = {
       idFromName: (name) => name,
       get: () => ({
-        fetch: (url, init) => maintenance.fetch(new Request(url, init)),
+        fetch: (input, init) => maintenance.fetch(new Request(input, init)),
       }),
     };
 
