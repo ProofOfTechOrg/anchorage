@@ -59,7 +59,6 @@ import {
   subscriptionStoreFactory,
   threadStateStore,
 } from './storage.js';
-import { WORKFLOWS } from './workflows.js';
 
 export {
   StarterBackgroundTasks,
@@ -142,7 +141,6 @@ async function handleBackgroundRoutes(
 
 const workerConfig = {
   ...starterRunnerLifecycleConfig,
-  workflows: WORKFLOWS,
   buildVerifier,
   ...starterMaintenanceConfig,
   preRoutes: async (request, env, _ctx, kit) => {

@@ -12,8 +12,10 @@ import { durableKeyValueStorageFixture } from '../../test-support/durable-key-va
 import {
   ApprovalService,
   D1ResourceOwnershipStore,
+  type ExecutionPrincipal,
   encodeExecutionPrincipal,
 } from '../approval-api/index.js';
+import { DURABLE_AGENTIC_LOOP_WORKFLOW_ID } from '../durable-agent-workflow-id.js';
 import { reconcileApprovalsForSummary } from '../host-kit/approval-bridge.js';
 import {
   createDoRunTopology,
@@ -21,9 +23,12 @@ import {
 } from '../host-kit/do-run-topology.js';
 import {
   createFlowsafeRunnerLifecycle,
+  type FlowsafeRunnerLifecycleConfig,
   type FlowsafeWorkerEnv,
 } from '../host-kit/flowsafe-worker.js';
 import { approvalStoreFactoryFor } from '../host-kit/host-approval-service.js';
+import { RunRouteError } from '../host-kit/run-route-error.js';
+import type { WorkflowMeta } from '../host-kit/workflow-meta.js';
 import type { DurableObjectRunnerState } from './cf-types.js';
 import { ChildRunLedger } from './child-run-ledger.js';
 import {
@@ -39,6 +44,8 @@ import {
   DurableObjectRunner,
   type WorkflowVersion,
 } from './durable-object.js';
+import { RunStartPendingError } from './execution-admission.js';
+import { executionFenceFor } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
 import {
@@ -53,8 +60,14 @@ import type {
   RequestContextProvider,
   RunSummary,
 } from './runtime.js';
-import { SUSPENSION_TIMEOUT_RESUME_KEY } from './suspension-deadline.js';
-import { CHILDREN_RESUME_KEY } from './suspension-kinds.js';
+import {
+  SUSPENSION_DEADLINE_PAYLOAD_KEY,
+  SUSPENSION_TIMEOUT_RESUME_KEY,
+} from './suspension-deadline.js';
+import {
+  CHILDREN_RESUME_KEY,
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
+} from './suspension-kinds.js';
 
 const ROOT_RUN_ID = 'root-run';
 const OWNER = { kind: 'human', id: 'owner', role: 'operator' } as const;
@@ -70,6 +83,12 @@ const START_REQUEST = {
   key: 'work',
   inputData: {},
 } satisfies ChildRunStartRequest;
+const CHILD_META: WorkflowMeta = {
+  id: 'child',
+  title: 'Child',
+  description: 'Child workflow fixture',
+  sampleInput: {},
+};
 
 type StepBody = (args: {
   abortSignal: AbortSignal;
@@ -81,9 +100,13 @@ type StepBody = (args: {
 
 function fixture(options: {
   parent: StepBody;
+  nestedParent?: boolean;
+  parentRequiresApproval?: boolean;
   child?: StepBody;
   childRuns?: ChildRunLimits;
   beforeStartChild?: BeforeStartChild;
+  beforeStart?: FlowsafeRunnerLifecycleConfig<FlowsafeWorkerEnv>['beforeStart'];
+  workflows?: readonly WorkflowMeta[];
   workflowVersion?: WorkflowVersion;
   requestContextForRun?: RequestContextProvider;
   childRunTopology?: (
@@ -119,6 +142,8 @@ function fixture(options: {
       return createFlowsafeRunnerLifecycle(
         {
           systemPrincipalId: 'reconciler',
+          workflows: options.workflows ?? [CHILD_META],
+          beforeStart: options.beforeStart,
           beforeStartChild: beforeStartChild
             ? () => beforeStartChild
             : undefined,
@@ -138,37 +163,50 @@ function fixture(options: {
       for (const [workflowId, body] of [
         ['parent', options.parent],
         ['child', options.child ?? (async () => ({ value: 'child output' }))],
+        [DURABLE_AGENTIC_LOOP_WORKFLOW_ID, options.child ?? (async () => ({}))],
       ] as const) {
-        createWorkflow({
+        const step = createStep({
+          id: 'work',
+          inputSchema: input,
+          outputSchema: output,
+          suspendSchema: z.record(z.string(), z.unknown()),
+          resumeSchema:
+            workflowId === 'parent' && options.parentRequiresApproval
+              ? z.object({ approved: z.boolean() })
+              : z.record(z.string(), z.unknown()),
+          execute: ({
+            abortSignal,
+            inputData,
+            suspend,
+            resumeData,
+            requestContext,
+          }) =>
+            body({
+              abortSignal,
+              inputData,
+              suspend: async (payload = { reason: 'review' }) =>
+                suspend(payload),
+              resumeData,
+              requestContext,
+            }),
+        });
+        const workflow = createWorkflow({
           id: workflowId,
           inputSchema: input,
           outputSchema: output,
-        })
-          .then(
-            createStep({
-              id: 'work',
-              inputSchema: input,
-              outputSchema: output,
-              suspendSchema: z.record(z.string(), z.unknown()),
-              resumeSchema: z.record(z.string(), z.unknown()),
-              execute: ({
-                abortSignal,
-                inputData,
-                suspend,
-                resumeData,
-                requestContext,
-              }) =>
-                body({
-                  abortSignal,
-                  inputData,
-                  suspend: async (payload = { reason: 'review' }) =>
-                    suspend(payload),
-                  resumeData,
-                  requestContext,
-                }),
-            }),
-          )
-          .commit();
+        });
+        if (workflowId === 'parent' && options.nestedParent) {
+          const nested = createWorkflow({
+            id: 'nested',
+            inputSchema: input,
+            outputSchema: output,
+          })
+            .then(step)
+            .commit();
+          workflow.then(nested).commit();
+        } else {
+          workflow.then(step).commit();
+        }
       }
       return runtime;
     }
@@ -245,12 +283,15 @@ function fixture(options: {
     wake: (workflowId: string, runId: string) =>
       runnerFor(`${workflowId}:${runId}`).alarm(),
     flushQueued: async () => {
-      for (const pending of queued) await pending;
-      queued.length = 0;
+      for (let batches = 0; queued.length > 0; batches++) {
+        if (batches === 10) throw new Error('run duties did not converge');
+        for (const pending of queued.splice(0)) await pending;
+      }
     },
     startParent: (
       startOptions: {
         deadlineMs?: number;
+        principal?: ExecutionPrincipal;
         runRequester?: typeof HUMAN_REQUESTER;
       } = {},
       runId = ROOT_RUN_ID,
@@ -262,6 +303,14 @@ function fixture(options: {
         principal: OWNER,
         ...startOptions,
       }),
+    resumeApproved: (workflowId: string, runId: string, deadlineMs?: number) =>
+      topology.resume(
+        workflowId,
+        runId,
+        { resumeData: { approved: true }, deadlineMs },
+        OPERATOR.id,
+        OPERATOR.kind,
+      ),
     resumeParent: (extraHeader: string) => {
       const parent = objects.get(`parent:${ROOT_RUN_ID}`);
       if (!parent) throw new Error('missing parent object');
@@ -292,6 +341,14 @@ async function refusal(operation: Promise<unknown>): Promise<string> {
   throw new Error('expected child start to be refused');
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
 async function expectRefused(
   h: ReturnType<typeof fixture>,
   childKey: string,
@@ -310,6 +367,293 @@ describe('child workflow starts', () => {
     expect(() => childRuns()).toThrow();
   });
 
+  it.each([
+    { gate: 'catalog', workflows: [], principal: OWNER },
+    {
+      gate: 'workflow role',
+      workflows: [{ ...CHILD_META, allowedRoles: ['admin'] as const }],
+      principal: OWNER,
+    },
+    {
+      gate: 'start role',
+      workflows: [{ ...CHILD_META, allowedRoles: ['viewer'] as const }],
+      principal: { ...OWNER, role: 'viewer' } as const,
+    },
+  ])('refuses child starts at the public $gate gate', async ({
+    workflows,
+    principal,
+  }) => {
+    const forwardChildStart = vi.fn();
+    const h = fixture({
+      workflows,
+      forwardChildStart,
+      parent: async () => ({
+        code: await refusal(childRuns().start(START_REQUEST)),
+      }),
+    });
+    await expect(h.startParent({ principal })).resolves.toMatchObject({
+      status: 'success',
+      result: { code: 'HOST_REFUSED' },
+    });
+    await expectRefused(h, 'work', 'HOST_REFUSED');
+    expect(forwardChildStart).not.toHaveBeenCalled();
+  });
+
+  it('applies beforeStart to the registered owner when another principal resumes the parent', async () => {
+    const beforeStart = vi.fn<
+      NonNullable<
+        FlowsafeRunnerLifecycleConfig<FlowsafeWorkerEnv>['beforeStart']
+      >
+    >(async (context) => {
+      if (context.actor.role === 'operator')
+        throw new RunRouteError(403, 'denied');
+    });
+    const h = fixture({
+      beforeStart,
+      parent: async ({ resumeData, suspend }) =>
+        resumeData
+          ? { code: await refusal(childRuns().start(START_REQUEST)) }
+          : suspend(),
+    });
+    await h.startParent();
+    await expect(
+      h.resumeApproved('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { code: 'HOST_REFUSED' },
+    });
+    expect(beforeStart).toHaveBeenCalledWith(
+      expect.objectContaining({ principal: OWNER }),
+      expect.anything(),
+      'child',
+      {},
+      undefined,
+    );
+    await expectRefused(h, 'work', 'HOST_REFUSED');
+  });
+
+  it('returns the admission while the child is still executing its first leg', async () => {
+    const childEntered = deferred<void>();
+    const finishChild = deferred<{ value: string }>();
+    const h = fixture({
+      parent: async ({ suspend }) =>
+        suspend({ child: await childRuns().start(START_REQUEST) }),
+      child: async () => {
+        childEntered.resolve();
+        return finishChild.promise;
+      },
+    });
+    try {
+      const parent = await h.startParent();
+      await childEntered.promise;
+      expect(parent).toMatchObject({ status: 'suspended' });
+      const [row] = await h.ledger.list(PARENT_ADDRESS);
+      expect(row).toMatchObject({ state: 'started' });
+      if (!row) throw new Error('missing child run');
+      finishChild.resolve({ value: 'finished' });
+      await expect(
+        h.topology.dispatchStatus('child', row.childRunId),
+      ).resolves.toMatchObject({
+        status: 'success',
+        result: { value: 'finished' },
+      });
+      await expect(h.ledger.getByRunId(row.childRunId)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'success',
+      });
+    } finally {
+      finishChild.resolve({ value: 'finished' });
+    }
+  });
+
+  it('records absence after an acknowledgement timeout and refuses a late dispatch', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const dispatched = deferred<void>();
+    const releaseDispatch = deferred<void>();
+    const child = vi.fn(async () => ({}));
+    const h = fixture({
+      child,
+      forwardChildStart: async () => {
+        dispatched.resolve();
+        await releaseDispatch.promise;
+      },
+      parent: async ({ suspend }) => {
+        await expect(childRuns().start(START_REQUEST)).rejects.toBeInstanceOf(
+          RunStartPendingError,
+        );
+        return suspend();
+      },
+    });
+    try {
+      const parent = h.startParent();
+      await dispatched.promise;
+      await vi.advanceTimersByTimeAsync(25_000);
+      await expect(parent).resolves.toMatchObject({ status: 'suspended' });
+      const [row] = await h.ledger.list(PARENT_ADDRESS);
+      expect(row).toMatchObject({ state: 'starting' });
+      await h.wake('parent', ROOT_RUN_ID);
+      await expectRefused(h, 'work', 'HOST_REFUSED');
+      releaseDispatch.resolve();
+      if (!row) throw new Error('missing child reservation');
+      await expect(
+        h.topology.dispatchStatus('child', row.childRunId),
+      ).resolves.toBeUndefined();
+      expect(child).not.toHaveBeenCalled();
+    } finally {
+      releaseDispatch.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it('resolves an admitted child recorded as starting when result is requested', async () => {
+    const h = fixture({
+      parent: async ({ suspend }) => {
+        const { runId } = await childRuns().start(START_REQUEST);
+        await h.topology.dispatchStatus('child', runId);
+        await h.db
+          .prepare(
+            "UPDATE flowsafe_child_runs SET state = 'starting' WHERE child_run_id = ?",
+          )
+          .bind(runId)
+          .run();
+        const result = await childRuns().result('work');
+        return suspend({ childStatus: result.status });
+      },
+      child: async ({ suspend }) => suspend(),
+    });
+    await expect(h.startParent()).resolves.toMatchObject({
+      status: 'suspended',
+      suspendPayload: { work: { childStatus: 'suspended' } },
+    });
+    await expect(h.ledger.list(PARENT_ADDRESS)).resolves.toMatchObject([
+      { state: 'started' },
+    ]);
+  });
+
+  it('admits a child with the current epoch after the parent resumes', async () => {
+    const h = fixture({
+      parent: async ({ resumeData, suspend }) =>
+        resumeData
+          ? { child: await childRuns().start(START_REQUEST) }
+          : suspend(),
+    });
+    await h.startParent();
+    const fence = executionFenceFor(h.db);
+    const before = await fence.read();
+    await fence.transition({
+      expected: 'open',
+      next: 'draining',
+      expectedMutationEpoch: before.mutationEpoch,
+      expectedRevision: before.transitionRevision,
+      advanceMutationEpoch: true,
+    });
+    const draining = await fence.read();
+    await fence.transition({
+      expected: 'draining',
+      next: 'open',
+      expectedMutationEpoch: draining.mutationEpoch,
+      expectedRevision: draining.transitionRevision,
+    });
+    await expect(
+      h.resumeApproved('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { child: { key: 'work', existing: false } },
+    });
+  });
+
+  it('caps a child resume deadline at the parent’s current deadline', async () => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const h = fixture({
+      parent: async ({ resumeData, suspend }) => {
+        if (!resumeData) await childRuns().start(START_REQUEST);
+        return suspend();
+      },
+      child: async ({ resumeData, suspend }) => (resumeData ? {} : suspend()),
+    });
+    try {
+      await h.startParent({ deadlineMs: 9_000 });
+      const [row] = await h.ledger.list(PARENT_ADDRESS);
+      if (!row) throw new Error('missing child run');
+      await h.topology.dispatchStatus('child', row.childRunId);
+      await h.resumeApproved('parent', ROOT_RUN_ID, 5_000);
+      await expect(
+        h.resumeApproved('child', row.childRunId, 20_000),
+      ).resolves.toMatchObject({
+        status: 'success',
+        deadlineAt: now + 5_000,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('makes the child start principal available from its first step', async () => {
+    const h = fixture({
+      parent: async ({ suspend }) => {
+        await childRuns().start(START_REQUEST);
+        return suspend();
+      },
+      child: async () => {
+        const [row] = await h.ledger.list(PARENT_ADDRESS);
+        if (!row) throw new Error('missing child run');
+        const receipt = await h.topology.startPrincipal(
+          'child',
+          row.childRunId,
+        );
+        return { principal: receipt?.principal ?? null };
+      },
+    });
+    await h.startParent();
+    const [row] = await h.ledger.list(PARENT_ADDRESS);
+    if (!row) throw new Error('missing child run');
+    await expect(
+      h.topology.dispatchStatus('child', row.childRunId),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { principal: OWNER },
+    });
+  });
+
+  it('refuses the registered agent-loop workflow id even when listed in the workflow catalog', async () => {
+    const h = fixture({
+      workflows: [{ ...CHILD_META, id: DURABLE_AGENTIC_LOOP_WORKFLOW_ID }],
+      parent: async () => ({
+        code: await refusal(
+          childRuns().start({
+            ...START_REQUEST,
+            workflowId: DURABLE_AGENTIC_LOOP_WORKFLOW_ID,
+          }),
+        ),
+      }),
+    });
+    await expect(h.startParent()).resolves.toMatchObject({
+      status: 'success',
+      result: { code: 'HOST_REFUSED' },
+    });
+    await expect(h.ledger.list(PARENT_ADDRESS)).resolves.toEqual([]);
+  });
+
+  it('bounds child keys by their UTF-8 size', async () => {
+    const allowedKey = 'é'.repeat(64);
+    const h = fixture({
+      parent: async () => ({
+        allowed: await childRuns().start({ ...START_REQUEST, key: allowedKey }),
+        code: await refusal(
+          childRuns().start({ ...START_REQUEST, key: `${allowedKey}x` }),
+        ),
+      }),
+    });
+    await expect(h.startParent()).resolves.toMatchObject({
+      status: 'success',
+      result: { allowed: { key: allowedKey }, code: 'HOST_REFUSED' },
+    });
+    expect(
+      (await h.ledger.list(PARENT_ADDRESS)).map(({ childKey }) => childKey),
+    ).toEqual([allowedKey]);
+  });
+
   it('starts one child for concurrent uses of an input with the same canonical JSON', async () => {
     const executeChild = vi.fn(async () => ({ value: 'child output' }));
     const h = fixture({
@@ -324,6 +668,7 @@ describe('child workflow starts', () => {
             inputData: { x: { b: 2, a: 1 } },
           }),
         ]);
+        await h.topology.dispatchStatus('child', first.runId);
         return { first, second };
       },
       child: executeChild,
@@ -346,9 +691,8 @@ describe('child workflow starts', () => {
       false,
       true,
     ]);
-    expect(executeChild).toHaveBeenCalledTimes(1);
     await expect(
-      h.topology.status('child', row.childRunId),
+      h.topology.dispatchStatus('child', row.childRunId),
     ).resolves.toMatchObject({
       status: 'success',
       parentWorkflowId: 'parent',
@@ -357,6 +701,7 @@ describe('child workflow starts', () => {
       rootRunId: ROOT_RUN_ID,
       depth: 1,
     });
+    expect(executeChild).toHaveBeenCalledTimes(1);
   });
 
   it('refuses different input for an existing key', async () => {
@@ -405,7 +750,7 @@ describe('child workflow starts', () => {
       parent: async ({ resumeData, suspend }) => {
         const start = await childRuns().start(START_REQUEST);
         if (!resumeData) return suspend();
-        return { start };
+        return suspend({ start });
       },
       child: executeChild,
     });
@@ -415,7 +760,7 @@ describe('child workflow starts', () => {
     const [row] = await h.ledger.list(PARENT_ADDRESS);
     if (!row) throw new Error('missing child run');
     await expect(
-      h.topology.status('child', row.childRunId),
+      h.topology.dispatchStatus('child', row.childRunId),
     ).resolves.toMatchObject({
       status: 'suspended',
     });
@@ -432,8 +777,10 @@ describe('child workflow starts', () => {
         OPERATOR.kind,
       ),
     ).resolves.toMatchObject({
-      status: 'success',
-      result: { start: { key: 'work', runId: row.childRunId, existing: true } },
+      status: 'suspended',
+      suspendPayload: {
+        work: { start: { key: 'work', runId: row.childRunId, existing: true } },
+      },
     });
     expect(executeChild).toHaveBeenCalledTimes(1);
     await expect(h.ledger.list(PARENT_ADDRESS)).resolves.toHaveLength(1);
@@ -453,14 +800,23 @@ describe('child workflow starts', () => {
   it('reads the persisted child result through its parent key', async () => {
     const value = 'x'.repeat(17_000);
     const h = fixture({
-      parent: async () => {
-        await childRuns().start(START_REQUEST);
+      parent: async ({ resumeData, suspend }) => {
+        if (!resumeData) {
+          await childRuns().start(START_REQUEST);
+          return suspend();
+        }
         const { status, result } = await childRuns().result('work');
         return { childStatus: status, childResult: result };
       },
       child: async () => ({ value }),
     });
-    await expect(h.startParent()).resolves.toMatchObject({
+    await h.startParent();
+    const [row] = await h.ledger.list(PARENT_ADDRESS);
+    if (!row) throw new Error('missing child run');
+    await h.topology.dispatchStatus('child', row.childRunId);
+    await expect(
+      h.resumeApproved('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
       status: 'success',
       result: { childStatus: 'success', childResult: { value } },
     });
@@ -506,8 +862,8 @@ describe('child workflow starts', () => {
       childRuns: { maxDepth: 1 },
       parent: async () => {
         const { runId } = await childRuns().start(START_REQUEST);
-        const child = await childRuns().result('work');
-        return { runId, childResult: child.result };
+        await h.topology.dispatchStatus('child', runId);
+        return { runId };
       },
       child: async () => ({
         code: await refusal(
@@ -516,11 +872,14 @@ describe('child workflow starts', () => {
       }),
     });
     const parent = await h.startParent();
-    expect(parent).toMatchObject({
-      status: 'success',
-      result: { childResult: { code: 'DEPTH_EXCEEDED' } },
-    });
+    expect(parent.status).toBe('success');
     const runId = (parent.result as { runId: string }).runId;
+    await expect(
+      h.topology.dispatchStatus('child', runId),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { code: 'DEPTH_EXCEEDED' },
+    });
     const row = await h.ledger.get({
       parentWorkflowId: 'child',
       parentRunId: runId,
@@ -586,6 +945,7 @@ describe('child workflow starts', () => {
         rootRunId: ROOT_RUN_ID,
         depth: 0,
         key: 'work',
+        owner: OWNER,
       },
       expect.objectContaining({ workflowId: 'child', version: 'v1' }),
     );
@@ -635,11 +995,14 @@ describe('child workflow starts', () => {
     );
     const h = fixture({
       requestContextForRun: provider,
-      parent: async () => {
-        await childRuns().start({
-          ...START_REQUEST,
-          requestContext: { application: 'from step' },
-        });
+      parent: async ({ resumeData, suspend }) => {
+        if (!resumeData) {
+          await childRuns().start({
+            ...START_REQUEST,
+            requestContext: { application: 'from step' },
+          });
+          return suspend();
+        }
         const child = await childRuns().result('work');
         return { childResult: child.result };
       },
@@ -649,7 +1012,13 @@ describe('child workflow starts', () => {
         application: requestContext.get('application'),
       }),
     });
-    await expect(h.startParent()).resolves.toMatchObject({
+    await h.startParent();
+    const [row] = await h.ledger.list(PARENT_ADDRESS);
+    if (!row) throw new Error('missing child run');
+    await h.topology.dispatchStatus('child', row.childRunId);
+    await expect(
+      h.resumeApproved('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
       status: 'success',
       result: {
         childResult: {
@@ -691,10 +1060,11 @@ describe('child workflow starts', () => {
     const h = fixture({
       parent: async () => {
         clock.mockReturnValue(now + 1_000);
-        await childRuns().start({
+        const { runId } = await childRuns().start({
           ...START_REQUEST,
           deadlineMs: childDeadline,
         });
+        await h.topology.dispatchStatus('child', runId);
         return {
           deadlineAt: (await childRuns().result('work')).deadlineAt ?? null,
         };
@@ -742,7 +1112,7 @@ describe('child workflow starts', () => {
       beforeStartChild,
       parent: async ({ resumeData, suspend }) => {
         if (!resumeData) return suspend();
-        return { start: await childRuns().start(START_REQUEST) };
+        return suspend({ start: await childRuns().start(START_REQUEST) });
       },
       child: async ({ suspend }) => suspend(),
     });
@@ -763,12 +1133,13 @@ describe('child workflow starts', () => {
     await expect(
       h.topology.status('parent', ROOT_RUN_ID),
     ).resolves.toMatchObject({
-      status: 'success',
+      status: 'suspended',
       requestedBy: OPERATOR.id,
     });
 
     const [row] = await h.ledger.list(PARENT_ADDRESS);
     if (!row) throw new Error('missing child run');
+    await h.topology.dispatchStatus('child', row.childRunId);
     await expect(h.owners.owner('run', row.childRunId)).resolves.toEqual({
       kind: OWNER.kind,
       id: OWNER.id,
@@ -790,7 +1161,7 @@ describe('child workflow starts', () => {
       }),
     );
     expect(beforeStartChild).toHaveBeenCalledWith(
-      expect.objectContaining({ runRequester: HUMAN_REQUESTER }),
+      expect.objectContaining({ owner: OWNER, runRequester: HUMAN_REQUESTER }),
       expect.objectContaining({ key: 'work' }),
     );
   });
@@ -822,7 +1193,7 @@ describe('child workflow starts', () => {
     const [row] = await h.ledger.list(PARENT_ADDRESS);
     if (!row) throw new Error('missing child run');
     await expect(
-      h.topology.status('child', row.childRunId),
+      h.topology.dispatchStatus('child', row.childRunId),
     ).resolves.toMatchObject({
       runRequester: HUMAN_REQUESTER,
     });
@@ -1070,13 +1441,16 @@ describe('child run cascades', () => {
     const deadlineAt = Date.now() + 1_000;
     await h.startParent({ deadlineMs: 1_000 });
     const child = await childId(h, 'work');
+    await h.topology.dispatchStatus('child', child);
     const [grandchild] = await h.ledger.list({
       parentWorkflowId: 'child',
       parentRunId: child,
     });
     if (!grandchild) throw new Error('missing grandchild');
     for (const runId of [child, grandchild.childRunId]) {
-      await expect(h.topology.status('child', runId)).resolves.toMatchObject({
+      await expect(
+        h.topology.dispatchStatus('child', runId),
+      ).resolves.toMatchObject({
         status: 'suspended',
         deadlineAt,
       });
@@ -1248,7 +1622,15 @@ describe('child run cascades', () => {
   it('refuses an in-transit child start before the parent commits termination', async () => {
     const dispatched = deferred<void>();
     const deliver = deferred<void>();
+    const probed = vi.fn();
     const h = fixture({
+      childRunTopology: (topology) => ({
+        ...topology,
+        resolveChildStart: (workflowId, runId) => {
+          probed(workflowId, runId);
+          return topology.resolveChildStart(workflowId, runId);
+        },
+      }),
       parent: async () => {
         await childRuns().start(START_REQUEST);
         return {};
@@ -1267,10 +1649,43 @@ describe('child run cascades', () => {
         status: 'cancelled',
       });
       await expectRefused(h, 'work', 'HOST_REFUSED');
+      expect(probed).toHaveBeenCalledWith('child', await childId(h, 'work'));
     } finally {
       deliver.resolve();
     }
     await started;
+  });
+
+  it('acknowledges a committed cascade when recording the child outcome fails', async () => {
+    const cascadeResponse = vi.fn();
+    const h = fixture({
+      parent: joiningParent(['work'], 'all'),
+      child: suspendedChild,
+      forwardChildCascade: async (_runId, forward) => {
+        const response = await forward();
+        cascadeResponse(response.status);
+        return response;
+      },
+    });
+    await h.startParent();
+    await h.flushQueued();
+    const child = await childId(h, 'work');
+    const settle = vi
+      .spyOn(ChildRunLedger.prototype, 'settle')
+      .mockRejectedValue(new Error('ledger unavailable'));
+    try {
+      await expect(
+        h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+      ).resolves.toMatchObject({ status: 'cancelled' });
+      expect(cascadeResponse).toHaveBeenCalledExactlyOnceWith(204);
+    } finally {
+      settle.mockRestore();
+    }
+    await wakeAtAlarm(h, 'child', child);
+    await expect(h.ledger.getByRunId(child)).resolves.toMatchObject({
+      state: 'terminal',
+      terminalStatus: 'cancelled',
+    });
   });
 
   it('cancels a child when an alarm settles an interrupted parent', async () => {
@@ -1351,19 +1766,28 @@ describe('child run cascades', () => {
 function joiningParent(
   keys: readonly string[],
   mode: 'all' | 'any',
-  timeoutMs = 120_000,
-  childDeadlineMs?: number,
+  {
+    timeoutMs = 120_000,
+    childDeadlineMs,
+    waitForChildLeg,
+  }: {
+    timeoutMs?: number;
+    childDeadlineMs?: number;
+    waitForChildLeg?: (runId: string) => Promise<RunSummary | undefined>;
+  } = {},
 ): StepBody {
   return async ({ resumeData, suspend }) => {
     if (resumeData) return resumeData;
     const children = childRuns();
-    for (const key of keys)
-      await children.start({
+    for (const key of keys) {
+      const { runId } = await children.start({
         ...START_REQUEST,
         key,
         inputData: { key },
         deadlineMs: childDeadlineMs,
       });
+      await waitForChildLeg?.(runId);
+    }
     return suspend(children.awaitChildren(keys, { mode, timeoutMs }));
   };
 }
@@ -1384,6 +1808,31 @@ async function finishChild(h: ReturnType<typeof fixture>, key: string) {
     { resumeData: { approved: true } },
     OPERATOR.id,
     OPERATOR.kind,
+  );
+}
+
+async function timeOutChild(
+  h: ReturnType<typeof fixture>,
+  runId: string,
+  deadlineAt: number,
+) {
+  const row = await h.db
+    .prepare(
+      'SELECT json_extract(snapshot, ?) AS revision FROM mastra_workflow_snapshot WHERE workflow_name = ? AND run_id = ?',
+    )
+    .bind(
+      `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}".revision`,
+      'child',
+      runId,
+    )
+    .first<{ revision: number }>();
+  if (!row) throw new Error('missing child lifecycle');
+  vi.setSystemTime(deadlineAt);
+  return h.topology.timeOut(
+    'child',
+    runId,
+    { expectedRevision: row.revision, expectedDeadlineAt: deadlineAt },
+    { kind: 'system', id: 'deadline-sweep', purpose: 'expire due runs' },
   );
 }
 
@@ -1413,6 +1862,231 @@ describe('child workflow awaits', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('backs off fenced child resumes across notices and restarts, then stops at the attempt bound', async () => {
+    const timeoutMs = 1_200_000;
+    const h = fixture({
+      parent: joiningParent(['work'], 'any', { timeoutMs }),
+      child: suspendedChild,
+    });
+    const fence = executionFenceFor(h.db);
+    const { signal } = new AbortController();
+    const deadlineAt = Date.now() + timeoutMs;
+    await h.startParent();
+    await h.flushQueued();
+    await finishChild(h, 'work');
+    await fence.transition({ expected: 'open', next: 'migration-locked' });
+    await wakeAtAlarm(h, 'child', await childId(h, 'work'));
+    await h.flushQueued();
+
+    for (const delay of [60_000, 120_000, 240_000]) {
+      const retryAt = Date.now() + delay;
+      expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBe(retryAt);
+      h.evictParent();
+      await h.topology.notifyChildSettled('parent', ROOT_RUN_ID, signal);
+      await h.flushQueued();
+      expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBe(retryAt);
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+    }
+    expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBe(deadlineAt);
+    await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+    await h.topology.notifyChildSettled('parent', ROOT_RUN_ID, signal);
+    await h.flushQueued();
+    expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBeNull();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'suspended',
+    });
+  });
+
+  it.each([
+    'ready',
+    'expired',
+  ] as const)('fails the run when its schema rejects a %s child resume', async (when) => {
+    const h = fixture({
+      parent: joiningParent(['work'], 'any', {
+        timeoutMs: 10_000,
+        waitForChildLeg:
+          when === 'ready'
+            ? (runId) => h.topology.dispatchStatus('child', runId)
+            : undefined,
+      }),
+      parentRequiresApproval: true,
+      child: when === 'expired' ? suspendedChild : undefined,
+    });
+    await h.startParent();
+    await h.flushQueued();
+    if (when === 'expired') await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'failed',
+      errorEnvelope: { code: 'CHILD_AWAIT_RESUME_FAILED' },
+    });
+    expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBeNull();
+  });
+
+  it.each([
+    'nested',
+    'malformed',
+  ] as const)('fails a %s children suspension before returning a waiting run', async (kind) => {
+    const h = fixture({
+      nestedParent: kind === 'nested',
+      parent: async ({ suspend }) =>
+        suspend(
+          kind === 'nested'
+            ? childRuns().awaitChildren(['work'], {
+                mode: 'any',
+                timeoutMs: 1_000,
+              })
+            : {
+                [SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]: {
+                  keys: [],
+                  mode: 'any',
+                },
+                [SUSPENSION_DEADLINE_PAYLOAD_KEY]: 1_000,
+              },
+        ),
+    });
+    const failure = {
+      status: 'failed',
+      errorEnvelope: { code: 'INVALID_CHILD_AWAIT' },
+    };
+    await expect(h.startParent()).resolves.toMatchObject(failure);
+    h.evictParent();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject(failure);
+  });
+
+  it('waits for a newly finished child when the same keys are awaited again', async () => {
+    const keys = ['work', 'pending'];
+    const join = joiningParent(keys, 'any');
+    const resumes = vi.fn();
+    const resumeSchema = z.object({
+      [CHILDREN_RESUME_KEY]: z.object({
+        outcomes: z.record(z.string(), z.unknown()),
+      }),
+    });
+    const h = fixture({
+      parent: async (args) => {
+        if (!args.resumeData) return join(args);
+        const { outcomes } = resumeSchema.parse(args.resumeData)[
+          CHILDREN_RESUME_KEY
+        ];
+        resumes(Object.keys(outcomes).sort());
+        if (outcomes.pending) return args.resumeData;
+        return args.suspend(
+          childRuns().awaitChildren(keys, { mode: 'any', timeoutMs: 120_000 }),
+        );
+      },
+      child: suspendedChild,
+    });
+    await h.startParent();
+    await h.flushQueued();
+    await finishChild(h, 'work');
+    await wakeAtAlarm(h, 'child', await childId(h, 'work'));
+    await h.flushQueued();
+    expect(resumes.mock.calls).toEqual([[['work']]]);
+
+    h.evictParent();
+    await finishChild(h, 'pending');
+    await wakeAtAlarm(h, 'child', await childId(h, 'pending'));
+    await h.flushQueued();
+    expect(resumes.mock.calls).toEqual([[['work']], [['pending', 'work']]]);
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({ status: 'success' });
+  });
+
+  it('lets an all wait on delivered keys expire without another early resume', async () => {
+    const join = joiningParent(['work'], 'all', {
+      waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+    });
+    const h = fixture({
+      parent: async (args) => {
+        if (!args.resumeData) return join(args);
+        if (args.resumeData[SUSPENSION_TIMEOUT_RESUME_KEY])
+          return args.resumeData;
+        return args.suspend(
+          childRuns().awaitChildren(['work'], {
+            mode: 'all',
+            timeoutMs: 1_000,
+          }),
+        );
+      },
+    });
+    await h.startParent();
+    await h.flushQueued();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({ status: 'suspended', resumeCount: { work: 1 } });
+    await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: {
+        [SUSPENSION_TIMEOUT_RESUME_KEY]: { step: 'work' },
+        [CHILDREN_RESUME_KEY]: { outcomes: { work: { status: 'success' } } },
+      },
+    });
+  });
+
+  it.each([
+    'start',
+    'terminate',
+    'deadline',
+  ] as const)('keeps the committed child %s response successful when recording its outcome fails', async (action) => {
+    const h = fixture({
+      parent: joiningParent(['work'], 'all', { childDeadlineMs: 1_000 }),
+      child: action === 'start' ? undefined : suspendedChild,
+    });
+    const state = {
+      start: 'success',
+      terminate: 'cancelled',
+      deadline: 'timed_out',
+    }[action];
+    const deadlineAt = Date.now() + 1_000;
+    const settle = vi
+      .spyOn(ChildRunLedger.prototype, 'settle')
+      .mockRejectedValue(new Error('ledger unavailable'));
+    let runId: string;
+    try {
+      await expect(h.startParent()).resolves.toMatchObject({
+        status: 'suspended',
+        suspensionKinds: { work: 'children' },
+      });
+      await h.flushQueued();
+      runId = await childId(h, 'work');
+      if (action === 'terminate') {
+        await expect(
+          h.topology.terminate('child', runId, OPERATOR),
+        ).resolves.toMatchObject({ status: state });
+      } else if (action === 'deadline') {
+        await expect(timeOutChild(h, runId, deadlineAt)).resolves.toMatchObject(
+          { status: state },
+        );
+      }
+      await expect(h.topology.status('child', runId)).resolves.toMatchObject({
+        status: state,
+      });
+      expect(settle).toHaveBeenCalled();
+    } finally {
+      settle.mockRestore();
+    }
+    await wakeAtAlarm(h, 'child', runId);
+    await h.flushQueued();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: {
+        [CHILDREN_RESUME_KEY]: { outcomes: { work: { status: state } } },
+      },
+    });
   });
 
   it('waits for all keys and delivers the failed child alongside the successful one', async () => {
@@ -1484,7 +2158,11 @@ describe('child workflow awaits', () => {
   });
 
   it('delivers an already terminal result when the parent suspends', async () => {
-    const h = fixture({ parent: joiningParent(['work'], 'all') });
+    const h = fixture({
+      parent: joiningParent(['work'], 'all', {
+        waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+      }),
+    });
     await h.startParent();
     await h.flushQueued();
     await expect(
@@ -1511,7 +2189,7 @@ describe('child workflow awaits', () => {
   it('resumes an expired wait with the timeout envelope and known outcomes', async () => {
     const timeoutMs = 10_000;
     const h = fixture({
-      parent: joiningParent(['work', 'pending'], 'all', timeoutMs),
+      parent: joiningParent(['work', 'pending'], 'all', { timeoutMs }),
       child: async (args) =>
         args.inputData.key === 'work'
           ? { value: 'ready' }
@@ -1538,33 +2216,16 @@ describe('child workflow awaits', () => {
 
   it('delivers a child run deadline as a terminal outcome', async () => {
     const h = fixture({
-      parent: joiningParent(['work'], 'all', 120_000, 1_000),
+      parent: joiningParent(['work'], 'all', { childDeadlineMs: 1_000 }),
       child: suspendedChild,
     });
     const deadlineAt = Date.now() + 1_000;
     await h.startParent();
     await h.flushQueued();
     const runId = await childId(h, 'work');
-    const row = await h.db
-      .prepare(
-        'SELECT json_extract(snapshot, ?) AS revision FROM mastra_workflow_snapshot WHERE workflow_name = ? AND run_id = ?',
-      )
-      .bind(
-        `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}".revision`,
-        'child',
-        runId,
-      )
-      .first<{ revision: number }>();
-    if (!row) throw new Error('missing child lifecycle');
-    vi.setSystemTime(deadlineAt);
-    await expect(
-      h.topology.timeOut(
-        'child',
-        runId,
-        { expectedRevision: row.revision, expectedDeadlineAt: deadlineAt },
-        { kind: 'system', id: 'deadline-sweep', purpose: 'expire due runs' },
-      ),
-    ).resolves.toMatchObject({ status: 'timed_out' });
+    await expect(timeOutChild(h, runId, deadlineAt)).resolves.toMatchObject({
+      status: 'timed_out',
+    });
     await wakeAtAlarm(h, 'child', runId);
     await h.flushQueued();
     await expect(
@@ -1661,6 +2322,7 @@ describe('child workflow awaits', () => {
     const starting = h.startParent();
     const runId = await childStarted.promise;
     try {
+      await h.topology.dispatchStatus('child', runId);
       await wakeAtAlarm(h, 'child', runId);
       expect(await h.alarmAt('child', runId)).toBeNull();
     } finally {
@@ -1672,7 +2334,9 @@ describe('child workflow awaits', () => {
 
   it('omits an oversized UTF-8 result from the envelope and reads it by key', async () => {
     const value = 'é'.repeat(8_500);
-    const join = joiningParent(['work'], 'all');
+    const join = joiningParent(['work'], 'all', {
+      waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+    });
     const h = fixture({
       parent: async (args) => {
         if (!args.resumeData) return join(args);
@@ -1703,7 +2367,9 @@ describe('child workflow awaits', () => {
   it('delivers a stored result that exceeds the caller JSON depth with its envelope', async () => {
     let value: unknown = 'leaf';
     for (let i = 0; i < 255; i++) value = [value];
-    const join = joiningParent(['work'], 'all');
+    const join = joiningParent(['work'], 'all', {
+      waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+    });
     const h = fixture({
       parent: async (args) => {
         if (!args.resumeData) return join(args);
@@ -1724,6 +2390,64 @@ describe('child workflow awaits', () => {
     ).resolves.toMatchObject({
       status: 'success',
       result: { value: { value } },
+    });
+  });
+
+  it('omits a result deeper than the caller JSON depth from the child envelope', async () => {
+    let value: unknown = 'leaf';
+    for (let i = 0; i < 256; i++) value = [value];
+    const h = fixture({
+      parent: joiningParent(['work'], 'all', {
+        waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+      }),
+      child: async () => ({ value }),
+    });
+    await h.startParent();
+    await h.flushQueued();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: {
+        [CHILDREN_RESUME_KEY]: {
+          outcomes: {
+            work: {
+              status: 'success',
+              resultOmitted: 'too-deep',
+              resultBytes: 528,
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('truncates an error before a surrogate pair that crosses the cap', async () => {
+    const prefix = 'a'.repeat(4_094);
+    const h = fixture({
+      parent: joiningParent(['work'], 'all', {
+        waitForChildLeg: (runId) => h.topology.dispatchStatus('child', runId),
+      }),
+      child: async () => {
+        throw new Error(`${prefix}😀tail`);
+      },
+    });
+    await h.startParent();
+    await h.flushQueued();
+    await expect(
+      h.topology.status('parent', ROOT_RUN_ID),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: {
+        [CHILDREN_RESUME_KEY]: {
+          outcomes: {
+            work: {
+              status: 'failed',
+              errorEnvelope: { message: `${prefix}…` },
+            },
+          },
+        },
+      },
     });
   });
 
@@ -1758,13 +2482,15 @@ describe('child workflow awaits', () => {
       .mockReturnValueOnce(new Response(null, { status: 503 }));
     const h = fixture({
       parent: async () => {
-        await childRuns().start(START_REQUEST);
+        const { runId } = await childRuns().start(START_REQUEST);
+        await h.topology.dispatchStatus('child', runId);
         return {};
       },
       forwardChildNotice,
     });
     await h.startParent();
     const runId = await childId(h, 'work');
+    await h.topology.dispatchStatus('child', runId);
     await wakeAtAlarm(h, 'child', runId);
     expect(await h.alarmAt('child', runId)).toBeGreaterThan(Date.now());
     await h.db
@@ -1784,7 +2510,8 @@ describe('child workflow awaits', () => {
     const forwardChildNotice = vi.fn(() => new Response(null, { status: 503 }));
     const h = fixture({
       parent: async () => {
-        await childRuns().start(START_REQUEST);
+        const { runId } = await childRuns().start(START_REQUEST);
+        await h.topology.dispatchStatus('child', runId);
         return {};
       },
       forwardChildNotice,
@@ -1792,6 +2519,7 @@ describe('child workflow awaits', () => {
     const settledAt = Date.now();
     await h.startParent();
     const runId = await childId(h, 'work');
+    await h.topology.dispatchStatus('child', runId);
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       await wakeAtAlarm(h, 'child', runId);

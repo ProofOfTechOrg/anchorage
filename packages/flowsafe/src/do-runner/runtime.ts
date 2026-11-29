@@ -306,6 +306,9 @@ export class InvalidRunRequestError extends Error {
   }
 }
 
+/** @internal The step's resume schema rejected the internally built envelope. */
+export class ChildAwaitResumeSchemaError extends InvalidRunRequestError {}
+
 export class PauseConflictError extends DoStatusError {
   readonly status = 409;
   readonly reason = { code: 'PAUSE_CONFLICT' } as const;
@@ -1134,6 +1137,8 @@ export type StartRunOptions = {
   readonly onPreparedStartIdentity?: (
     execution: RunExecutionIdentity,
   ) => void | Promise<void>;
+  /** @internal Runs after durable admission, before entering the engine. */
+  readonly onAdmittedStartIdentity?: StartRunOptions['onPreparedStartIdentity'];
   /** @internal Terminal request received before the runtime registered the leg. */
   readonly pendingTerminal?: () => PendingStartTerminal | undefined;
   /** @internal Captured infrastructure authority; never request-context data. */
@@ -1330,6 +1335,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     child: rawChild,
     agentStart: rawAgentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard: rawGuard,
     startReservation: rawReservation,
@@ -1410,6 +1416,11 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   ) {
     throw new InvalidRunRequestError('onPreparedStartIdentity is malformed');
   }
+  if (
+    onAdmittedStartIdentity !== undefined &&
+    typeof onAdmittedStartIdentity !== 'function'
+  )
+    throw new InvalidRunRequestError('onAdmittedStartIdentity is malformed');
   if (pendingTerminal !== undefined && typeof pendingTerminal !== 'function')
     throw new InvalidRunRequestError('pendingTerminal is malformed');
   let runOwnerGuard: StartRunOptions['runOwnerGuard'];
@@ -1499,6 +1510,7 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     child,
     agentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard,
     startReservation,
@@ -1679,6 +1691,25 @@ type TransitionRead = {
   state: WorkflowRunState;
   row?: RawWorkflowSnapshot;
 };
+
+function matchesSuspension(
+  step: string,
+  suspendedAt: number,
+  resumeCount: number,
+) {
+  return ({ state }: TransitionRead, provenance: RunProvenance | undefined) => {
+    const result = state.context?.[step];
+    const attempt: unknown = Array.isArray(result) ? result.at(-1) : result;
+    return (
+      Object.hasOwn(state.suspendedPaths ?? {}, step) &&
+      attempt !== null &&
+      typeof attempt === 'object' &&
+      'suspendedAt' in attempt &&
+      attempt.suspendedAt === suspendedAt &&
+      (new Map(provenance?.resumeCounts).get(step) ?? 0) === resumeCount
+    );
+  };
+}
 
 /** @internal An owning recovery's selected durable outcome. */
 export type RecoveredStart =
@@ -2269,6 +2300,12 @@ export class RunnerRuntime {
                   active.lifecycle = intent;
                   requestContext.set(RUN_LIFECYCLE_CONTEXT_KEY, intent);
                 }
+                if (initial && options.onAdmittedStartIdentity)
+                  await Reflect.apply(
+                    options.onAdmittedStartIdentity,
+                    undefined,
+                    [capturedExecution],
+                  );
                 active.run = run;
                 engineEntered = true;
                 // Mastra's WorkflowResult omits the engine's 'canceled' status.
@@ -2794,6 +2831,12 @@ export class RunnerRuntime {
           );
           if (recovered) return recovered;
         }
+        if (
+          mode?.kind === 'child-await' &&
+          error instanceof Error &&
+          isSchemaViolation(error)
+        )
+          throw new ChildAwaitResumeSchemaError(error.message);
         throw asClientError(error) ?? error;
       } finally {
         restorePersistenceOverride?.();
@@ -4463,7 +4506,7 @@ export class RunnerRuntime {
   }
 
   /** @internal Fail a question resume after exhausting its retry budget. */
-  async failQuestionResume(
+  failQuestionResume(
     workflowId: string,
     runId: string,
     {
@@ -4472,16 +4515,77 @@ export class RunnerRuntime {
       resumeCount,
     }: Pick<QuestionRecord, 'stepKey' | 'suspendedAt' | 'resumeCount'>,
   ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'questionResumeFailedAt',
+      matchesSuspension(stepKey, suspendedAt, resumeCount),
+    );
+  }
+
+  /** @internal Fail a child resume that could not advance its suspension. */
+  failChildAwaitResume(
+    workflowId: string,
+    runId: string,
+    {
+      step,
+      suspendedAt,
+      resumeCount,
+    }: {
+      step: string;
+      suspendedAt: number;
+      resumeCount: number;
+    },
+  ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'childAwaitResumeFailedAt',
+      matchesSuspension(step, suspendedAt, resumeCount),
+    );
+  }
+
+  /** @internal Fail an undeliverable child suspension at the leg boundary. */
+  failInvalidChildAwait(
+    workflowId: string,
+    runId: string,
+    invalid: (summary: RunSummary) => boolean,
+  ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'invalidChildAwaitAt',
+      ({ state, row }, provenance) => {
+        const timestamp = new Date(state.timestamp).toISOString();
+        return invalid(
+          summaryFromSelectedSnapshot(
+            workflowId,
+            runId,
+            state,
+            row ?? { createdAt: timestamp, updatedAt: timestamp },
+            provenance,
+          ),
+        );
+      },
+    );
+  }
+
+  async #failSuspendedRun(
+    workflowId: string,
+    runId: string,
+    marker: keyof typeof RUN_FAILURE_MARKERS,
+    matches: (
+      read: TransitionRead,
+      provenance: RunProvenance | undefined,
+    ) => boolean,
+  ): Promise<RunSummary | undefined> {
     const proof = await this.#assertResumeFence(workflowId, runId);
     return this.#withRunLock(workflowId, runId, () =>
       this.#withLifecycleLock(workflowId, runId, () =>
         this.#retryOnRowChange(workflowId, runId, async () => {
           const source = await this.#captureWorkflowStorage(workflowId);
-          const { state, row } = await this.#readForTransition(
-            source,
-            workflowId,
-            runId,
-          );
+          const read = await this.#readForTransition(source, workflowId, runId);
+          const { state, row } = read;
           const provenance = runProvenance(state);
           if (
             proof &&
@@ -4491,29 +4595,22 @@ export class RunnerRuntime {
           )
             throw new RunStateUnreadableError(workflowId, runId);
           const lifecycle = lifecycleFromRequestContext(state.requestContext);
-          const result = state.context?.[stepKey];
-          const attempt: unknown = Array.isArray(result)
-            ? result.at(-1)
-            : result;
-          const counts = new Map(provenance?.resumeCounts);
           if (
             state.status !== 'suspended' ||
             lifecycle?.terminal ||
             lifecycle?.transitionIntent ||
-            !Object.hasOwn(state.suspendedPaths ?? {}, stepKey) ||
-            attempt === null ||
-            typeof attempt !== 'object' ||
-            !('suspendedAt' in attempt) ||
-            attempt.suspendedAt !== suspendedAt ||
-            (counts.get(stepKey) ?? 0) !== resumeCount
+            !matches(read, provenance)
           )
             return undefined;
           const now = Date.now();
+          const patch: Partial<
+            Record<keyof typeof RUN_FAILURE_MARKERS, number>
+          > = { [marker]: now };
           await this.#persistLifecycle(
             workflowId,
             runId,
-            { ...state, ...failedByMarker('questionResumeFailedAt', now) },
-            advanceLifecycle(lifecycle, { questionResumeFailedAt: now }),
+            { ...state, ...failedByMarker(marker, now) },
+            advanceLifecycle(lifecycle, patch),
             now,
             source,
             row,
@@ -4797,7 +4894,27 @@ export class RunnerRuntime {
       resumeCounts: [...nextCounts],
     };
     const storedLifecycle = lifecycleFromRequestContext(state.requestContext);
-    const replacementDeadline = relativeDeadline(deadlineMs);
+    const lineage = parseRunLineage(
+      state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY],
+    );
+    let replacementDeadline = relativeDeadline(deadlineMs);
+    if (replacementDeadline !== undefined && lineage) {
+      const parent = await this.authoritativeStartState(
+        lineage.parentWorkflowId,
+        lineage.parentRunId,
+        { includeLegacy: true },
+      );
+      if (!parent)
+        throw new UnknownRunError(
+          lineage.parentWorkflowId,
+          lineage.parentRunId,
+        );
+      const parentDeadline = lifecycleFromRequestContext(
+        parent.snapshot.requestContext,
+      )?.deadlineAt;
+      if (parentDeadline !== undefined)
+        replacementDeadline = Math.min(replacementDeadline, parentDeadline);
+    }
     const replacementOperations =
       canonicalEconomicOperations(economicOperations);
     const lifecycle: RunLifecycleState | undefined =
@@ -4818,7 +4935,7 @@ export class RunnerRuntime {
       provenance,
       undefined,
       lifecycle,
-      parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
+      lineage,
     );
     return {
       nextCounts,

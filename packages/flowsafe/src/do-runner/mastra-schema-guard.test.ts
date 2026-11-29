@@ -721,8 +721,10 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       state: 'indeterminate',
     });
 
+    await ledger.resolveStarting('starting', 'absent');
     await ledger.settle('unresolved', { status: 'timed_out' });
     await expect(purge()).resolves.toBe(0);
+    await expect(ledger.getByRunId('starting')).resolves.toBeUndefined();
     await expect(ledger.getByRunId('unresolved')).resolves.toBeUndefined();
   });
 

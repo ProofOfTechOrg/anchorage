@@ -40,11 +40,17 @@ export function childAwaitOf(
 }
 
 export function childAwaitForStep(summary: RunSummary, step: string) {
-  const payloads = record(summary.suspendPayload);
-  const payload = record(
+  const payload = payloadForStep(record(summary.suspendPayload), step);
+  return childAwaitOf(payload?.[SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]);
+}
+
+function payloadForStep(
+  payloads: Record<string, unknown> | undefined,
+  step: string,
+): Record<string, unknown> | undefined {
+  return record(
     payloads && Object.getOwnPropertyDescriptor(payloads, step)?.value,
   );
-  return childAwaitOf(payload?.[SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]);
 }
 
 export function suspensionKindsOf(
@@ -57,16 +63,24 @@ export function suspensionKindsOf(
   const kinds = new Map<string, SuspensionKind>();
   for (const path of summary.suspended ?? []) {
     const step = path.join('.');
-    const payload = record(
-      payloads && Object.getOwnPropertyDescriptor(payloads, step)?.value,
-    );
-    if (payload && Object.hasOwn(payload, SUSPENSION_QUESTION_PAYLOAD_KEY)) {
-      kinds.set(step, 'question');
-    } else if (
-      payload &&
-      Object.hasOwn(payload, SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY)
+    const payload = payloadForStep(payloads, step);
+    // Mastra's live nested paths carry their payload under the enclosing step.
+    const enclosing = path.length > 1 ? path[0] : undefined;
+    const childPayload =
+      payload ??
+      (enclosing === undefined
+        ? undefined
+        : payloadForStep(payloads, enclosing));
+    if (
+      childPayload &&
+      Object.hasOwn(childPayload, SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY)
     ) {
       kinds.set(step, 'children');
+    } else if (
+      payload &&
+      Object.hasOwn(payload, SUSPENSION_QUESTION_PAYLOAD_KEY)
+    ) {
+      kinds.set(step, 'question');
     } else if (timers.includes(step)) {
       kinds.set(step, 'timer');
     }

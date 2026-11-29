@@ -937,6 +937,7 @@ describe('DurableObjectRunner termination of descendants', () => {
       beforeCascade?: (runId: string) => Promise<void>;
       afterCascade?: (runId: string) => Promise<void>;
       holdChild?: (signal: AbortSignal) => Promise<void>;
+      holdChildAdmission?: Promise<void>;
     } = {},
   ) {
     const db = deploymentIdentityDatabase();
@@ -955,6 +956,7 @@ describe('DurableObjectRunner termination of descendants', () => {
       protected runLifecycle(): DurableObjectRunLifecycleHooks {
         return {
           childRunTopology: topology,
+          authorizeChildStart: async () => undefined,
           abandonApprovals: async () => undefined,
         };
       }
@@ -1018,7 +1020,13 @@ describe('DurableObjectRunner termination of descendants', () => {
               objects.set(name, runner);
             }
             const request = new Request(url, initRequest);
-            if (!new URL(url).pathname.endsWith('/cascade-terminate'))
+            const path = new URL(url).pathname;
+            if (path.endsWith('/start-child') && options.holdChildAdmission) {
+              const response = await runner.fetch(request);
+              await options.holdChildAdmission;
+              return response;
+            }
+            if (!path.endsWith('/cascade-terminate'))
               return runner.fetch(request);
             const runId = name.slice(workflowId.length + 1);
             await options.beforeCascade?.(runId);
@@ -1073,8 +1081,11 @@ describe('DurableObjectRunner termination of descendants', () => {
     });
     await tree.start(3);
     const child = await tree.childOf(rootRunId);
+    await tree.topology.dispatchStatus(workflowId, child);
     const grandchild = await tree.childOf(child);
+    await tree.topology.dispatchStatus(workflowId, grandchild);
     const greatGrandchild = await tree.childOf(grandchild);
+    await tree.topology.dispatchStatus(workflowId, greatGrandchild);
     await expect(tree.terminate()).resolves.toMatchObject({
       status: 'cancelled',
     });
@@ -1096,6 +1107,7 @@ describe('DurableObjectRunner termination of descendants', () => {
     });
     await tree.start(1);
     const child = await tree.childOf(rootRunId);
+    await tree.topology.dispatchStatus(workflowId, child);
     await expect(tree.terminate()).resolves.toMatchObject({
       status: 'cancelled',
     });
@@ -1112,9 +1124,11 @@ describe('DurableObjectRunner termination of descendants', () => {
     });
   });
 
-  it('cuts a parent waiting for its child to return from the first leg', async () => {
+  it('cuts a parent waiting for admission while the child runs its first leg', async () => {
     const entered = deferredSignal();
+    const acknowledge = deferredSignal();
     const tree = treeFixture({
+      holdChildAdmission: acknowledge.promise,
       holdChild: async (signal) => {
         entered.resolve();
         if (!signal.aborted)
@@ -1124,10 +1138,14 @@ describe('DurableObjectRunner termination of descendants', () => {
       },
     });
     const started = Promise.allSettled([tree.start(1)]);
-    await entered.promise;
-    await expect(tree.terminate()).resolves.toMatchObject({
-      status: 'cancelled',
-    });
+    try {
+      await entered.promise;
+      await expect(tree.terminate()).resolves.toMatchObject({
+        status: 'cancelled',
+      });
+    } finally {
+      acknowledge.resolve();
+    }
     await started;
     const child = await tree.childOf(rootRunId);
     await expect(
@@ -12091,7 +12109,7 @@ describe('DurableObjectRunner interrupted legs', () => {
     });
   });
 
-  it('resumes a persisted answer once when a fresh run object wakes', async () => {
+  it('resumes a persisted answer once when a fresh run object wakes after backoff', async () => {
     const {
       evicted,
       freshRunner,
@@ -12111,18 +12129,30 @@ describe('DurableObjectRunner interrupted legs', () => {
     vi.spyOn(runtime, 'resume').mockRejectedValueOnce(
       new Error('resume interrupted'),
     );
-    await expect(
-      topology.questions.answer(question, OWNER_PRINCIPAL, {
-        answers: { confirm: true },
-        idempotencyKey: 'confirm-1',
-      }),
-    ).rejects.toMatchObject({ status: 500 });
-    expect(await journal.storage.getAlarm?.()).not.toBeNull();
-
+    const firstAttemptAt = Date.now();
     const fresh = makeRuntime();
-    const recovered = freshRunner(fresh);
-    await recovered.alarm();
-    await recovered.alarm();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(firstAttemptAt);
+    try {
+      await expect(
+        topology.questions.answer(question, OWNER_PRINCIPAL, {
+          answers: { confirm: true },
+          idempotencyKey: 'confirm-1',
+        }),
+      ).rejects.toMatchObject({ status: 500 });
+      expect(await journal.storage.getAlarm?.()).not.toBeNull();
+
+      const recovered = freshRunner(fresh);
+      const retryAt = firstAttemptAt + 60_000;
+      now.mockReturnValue(retryAt - 1);
+      await recovered.alarm();
+      expect(resumed).not.toHaveBeenCalled();
+
+      now.mockReturnValue(retryAt);
+      await recovered.alarm();
+      await recovered.alarm();
+    } finally {
+      now.mockRestore();
+    }
     expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: true });
     await expect(
       fresh.status('question-workflow', 'run-question'),
