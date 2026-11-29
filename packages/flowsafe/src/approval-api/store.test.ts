@@ -165,6 +165,50 @@ function describeStoreContract(
       expect(await store.get(record.id)).toEqual(record);
     });
 
+    it('preserves onBehalfOf when filing is retried and the approval is decided', async () => {
+      const store = makeStore();
+      const record = makeRecord({ onBehalfOf: 'human-1' });
+      await store.create(record);
+      await expect(store.get(record.id)).resolves.toMatchObject({
+        onBehalfOf: 'human-1',
+      });
+
+      await expect(
+        store.create({ ...record, id: 'retry', onBehalfOf: 'human-2' }),
+      ).resolves.toMatchObject({
+        created: false,
+        record: { id: record.id, onBehalfOf: 'human-1' },
+      });
+
+      const patch = {
+        status: 'approved',
+        updatedAt: T,
+        onBehalfOf: 'human-2',
+      } as const;
+      await expect(
+        store.transition(record.id, ['pending'], patch),
+      ).resolves.toMatchObject({ status: 'approved', onBehalfOf: 'human-1' });
+      await expect(store.get(record.id)).resolves.toMatchObject({
+        onBehalfOf: 'human-1',
+      });
+    });
+
+    it('persists the supersession marker through a rejection transition', async () => {
+      const store = makeStore();
+      const record = makeRecord();
+      await store.create(record);
+      await store.transition(record.id, ['pending'], {
+        status: 'rejected',
+        superseded: true,
+        updatedAt: T,
+      });
+
+      await expect(store.get(record.id)).resolves.toMatchObject({
+        status: 'rejected',
+        superseded: true,
+      });
+    });
+
     it('round-trips mutually exclusive run- and tool-call-scoped fields', async () => {
       const store = await makeStore();
       const runScoped = makeRecord({
@@ -1344,6 +1388,18 @@ describe('D1ApprovalStore schema upgrade', () => {
     });
   });
 
+  it('refuses a malformed stored on_behalf_of principal id', async () => {
+    const sqlite = openSqlite();
+    const store = new D1ApprovalStoreFactory(d1Like(sqlite)).store();
+    const record = makeRecord({ onBehalfOf: 'human-1' });
+    await store.create(record);
+    sqlite
+      .prepare('UPDATE flowsafe_approvals SET on_behalf_of = ? WHERE id = ?')
+      .run('human\nforged', record.id);
+
+    await expect(store.get(record.id)).rejects.toThrow('on_behalf_of');
+  });
+
   it.each([
     ['an overlong value', 'r'.repeat(201)],
     ['an all-whitespace value', ' '.repeat(200)],
@@ -1448,6 +1504,7 @@ describe('D1ApprovalStore schema upgrade', () => {
       toolCallId: 'call-1',
       requestedBy: 'schedule-runner',
       requestedByKind: 'system',
+      onBehalfOf: 'human-1',
       resumeTarget: {
         kind: 'thread',
         threadId: 'acme_thread',
@@ -1465,10 +1522,12 @@ describe('D1ApprovalStore schema upgrade', () => {
     expect(readBack?.toolCallId).toBe('call-1');
     expect(readBack?.requestedBy).toBe('schedule-runner');
     expect(readBack?.requestedByKind).toBe('system');
+    expect(readBack?.onBehalfOf).toBe('human-1');
     expect(readBack?.resumeTarget).toEqual(fresh.resumeTarget);
-    expect(
-      (await store.get('legacy-requester'))?.requestedByKind,
-    ).toBeUndefined();
+    const legacy = await store.get('legacy-requester');
+    expect(legacy).toMatchObject({ requestedBy: 'shared-principal' });
+    expect(legacy?.requestedByKind).toBeUndefined();
+    expect(legacy?.onBehalfOf).toBeUndefined();
     const columns = sqlite
       .prepare('PRAGMA table_info(flowsafe_approvals)')
       .all() as Array<{ name: string }>;

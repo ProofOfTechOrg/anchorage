@@ -820,6 +820,54 @@ describe('resumeRunWithRequeue', () => {
     });
   });
 
+  it('blocks the on-behalf requester and prior decider at the next gate', async () => {
+    const store = new InMemoryApprovalStore();
+    const runId = 'run-on-behalf';
+    const runRequester = { id: 'human-1', kind: 'human' } as const;
+    const base: ResumeRunFn = async (record) =>
+      record.stepPath?.[0] === 'gate-A'
+        ? {
+            ...suspendedSummary(runId, 'gate-B', [], 2000, 1, REVIEWER.id),
+            requestedByKind: 'human',
+            runRequester,
+          }
+        : { runId, status: 'success' };
+    const service: ApprovalService = new ApprovalService({
+      store,
+      executionFence: 'none',
+      resumeRun: resumeRunWithRequeue(base, () => service, SYSTEM),
+    });
+    const [gateA] = await queueApprovalForSuspension(
+      service,
+      'wf',
+      { ...suspendedSummary(runId, 'gate-A', [], 1000), runRequester },
+      'starter',
+      SYSTEM,
+    );
+    if (!gateA) throw new Error('first gate approval missing');
+    await service.decide(gateA.id, { decision: 'approve' }, REVIEWER);
+
+    const [gateB] = await store.list({ runId, status: 'pending' });
+    if (!gateB) throw new Error('second gate approval missing');
+    expect(gateB).toMatchObject({
+      stepPath: ['gate-B'],
+      requestedBy: REVIEWER.id,
+      requestedByKind: 'human',
+      onBehalfOf: 'human-1',
+    });
+    const decide = (actor: ApprovalActor) =>
+      service.decide(gateB.id, { decision: 'approve' }, actor);
+    await expect(decide({ id: 'human-1', role: 'reviewer' })).rejects.toThrow(
+      /separation of duties/,
+    );
+    await expect(decide(REVIEWER)).rejects.toThrow(/separation of duties/);
+    await expect(
+      decide({ id: 'reviewer-3', role: 'reviewer' }),
+    ).resolves.toMatchObject({
+      record: { status: 'approved', decidedBy: 'reviewer-3' },
+    });
+  });
+
   it('does not re-queue when the resumed run reaches a terminal status', async () => {
     // #given — a base resume that completes the run
     const store = new InMemoryApprovalStore();
@@ -2021,7 +2069,7 @@ describe('reconcileApprovalsForSummaryAndEndedSuspension', () => {
     const closing = vi.spyOn(service, 'supersedeStaleAsPrincipal');
 
     // #when
-    await reconcileApprovalsForSummaryAndEndedSuspension(
+    const filed = await reconcileApprovalsForSummaryAndEndedSuspension(
       service,
       'wf',
       {
@@ -2030,11 +2078,15 @@ describe('reconcileApprovalsForSummaryAndEndedSuspension', () => {
         suspended: [['next']],
         suspendedAt: { next: 2000 },
         requestedBy: 'starter',
+        runRequester: { id: 'human-1', kind: 'human' },
       },
       SYSTEM,
       ENDED,
     );
 
+    expect(filed).toMatchObject([
+      { stepPath: ['next'], requestedBy: 'starter', onBehalfOf: 'human-1' },
+    ]);
     // #then the next gate was filed before the ended gate was closed
     expect(filing).toHaveBeenCalledOnce();
     expect(closing).toHaveBeenCalledOnce();

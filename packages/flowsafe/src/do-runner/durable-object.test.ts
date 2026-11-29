@@ -80,6 +80,7 @@ import {
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
 } from './remote-step-journal.js';
 import { lifecycleFromRequestContext } from './run-lifecycle.js';
+import { RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
   type RequestContextProvider,
   type RunnerRuntime,
@@ -2054,6 +2055,10 @@ describe('workflow ingress capture', () => {
     const fixture = workflowIngressFixture();
     const hold = await holdWorkflowFifo(fixture);
     const request = post('/runs', WORKFLOW_START_BODY);
+    request.headers.set(
+      RUN_REQUESTER_HEADER,
+      JSON.stringify({ id: 'human-1', kind: 'human' }),
+    );
     if (principal === null) request.headers.delete(EXECUTION_PRINCIPAL_HEADER);
     else request.headers.set(EXECUTION_PRINCIPAL_HEADER, principal);
     const body = vi.spyOn(request, 'json');
@@ -2425,17 +2430,33 @@ describe('DurableObjectRunner.fetch', () => {
         resourceOwner: { kind: 'system', id: 'forged-owner' },
         requestedBy: 'forged-requester',
         requestedByKind: 'system',
+        runRequester: { id: 'forged-requester', kind: 'human' },
       }),
     );
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
+    const summary = await response.json();
+    expect(summary).toMatchObject({
       requestedBy: 'owner-1',
       requestedByKind: 'human',
     });
+    expect(summary).not.toHaveProperty('runRequester');
     await expect(
       env.owners.owner('run', 'run-forged-provenance'),
     ).resolves.toEqual({ kind: 'human', id: 'owner-1' });
+  });
+
+  it('refuses a malformed run requester header before starting the run', async () => {
+    const fixture = workflowIngressFixture();
+    const request = post('/runs', WORKFLOW_START_BODY);
+    request.headers.set(
+      RUN_REQUESTER_HEADER,
+      JSON.stringify({ id: 'human-1', kind: 'system' }),
+    );
+
+    expect((await fixture.runner.fetch(request)).status).toBe(400);
+    expect(fixture.reserve).not.toHaveBeenCalled();
+    expect(fixture.start).not.toHaveBeenCalled();
   });
 
   it('binds a scheduled workflow run to the committed schedule owner and the header requester', async () => {
@@ -2458,29 +2479,34 @@ describe('DurableObjectRunner.fetch', () => {
     });
     const runner = new TestRunner(undefined, env);
 
-    const response = await runner.fetch(
-      post(
-        '/runs',
-        {
-          workflowId: 'gated',
-          runId: 'run-scheduled-owner',
-          scheduleId: 'schedule-gated',
-          dispatchId: 'dispatch-gated',
-          inputData: { topic: 'forged' },
-        },
-        {
-          kind: 'system',
-          id: 'schedule-runner',
-          purpose: 'scheduled-workflow-execution',
-        },
-      ),
+    const request = post(
+      '/runs',
+      {
+        workflowId: 'gated',
+        runId: 'run-scheduled-owner',
+        scheduleId: 'schedule-gated',
+        dispatchId: 'dispatch-gated',
+        inputData: { topic: 'forged' },
+      },
+      {
+        kind: 'system',
+        id: 'schedule-runner',
+        purpose: 'scheduled-workflow-execution',
+      },
     );
+    request.headers.set(
+      RUN_REQUESTER_HEADER,
+      JSON.stringify({ id: 'human-1', kind: 'human' }),
+    );
+    const response = await runner.fetch(request);
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
+    const summary = await response.json();
+    expect(summary).toMatchObject({
       requestedBy: 'schedule-runner',
       requestedByKind: 'system',
     });
+    expect(summary).not.toHaveProperty('runRequester');
     await expect(owners.owner('run', 'run-scheduled-owner')).resolves.toEqual(
       scheduleOwner,
     );
@@ -4991,7 +5017,19 @@ describe('DurableObjectRunner suspension deadlines', () => {
       getWebSockets: () => [{ send: (data: string) => sent.push(data) }],
     } as unknown as DurableObjectState;
     const runner = new TestRunner(state, timedEnv());
-    await startTimed(runner, 'run-timeout');
+    const runRequester = { id: 'human-1', kind: 'human' };
+    const request = post('/runs', {
+      workflowId: 'timed',
+      runId: 'run-timeout',
+      inputData: { topic: 't' },
+    });
+    request.headers.set(RUN_REQUESTER_HEADER, JSON.stringify(runRequester));
+    const started = await runner.fetch(request);
+    expect(started.status).toBe(200);
+    expect(await started.json()).toMatchObject({
+      status: 'suspended',
+      runRequester,
+    });
     elapseDeadlines(values);
 
     await runner.alarm();
@@ -5010,6 +5048,7 @@ describe('DurableObjectRunner suspension deadlines', () => {
       // against the run's recorded requester.
       requestedBy: OWNER_PRINCIPAL.id,
       requestedByKind: 'human',
+      runRequester,
     });
     // #then — a terminal run has no suspension left to arm
     expect(storedDeadlines(values)).toBeUndefined();
