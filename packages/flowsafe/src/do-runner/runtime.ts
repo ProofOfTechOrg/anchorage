@@ -1121,10 +1121,10 @@ export type ResumeRunOptions = {
   economicOperations?: readonly RunEconomicOperation[];
   /**
    * The suspension this resume is for, as a decided approval records it: the
-   * step's `suspendedAt` and its `resumeCount`, absent for a step's first
-   * suspension. When the resumed step is at another suspension the resume
-   * throws SuspensionChangedError before the step runs. The resumed step must
-   * be resolvable: named by `step`, or the only suspended step.
+   * step's `suspendedAt` and its `resumeCount`. The first suspension accepts
+   * an omitted count or 0. When the resumed step is at another suspension,
+   * the resume throws SuspensionChangedError before the step runs. The resumed
+   * step must be resolvable: named by `step`, or the only suspended step.
    */
   expectedSuspension?: {
     readonly suspendedAt: number;
@@ -1228,10 +1228,6 @@ export function assertRunInputDepth(field: string, value: unknown): void {
     throw new InvalidRunRequestError(runInputDepthMessage(field));
 }
 
-/**
- * `resumeCount` is absent on a first suspension and 1, 2, … after it, so 0 is
- * malformed rather than a suspension the step can be at.
- */
 function captureExpectedSuspension(
   value: unknown,
 ): ResumeRunOptions['expectedSuspension'] {
@@ -1240,17 +1236,18 @@ function captureExpectedSuspension(
     throw new InvalidRunRequestError('expectedSuspension is malformed');
   const { suspendedAt, resumeCount } = value as Record<string, unknown>;
   if (
+    typeof suspendedAt !== 'number' ||
     !Number.isSafeInteger(suspendedAt) ||
-    (suspendedAt as number) < 0 ||
+    suspendedAt < 0 ||
     (resumeCount !== undefined &&
-      (!Number.isSafeInteger(resumeCount) || (resumeCount as number) < 1))
+      (typeof resumeCount !== 'number' ||
+        !Number.isSafeInteger(resumeCount) ||
+        resumeCount < 0))
   )
     throw new InvalidRunRequestError('expectedSuspension is malformed');
   return Object.freeze({
-    suspendedAt: suspendedAt as number,
-    ...(resumeCount === undefined
-      ? {}
-      : { resumeCount: resumeCount as number }),
+    suspendedAt,
+    ...(resumeCount === undefined ? {} : { resumeCount }),
   });
 }
 
@@ -4052,12 +4049,11 @@ export class RunnerRuntime {
    * on the outgoing instance, so a run is written only after its row has gone
    * untouched for RUN_LEG_SILENT_MS (`live` otherwise).
    *
-   * `durable` (suspended, or terminal with its cleanup done) and `absent` leave
-   * the snapshot untouched. A recorded cancellation or timeout owns the
-   * outcome: `transition` completes it, or replays a terminal one whose cleanup
-   * is unfinished, and leaves the cleanup to the caller as the terminate and
-   * deadline routes do. The pending initial row stays with start recovery,
-   * which repairs it as an unknown outcome.
+   * `durable` and `absent` leave the snapshot untouched. A recorded
+   * cancellation or timeout owns the outcome: `transition` completes it or
+   * replays it if cleanup is unfinished. The caller handles cleanup as it does
+   * on the terminate and deadline routes. Start recovery handles the pending
+   * initial row as an unknown outcome.
    *
    * Any other run becomes `failed` (`interrupted`), never re-executed: the step
    * that was in flight may already have had effects.
@@ -4411,8 +4407,6 @@ export class RunnerRuntime {
     const leg: RunLeg = restart
       ? { kind: 'restart' }
       : { kind: 'resume', step, suspendedAt, resumeCount };
-    // The pair the leg's grant minting reads, compared as
-    // boundToCurrentSuspension compares it.
     if (expectedSuspension !== undefined) {
       if (stepKey === undefined)
         throw new InvalidRunRequestError(
@@ -4420,7 +4414,7 @@ export class RunnerRuntime {
         );
       if (
         suspendedAt !== expectedSuspension.suspendedAt ||
-        resumeCount !== expectedSuspension.resumeCount
+        (resumeCount ?? 0) !== (expectedSuspension.resumeCount ?? 0)
       )
         throw new SuspensionChangedError(workflowId, runId, stepKey);
     }
