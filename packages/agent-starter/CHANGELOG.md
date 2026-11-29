@@ -1,5 +1,13 @@
 # anchorage-agent-starter
 
+## 0.0.30
+
+### Patch Changes
+
+- Updated dependencies [fb9610e]
+  - @proofoftech/breakwater@0.18.0
+  - @proofoftech/flowsafe@0.31.0
+
 ## 0.0.29
 
 ### Patch Changes

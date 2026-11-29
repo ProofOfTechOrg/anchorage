@@ -1,8 +1,8 @@
 # Proposal: resume a durable agent after a remote step
 
-> Status: implementation plan, not shipped. Content type: design proposal. Audience: FlowSafe maintainers and hosts that execute a remote agent tool.
+> Status: Implemented in Flowsafe 0.30.0. That was the first npm release to include the remote-step APIs prepared for 0.29.0. See [Continue a retained workflow result](../do-runner-design.md#continue-a-retained-workflow-result).
 
-This plan adds a generic durable handoff for a tool that waits for an external result. FlowSafe records the suspended run and an invocation, accepts one bound result, then resumes through its existing runtime. The host supplies its own authentication, dispatch transport, and policy; this proposal adds no customer, Workers for Platforms, signing, or capability policy to Anchorage.
+The design below is a historical record. Automatic discovery of unjournaled suspensions, broker-managed executor cancellation, and automatic replay of uncertain Mastra resumes remain unimplemented. The [durable result gate](durable-result-gate.md) remains a separate proposal.
 
 ## Baseline and outcome
 
