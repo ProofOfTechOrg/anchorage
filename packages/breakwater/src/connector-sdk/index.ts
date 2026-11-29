@@ -206,6 +206,8 @@ class OutputValidationFailure {
   ) {}
 }
 
+class InvalidRateLimitCountError extends Error {}
+
 const PREVALIDATED_OUTPUT = Symbol('breakwater.prevalidated-output');
 
 type PrevalidatedOutput<T> = {
@@ -1016,6 +1018,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
       : undefined;
 
   const auditRecord = validatedPolicies.auditRecord;
+  if (rateLimitStoreFailure === 'allow' && typeof auditRecord !== 'function') {
+    throw new TypeError(
+      `connector ${id}: policies.rateLimitStoreFailure 'allow' requires policies.audit`,
+    );
+  }
   const networkEgressPolicy = policies.networkEgress;
   if (
     networkEgressPolicy != null &&
@@ -1245,6 +1252,11 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
         rateLimit.windowMs,
         now,
       );
+      if (!Number.isSafeInteger(count) || count < 1) {
+        throw new InvalidRateLimitCountError(
+          'rate-limit store increment must return a positive safe integer',
+        );
+      }
     } catch (error) {
       if (rateLimitStoreFailure === 'allow') {
         record(requestContext, 'allowed', 'RATE_LIMIT_STORE_BYPASSED', {

@@ -2,4 +2,4 @@
 "@proofoftech/breakwater": minor
 ---
 
-`RATE_LIMIT_EXCEEDED` carries `retryAfterMs`. New `rateLimitStoreFailure` policy: `'deny'` (default, unchanged `STORE_UNAVAILABLE` error) or `'allow'` for read connectors only, which admits calls while the store is unavailable and audits each one as `RATE_LIMIT_STORE_BYPASSED`.
+`RATE_LIMIT_EXCEEDED` carries `retryAfterMs`. The new `rateLimitStoreFailure` policy defaults to `'deny'`, which raises `STORE_UNAVAILABLE` when an increment throws or returns an invalid count. Read connectors with `policies.audit` can opt into `'allow'` to admit those calls and record each bypass as `RATE_LIMIT_STORE_BYPASSED`.

@@ -5174,6 +5174,73 @@ describe('rate limit', () => {
     );
   });
 
+  it.each<[string, unknown]>([
+    ['undefined', undefined],
+    ['null', null],
+    ['NaN', Number.NaN],
+    ['an object', { count: 1 }],
+    ['a string', '1'],
+    ['zero', 0],
+    ['a negative count', -1],
+    ['a fraction', 1.5],
+    ['an unsafe integer', Number.MAX_SAFE_INTEGER + 1],
+  ])('refuses a rate-limit increment that returns %s by default', async (_label, invalidCount) => {
+    const rateLimitStore = Object.defineProperty(
+      { increment: async () => 1 },
+      'increment',
+      { value: async () => invalidCount },
+    );
+    const audit = new AuditLogger();
+    const { tool, execute } = makeConnector({
+      permissions: { sideEffect: 'write', rateLimit: '5/min' },
+      policies: { rateLimitStore, audit },
+    });
+
+    await expect(run(tool, input)).rejects.toMatchObject({
+      kind: 'connector-store',
+      code: 'STORE_UNAVAILABLE',
+      retryable: true,
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(audit.events()).toMatchObject([
+      { decision: 'error', decisionCode: 'STORE_UNAVAILABLE' },
+    ]);
+  });
+
+  it('audits an invalid rate-limit count as a bypass under allow', async () => {
+    const audit = new AuditLogger();
+    const { tool } = makeConnector({
+      permissions: { sideEffect: 'read', rateLimit: '1/min' },
+      policies: {
+        rateLimitStoreFailure: 'allow',
+        rateLimitStore: { increment: async () => Number.NaN },
+        audit,
+      },
+    });
+
+    await expect(run(tool, input)).resolves.toEqual({ ok: true });
+    expect(audit.events()).toMatchObject([
+      {
+        decision: 'allowed',
+        decisionCode: 'RATE_LIMIT_STORE_BYPASSED',
+        detail: { errorClass: 'InvalidRateLimitCountError' },
+      },
+      { decisionCode: 'CONNECTOR_ALLOWED' },
+    ]);
+  });
+
+  it("refuses the 'allow' store failure policy without an audit logger", () => {
+    expect(() =>
+      makeConnector({
+        permissions: { sideEffect: 'read', rateLimit: '1/min' },
+        policies: {
+          rateLimitStore: new InMemoryRateLimitStore(),
+          rateLimitStoreFailure: 'allow',
+        },
+      }),
+    ).toThrow(/rateLimitStoreFailure.*policies\.audit/);
+  });
+
   it("refuses the 'allow' store failure policy for a write connector", () => {
     expect(() =>
       makeConnector({
@@ -5181,6 +5248,7 @@ describe('rate limit', () => {
         policies: {
           rateLimitStore: new InMemoryRateLimitStore(),
           rateLimitStoreFailure: 'allow',
+          audit: new AuditLogger(),
         },
       }),
     ).toThrow(/rateLimitStoreFailure.*sideEffect.*'read'/);
