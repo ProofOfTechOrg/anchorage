@@ -231,20 +231,47 @@ export interface AuditLoggerOptions {
    * present value must be a non-negative safe integer.
    */
   maxBuffered?: number;
+  /** Optional recorder for durability counters. Recorder failures are isolated. */
+  metrics?: MetricsRecorder;
 }
 
 const AUDIT_LOGGER_OPTION_KEYS = {
   sink: true,
   onSinkError: true,
   maxBuffered: true,
+  metrics: true,
 } satisfies Record<keyof AuditLoggerOptions, true>;
+
+/** Audit retention and sink delivery snapshot for one logger. */
+export interface AuditLoggerStats {
+  /** Events accepted over the lifetime of this logger. */
+  recorded: number;
+  /** Events currently retained in memory. */
+  buffered: number;
+  /** Lifetime evictions due to buffer capacity. */
+  evicted: number;
+  /** Sink invocations that have yet to complete. */
+  sinkPending: number;
+  /** Lifetime sink invocations that returned or fulfilled successfully. */
+  sinkSucceeded: number;
+  /** Lifetime sink invocations that threw or rejected. */
+  sinkFailed: number;
+  /** Milliseconds since the oldest pending invocation started, or zero when idle. */
+  oldestPendingAgeMs: number;
+}
 
 /** In-memory audit ring buffer with an optional failure-isolated sink. */
 export class AuditLogger {
   readonly #sink?: AuditSink;
   readonly #onSinkError?: (error: unknown, event: AuditEvent) => void;
   readonly #maxBuffered: number;
+  readonly #metrics?: MetricsRecorder;
+  readonly #sinkPending = new Set<{ startedAt: number }>();
   #buffer: AuditEvent[] = [];
+  #recorded = 0;
+  #evicted = 0;
+  #sinkSucceeded = 0;
+  #sinkFailed = 0;
 
   constructor(options: AuditLoggerOptions = {}) {
     assertKnownFields(
@@ -264,6 +291,7 @@ export class AuditLogger {
     }
     this.#sink = options.sink;
     this.#onSinkError = options.onSinkError;
+    this.#metrics = options.metrics;
     this.#maxBuffered = readNumberInRange(
       'AuditLogger: maxBuffered',
       options.maxBuffered ?? 1000,
@@ -278,20 +306,54 @@ export class AuditLogger {
       timestamp: new Date().toISOString(),
       ...event,
     };
+    this.#recorded += 1;
     this.#buffer.push(stamped);
-    if (this.#buffer.length > this.#maxBuffered) {
-      this.#buffer.splice(0, this.#buffer.length - this.#maxBuffered);
+    const overflow = this.#buffer.length - this.#maxBuffered;
+    if (overflow > 0) {
+      this.#buffer.splice(0, overflow);
+      this.#evicted += overflow;
     }
+    this.#incrementMetric('breakwater.audit.recorded');
+    if (overflow > 0) this.#incrementMetric('breakwater.audit.evicted');
     if (this.#sink) {
-      try {
-        Promise.resolve(this.#sink(stamped)).catch((error: unknown) => {
-          this.#reportSinkError(error, stamped);
-        });
-      } catch (error) {
+      const pending = { startedAt: Date.now() };
+      this.#sinkPending.add(pending);
+      const fail = (error: unknown): void => {
+        this.#settleSink(pending, 'failed');
         this.#reportSinkError(error, stamped);
+      };
+      try {
+        const result = this.#sink(stamped);
+        if (result === undefined) {
+          this.#settleSink(pending, 'succeeded');
+        } else {
+          void Promise.resolve(result).then(
+            () => this.#settleSink(pending, 'succeeded'),
+            fail,
+          );
+        }
+      } catch (error) {
+        fail(error);
       }
     }
     return stamped;
+  }
+
+  #settleSink(
+    pending: { startedAt: number },
+    outcome: 'succeeded' | 'failed',
+  ): void {
+    this.#sinkPending.delete(pending);
+    if (outcome === 'succeeded') this.#sinkSucceeded += 1;
+    else this.#sinkFailed += 1;
+    this.#incrementMetric(`breakwater.audit.sink.${outcome}`);
+  }
+
+  #incrementMetric(name: string): void {
+    if (!this.#metrics) return;
+    try {
+      Promise.resolve(this.#metrics.increment(name)).catch(() => {});
+    } catch {}
   }
 
   #reportSinkError(error: unknown, event: AuditEvent): void {
@@ -305,6 +367,20 @@ export class AuditLogger {
     return [...this.#buffer];
   }
 
+  /** Return current buffer and delivery counts alongside lifetime totals. */
+  stats(): AuditLoggerStats {
+    const oldest = this.#sinkPending.values().next().value;
+    return {
+      recorded: this.#recorded,
+      buffered: this.#buffer.length,
+      evicted: this.#evicted,
+      sinkPending: this.#sinkPending.size,
+      sinkSucceeded: this.#sinkSucceeded,
+      sinkFailed: this.#sinkFailed,
+      oldestPendingAgeMs: oldest ? Math.max(0, Date.now() - oldest.startedAt) : 0,
+    };
+  }
+
   /** Whether this logger exports records beyond its in-memory ring buffer. */
   hasExternalSink(): boolean {
     return typeof this.#sink === 'function';
@@ -314,6 +390,25 @@ export class AuditLogger {
   clear(): void {
     this.#buffer = [];
   }
+}
+
+/** Result of checking a logger's audit export configuration and history. */
+export type AuditDurabilityHealth = 'ok' | 'degraded' | 'missing-sink';
+
+/**
+ * Check for a required sink, failed deliveries, or evictions without a sink.
+ * The result reflects the lifetime of the logger. Use {@link AuditLogger.stats}
+ * to assess pending deliveries against a host-defined age or count limit.
+ */
+export function auditDurabilityHealth(
+  logger: AuditLogger,
+  { requireExternalSink = false }: { requireExternalSink?: boolean } = {},
+): AuditDurabilityHealth {
+  const hasSink = logger.hasExternalSink();
+  if (requireExternalSink && !hasSink) return 'missing-sink';
+  const { sinkFailed, evicted } = logger.stats();
+  if (sinkFailed > 0 || (!hasSink && evicted > 0)) return 'degraded';
+  return 'ok';
 }
 
 /** Counters/histograms sink — any metrics client (StatsD, Prometheus push, OTel) can implement this. */
