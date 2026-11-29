@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { ExecutionPrincipalKind } from '../approval-api/principal.js';
+import type { ScheduleOrigin } from '../schedules/schedule-extensions.js';
 
 /** The ownership identity returned by the deployment resource registry. */
 export interface ScheduleSourceOwner {
@@ -37,9 +38,8 @@ export type ScheduleSourceTarget =
 
 /**
  * Target-verification seam implemented by the schedules package. Keeping it
- * structural avoids a do-runner -> schedules dependency while ensuring hosts
- * consume the schedules domain's canonical validation and prepared-trigger
- * lookup instead of recreating either policy here.
+ * structural keeps the run and thread runtimes independent of the schedules
+ * implementation and reuses its canonical prepared-trigger lookup.
  */
 export interface ScheduleSourceStore {
   resolveScheduleTarget(
@@ -47,6 +47,11 @@ export interface ScheduleSourceStore {
     dispatchId: string,
     runId: string,
   ): Promise<ScheduleSourceTarget | undefined>;
+  resolveScheduleOrigin?(
+    scheduleId: string,
+    dispatchId: string,
+    runId: string,
+  ): Promise<ScheduleOrigin | undefined>;
 }
 
 /** Committed ownership reads used to bind a fire to its stored source. */

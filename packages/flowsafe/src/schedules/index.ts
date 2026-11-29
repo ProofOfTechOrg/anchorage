@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 export {
+  planScheduleFire,
+  previewScheduleFires,
+  type ScheduleFirePlan,
+  type ScheduleFirePreview,
+  scheduleJitterOffset,
+} from './fire-plan.js';
+export {
   FENCED_SCHEDULE_STORAGE,
   type FencedScheduleMutationCapability,
   ScheduleMutationConflictError,
@@ -17,6 +24,19 @@ export {
   type ScheduleRouterOptions,
 } from './router.js';
 export {
+  type FlowsafeSchedule,
+  type FlowsafeScheduleUpdate,
+  SCHEDULE_ADMISSION_MAX_RETRIES,
+  SCHEDULE_AT_MAX_HORIZON_MS,
+  SCHEDULE_CATCH_UP_MAX_MISSED,
+  SCHEDULE_CATCH_UP_MAX_WINDOW_MS,
+  SCHEDULE_JITTER_MAX_MS,
+  type ScheduleCatchUp,
+  type ScheduleExtensions,
+  type ScheduleOrigin,
+  type ScheduleOverlapPolicy,
+} from './schedule-extensions.js';
+export {
   D1SchedulesStorage,
   parseScheduleAgentDispatchReceipt,
   type Schedule,
@@ -25,6 +45,8 @@ export {
   type ScheduleAgentDispatchState,
   type ScheduleDatabase,
   type ScheduleFireClaim,
+  type ScheduleFireHold,
+  type ScheduleFireSkip,
   type ScheduleStatement,
   type ScheduleTrigger,
 } from './schedules-d1.js';
@@ -47,7 +69,12 @@ export {
   createScheduleTick,
   isReservedScheduleContextKey,
   RESERVED_SCHEDULE_CONTEXT_KEYS,
+  type ScheduleAdmission,
+  type ScheduleAdmissionHook,
+  type ScheduleAdmissionInput,
+  type ScheduleAdmissionTarget,
   type ScheduleFireOutcome,
+  type ScheduleRunCapInput,
   type ScheduleStartSource,
   type ScheduleStartSourceStore,
   type ScheduleStartSourceTarget,

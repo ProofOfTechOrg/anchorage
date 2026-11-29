@@ -45,12 +45,17 @@ import {
   type ScheduleRouter,
   type ScheduleRouterOptions,
 } from './router.js';
+import {
+  type FlowsafeSchedule,
+  SCHEDULE_AT_MAX_HORIZON_MS,
+} from './schedule-extensions.js';
 import { D1SchedulesStorage, type ScheduleDatabase } from './schedules-d1.js';
 import type { ScheduleTargetPolicy } from './target-policy.js';
 import {
   createScheduleTargetPolicy,
   scheduleWithCreatorRole,
 } from './target-policy.js';
+import { createScheduleTick } from './tick.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -216,6 +221,7 @@ function harness(
     maxSchedules?: number;
     minFireIntervalMs?: number;
     maxContentBytes?: number;
+    defaultOverlapPolicy?: ScheduleRouterOptions['defaultOverlapPolicy'];
     targetPolicy?: ScheduleTargetPolicy;
     audit?: ScheduleRouterOptions['audit'];
     validateThreadTarget?: ScheduleRouterOptions['validateThreadTarget'];
@@ -240,6 +246,9 @@ function harness(
     ...(overrides.maxContentBytes !== undefined
       ? { maxContentBytes: overrides.maxContentBytes }
       : {}),
+    ...(overrides.defaultOverlapPolicy !== undefined
+      ? { defaultOverlapPolicy: overrides.defaultOverlapPolicy }
+      : {}),
     ...(overrides.targetPolicy !== undefined
       ? { targetPolicy: overrides.targetPolicy }
       : {}),
@@ -257,6 +266,8 @@ const WORKFLOW_CREATE = {
   cron: '*/5 * * * *',
   inputData: { topic: 'x' },
 };
+const ONE_OFF_NOW = Date.parse('2027-01-01T12:00:00Z');
+const ONE_OFF_AT = ONE_OFF_NOW + 60_000;
 
 describe('createScheduleRouter — gate order', () => {
   it('returns null for a non-schedules path (composes ahead of other routers)', async () => {
@@ -326,6 +337,96 @@ describe('createScheduleRouter — gate order', () => {
 });
 
 describe('createScheduleRouter — create', () => {
+  it.each([
+    ['epoch milliseconds', { workflowId: 'wf' }, ONE_OFF_AT],
+    ['UTC ISO', { agentId: 'a1', prompt: 'go' }, '2027-01-01T12:01:00Z'],
+    ['positive offset', { workflowId: 'wf' }, '2027-01-01T16:01:00+04:00'],
+    [
+      'negative offset',
+      { agentId: 'a1', prompt: 'go' },
+      '2027-01-01T07:01:00-05:00',
+    ],
+  ] as const)('creates a one-off from %s', async (_format, target, at) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { call } = harness(ctx('one-off', 'operator'));
+    const result = await call('POST', '/api/schedules', {
+      ...target,
+      at,
+      overlapPolicy: 'allow',
+    });
+    expect(result.status).toBe(201);
+    expect(result.body.schedule).toMatchObject({
+      ...target,
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+      cron: '',
+    });
+  });
+
+  it.each([
+    [
+      'both timing fields',
+      { at: ONE_OFF_AT, cron: '* * * * *' },
+      'schedule-timing-ambiguous',
+    ],
+    ['neither timing field', {}, 'schedule-timing-ambiguous'],
+    ['a past instant', { at: ONE_OFF_NOW - 1 }, 'at-in-past'],
+    ['an instant at the current time', { at: ONE_OFF_NOW }, 'at-in-past'],
+    [
+      'an instant before the minimum lead time',
+      { at: ONE_OFF_AT - 1 },
+      'at-too-soon',
+    ],
+    [
+      'an instant past the horizon',
+      { at: ONE_OFF_NOW + SCHEDULE_AT_MAX_HORIZON_MS + 1 },
+      'at-beyond-horizon',
+    ],
+    ['a local date-time', { at: '2027-01-01T12:01:00' }, 'at-offset-required'],
+    [
+      'a local date-time with a timezone',
+      { at: '2027-01-01T12:01:00', timezone: 'UTC' },
+      'at-offset-required',
+    ],
+    [
+      'a non-ISO date-time',
+      { at: 'January 1, 2027 12:01:00Z' },
+      'at-offset-required',
+    ],
+    ['a fractional timestamp', { at: ONE_OFF_AT + 0.5 }, 'at-offset-required'],
+    [
+      'a timezone with an absolute instant',
+      { at: ONE_OFF_AT, timezone: 'UTC' },
+      'timezone-not-applicable',
+    ],
+    [
+      'skip overlap',
+      { at: ONE_OFF_AT, overlapPolicy: 'skip' },
+      'overlap-policy-not-applicable',
+    ],
+    [
+      'queued overlap',
+      { at: ONE_OFF_AT, overlapPolicy: 'queue_one' },
+      'overlap-policy-not-applicable',
+    ],
+    [
+      'catch-up',
+      { at: ONE_OFF_AT, catchUp: { maxMissed: 1 } },
+      'catch-up-not-applicable',
+    ],
+    ['jitter', { at: ONE_OFF_AT, jitterMs: 0 }, 'jitter-not-applicable'],
+  ] as const)('rejects one-off creation with %s', async (_case, timing, reason) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { call, store } = harness(ctx('one-off', 'operator'));
+    const result = await call('POST', '/api/schedules', {
+      workflowId: 'wf',
+      ...timing,
+    });
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe(reason);
+    expect(store.m.size).toBe(0);
+  });
+
   it('creates a deployment schedule with a server-minted id, audited accepted', async () => {
     const { call, store, events } = harness(ctx('acme', 'operator'));
     const res = await call('POST', '/api/schedules', WORKFLOW_CREATE);
@@ -794,6 +895,37 @@ describe('createScheduleRouter — create', () => {
 });
 
 describe('createScheduleRouter — resource-scoped reads', () => {
+  it('omits stored schedule origin from trigger history responses', async () => {
+    const { call, store } = harness(ctx('reader', 'reviewer'));
+    store.triggers.push({
+      id: 'dispatch-1',
+      scheduleId: 'schedule_1',
+      runId: 'run-1',
+      scheduledFireAt: ONE_OFF_AT,
+      actualFireAt: ONE_OFF_AT,
+      outcome: 'published',
+      metadata: {
+        reason: 'dispatch-reconciled',
+        scheduleOrigin: {
+          id: 'schedule_1',
+          owner: { kind: 'human', id: 'human-1' },
+          creatorRole: 'operator',
+          scheduledFireAt: ONE_OFF_AT,
+          timing: 'at',
+        },
+      },
+    });
+    const response = await call('GET', '/api/schedules/schedule_1/triggers');
+    expect(response.status).toBe(200);
+    expect(response.body.triggers).toEqual([
+      expect.objectContaining({
+        id: 'dispatch-1',
+        metadata: { reason: 'dispatch-reconciled' },
+      }),
+    ]);
+    expect(store.triggers[0]?.metadata).toHaveProperty('scheduleOrigin');
+  });
+
   async function seedFor(
     actorLabel: string,
   ): Promise<{ store: MemStore; id: string }> {
@@ -873,7 +1005,406 @@ describe('createScheduleRouter — resource-scoped reads', () => {
   });
 });
 
+describe('createScheduleRouter — preview', () => {
+  const path = '/api/schedules/s1/preview';
+
+  it('returns ten projected cron fires by default, with a nominal and jittered time', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { store, call, events } = harness(ctx('reader', 'viewer'));
+    const row: FlowsafeSchedule = {
+      ...scheduleRow(),
+      cron: '* * * * *',
+      timezone: 'UTC',
+      jitterMs: 30_000,
+    };
+    store.m.set('s1', row);
+    const response = await call('GET', path);
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      scheduleId: 's1',
+      status: 'active',
+      completed: false,
+      overlapPolicy: 'allow',
+      fires: expect.arrayContaining([
+        { scheduledFireAt: ONE_OFF_AT, fireAt: ONE_OFF_AT + 22_104 },
+      ]),
+    });
+    expect(response.body.fires).toHaveLength(10);
+    expect(store.m.get('s1')).toEqual(row);
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ['active', {}, [{ scheduledFireAt: ONE_OFF_AT, fireAt: ONE_OFF_AT }]],
+    ['paused', {}, []],
+    ['paused', { completedAt: ONE_OFF_AT }, []],
+  ] as const)('previews a %s one-off from its status and completion', async (status, completed, fires) => {
+    const { store, call } = harness(ctx('reader', 'viewer'));
+    const row: FlowsafeSchedule = {
+      ...scheduleRow(status),
+      ...completed,
+      cron: '',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+    };
+    store.m.set('s1', row);
+    expect(await call('GET', path)).toEqual({
+      status: 200,
+      body: {
+        scheduleId: 's1',
+        status,
+        completed: 'completedAt' in completed,
+        overlapPolicy: 'allow',
+        fires,
+      },
+    });
+  });
+
+  it.each([0, 51])('rejects count=%s with count-invalid', async (count) => {
+    const { store, call } = harness(ctx('reader', 'viewer'));
+    store.m.set('s1', scheduleRow());
+    const result = await call('GET', `${path}?count=${count}`);
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe('count-invalid');
+  });
+
+  it('checks read ownership before loading the schedule or validating count', async () => {
+    const { store, call } = harness(
+      ctx('reader', 'operator', async () => false),
+    );
+    store.m.set('s1', scheduleRow());
+    const read = vi.spyOn(store, 'getSchedule');
+    const result = await call('GET', `${path}?count=0`);
+    expect(result.status).toBe(404);
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('createScheduleRouter — fire policy', () => {
+  it.each([
+    [{ overlapPolicy: 'queue' }, 'overlap-policy-invalid'],
+    [{ catchUp: { maxMissed: 20, windowMs: 60_000 } }, 'catch-up-out-of-range'],
+    [{ catchUp: { maxMissed: 2, windowMs: 59_999 } }, 'catch-up-out-of-range'],
+    [
+      { catchUp: { maxMissed: 2, windowMs: 86_400_001 } },
+      'catch-up-out-of-range',
+    ],
+    [{ jitterMs: 900_001 }, 'jitter-out-of-range'],
+    [{ jitterMs: 300_000 }, 'jitter-out-of-range'],
+  ] as const)('validates %j on both create and PATCH', async (fields, reason) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { store, call } = harness(ctx('owner', 'operator'));
+    const row = scheduleRow();
+    store.m.set('s1', row);
+    const created = await call('POST', '/api/schedules', {
+      ...WORKFLOW_CREATE,
+      ...fields,
+    });
+    const patched = await call('PATCH', '/api/schedules/s1', fields);
+    for (const result of [created, patched]) {
+      expect(result.status).toBe(400);
+      expect(result.body.reason).toBe(reason);
+    }
+    expect(store.m.get('s1')).toEqual(row);
+    expect(store.m.size).toBe(1);
+  });
+
+  it.each([
+    { workflowId: 'wf' },
+    { agentId: 'a1', prompt: 'go' },
+  ])('persists cron fire policy for %j and updates it without changing timing', async (target) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { call } = await fencedHarness();
+    const policy = {
+      overlapPolicy: 'queue_one',
+      catchUp: { maxMissed: 2, windowMs: 60_000 },
+      jitterMs: 15_000,
+    };
+    const created = await call('POST', '/api/schedules', {
+      ...target,
+      cron: '*/5 * * * *',
+      timezone: 'UTC',
+      ...policy,
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.schedule).toMatchObject(policy);
+    const { id, nextFireAt } = created.body.schedule as {
+      id: string;
+      nextFireAt: number;
+    };
+    const path = `/api/schedules/${id}`;
+    const updatedPolicy = {
+      overlapPolicy: 'skip',
+      catchUp: { maxMissed: 3, windowMs: 60_000 },
+    };
+    expect((await call('PATCH', path, updatedPolicy)).status).toBe(200);
+    expect((await call('GET', path)).body.schedule).toMatchObject({
+      ...updatedPolicy,
+      jitterMs: 15_000,
+      nextFireAt,
+    });
+    expect((await call('PATCH', path, { jitterMs: 30_000 })).status).toBe(200);
+    expect((await call('GET', path)).body.schedule).toMatchObject({
+      ...updatedPolicy,
+      jitterMs: 30_000,
+      nextFireAt,
+    });
+  });
+
+  it('revalidates stored jitter when PATCH shortens the cron interval', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { store, call } = harness(ctx('owner', 'operator'));
+    const row: FlowsafeSchedule = { ...scheduleRow(), jitterMs: 120_000 };
+    store.m.set('s1', row);
+    const result = await call('PATCH', '/api/schedules/s1', {
+      cron: '* * * * *',
+    });
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe('jitter-out-of-range');
+    expect(store.m.get('s1')).toEqual(row);
+  });
+
+  it('refuses non-allow overlap for a threaded agent on create and PATCH', async () => {
+    const target = {
+      agentId: 'a1',
+      prompt: 'go',
+      threadId: 'thread-1',
+      resourceId: 'resource-1',
+    };
+    const { store, call } = harness(ctx('owner', 'operator'));
+    store.m.set('s1', {
+      ...scheduleRow(),
+      target: { type: 'agent', ...target },
+    });
+    const created = await call('POST', '/api/schedules', {
+      ...target,
+      cron: '*/5 * * * *',
+      overlapPolicy: 'skip',
+    });
+    const patched = await call('PATCH', '/api/schedules/s1', {
+      overlapPolicy: 'queue_one',
+    });
+    for (const result of [created, patched]) {
+      expect(result.status).toBe(400);
+      expect(result.body.reason).toBe('overlap-policy-not-applicable');
+    }
+  });
+
+  it.each([
+    ['cron workflow', {}, 'skip'],
+    ['explicit override', { overlapPolicy: 'allow' }, 'allow'],
+    ['one-off', { at: ONE_OFF_AT, cron: '' }, 'allow'],
+    [
+      'threaded agent',
+      {
+        target: {
+          type: 'agent',
+          agentId: 'a1',
+          prompt: 'go',
+          threadId: 'thread-1',
+          resourceId: 'resource-1',
+        },
+      },
+      'allow',
+    ],
+    [
+      'threadless agent',
+      { target: { type: 'agent', agentId: 'a1', prompt: 'go' } },
+      'skip',
+    ],
+  ] as const)('shows the effective default for a %s in views and preview', async (_case, fields, expected) => {
+    const { store, call } = harness(ctx('reader', 'viewer'), {
+      defaultOverlapPolicy: 'skip',
+    });
+    const row: FlowsafeSchedule = { ...scheduleRow(), ...fields };
+    store.m.set('s1', row);
+    expect(
+      (await call('GET', '/api/schedules/s1')).body.schedule,
+    ).toMatchObject({
+      overlapPolicy: expected,
+    });
+    expect(
+      (await call('GET', '/api/schedules/s1/preview?count=1')).body,
+    ).toMatchObject({ overlapPolicy: expected });
+  });
+
+  it('shows allow and leaves absent catch-up and jitter out of the view by default', async () => {
+    const { store, call } = harness(ctx('reader', 'viewer'));
+    store.m.set('s1', scheduleRow());
+    const response = await call('GET', '/api/schedules/s1');
+    expect(response.status).toBe(200);
+    const view = response.body.schedule;
+    expect(view).toHaveProperty('overlapPolicy', 'allow');
+    expect(view).not.toHaveProperty('catchUp');
+    expect(view).not.toHaveProperty('jitterMs');
+  });
+});
+
 describe('createScheduleRouter — mutations', () => {
+  it.each([
+    [{ at: ONE_OFF_AT, cron: '* * * * *' }, 'schedule-timing-ambiguous'],
+    [{ at: ONE_OFF_AT, jitterMs: 0 }, 'jitter-not-applicable'],
+    [{ overlapPolicy: 'skip' }, 'overlap-policy-not-applicable'],
+  ] as const)('validates one-off timing and policy changes on PATCH', async (body, reason) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { call, store } = harness(ctx('one-off', 'operator'));
+    const row = {
+      ...scheduleRow(),
+      cron: '',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+    };
+    store.m.set('s1', row);
+    const result = await call('PATCH', '/api/schedules/s1', body);
+    expect(result.status).toBe(400);
+    expect(result.body.reason).toBe(reason);
+    expect(store.m.get('s1')).toEqual(row);
+  });
+
+  it('re-arms a completed one-off with a new instant and keeps its history', async () => {
+    let now = ONE_OFF_NOW;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const { store, options } = await fencedHarness();
+    const call = routerCaller(createScheduleRouter(options));
+    const created = await call('POST', '/api/schedules', {
+      workflowId: 'wf',
+      at: ONE_OFF_AT,
+    });
+    expect(created.status).toBe(201);
+    const { id } = created.body.schedule as { id: string };
+    const path = `/api/schedules/${id}`;
+    const start = vi.fn(async ({ runId }) => ({ runId }));
+    const tick = createScheduleTick({
+      store,
+      start,
+      targetPolicy: TARGET_POLICY,
+      status: async () => undefined,
+      executionFence: 'none',
+    });
+
+    now = ONE_OFF_AT;
+    expect((await tick()).fired).toBe(1);
+    const updated = await call('PATCH', path, { at: ONE_OFF_AT + 60_000 });
+    expect(updated.status).toBe(200);
+    expect(updated.body.schedule).toMatchObject({
+      at: ONE_OFF_AT + 60_000,
+      nextFireAt: ONE_OFF_AT + 60_000,
+      status: 'active',
+    });
+    expect(updated.body.schedule).not.toHaveProperty('completedAt');
+    now += 60_000;
+    expect((await tick()).fired).toBe(1);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(await store.listTriggers(id)).toHaveLength(2);
+  });
+
+  it.each([
+    ['resume', 'POST', '/resume', undefined],
+    ['activation by PATCH', 'PATCH', '', { status: 'active' }],
+  ] as const)('rejects %s on a completed one-off without new timing', async (_case, method, suffix, body) => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_AT);
+    const { call, store } = harness(ctx('one-off', 'operator'));
+    const row = {
+      ...scheduleRow('paused'),
+      cron: '',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+      completedAt: ONE_OFF_AT,
+    };
+    store.m.set('s1', row);
+    const result = await call(method, `/api/schedules/s1${suffix}`, body);
+    expect(result.status).toBe(409);
+    expect(result.body.reason).toBe('schedule-completed');
+    expect(store.m.get('s1')).toEqual(row);
+  });
+
+  it('keeps a completed one-off retired after a metadata update', async () => {
+    const { call, store } = harness(ctx('one-off', 'operator'));
+    const row = {
+      ...scheduleRow('paused'),
+      cron: '',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+      completedAt: ONE_OFF_AT,
+    };
+    store.m.set('s1', row);
+    const updated = await call('PATCH', '/api/schedules/s1', {
+      metadata: { team: 'one' },
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.schedule).toMatchObject({
+      status: 'paused',
+      at: ONE_OFF_AT,
+      completedAt: ONE_OFF_AT,
+      metadata: { team: 'one' },
+    });
+  });
+
+  it('rejects resume when a paused one-off is past its instant', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_AT + 1);
+    const { call, store } = harness(ctx('one-off', 'operator'));
+    const row = {
+      ...scheduleRow('paused'),
+      cron: '',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+    };
+    store.m.set('s1', row);
+    const resumed = await call('POST', '/api/schedules/s1/resume');
+    expect(resumed.status).toBe(400);
+    expect(resumed.body.reason).toBe('at-in-past');
+    expect(store.m.get('s1')).toEqual(row);
+  });
+
+  it('preserves a user pause on retiming and retains the instant on resume', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { store, options } = await fencedHarness();
+    await store.createSchedule({ ...scheduleRow('paused'), timezone: 'UTC' });
+    const call = routerCaller(createScheduleRouter(options));
+    const updated = await call('PATCH', '/api/schedules/s1', {
+      at: ONE_OFF_AT,
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.schedule).toMatchObject({
+      status: 'paused',
+      at: ONE_OFF_AT,
+      cron: '',
+    });
+    expect((await store.getSchedule('s1'))?.timezone).toBeUndefined();
+    const resumed = await call('POST', '/api/schedules/s1/resume');
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.schedule).toMatchObject({
+      status: 'active',
+      at: ONE_OFF_AT,
+      nextFireAt: ONE_OFF_AT,
+    });
+  });
+
+  it('switches a completed one-off to cron', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(ONE_OFF_NOW);
+    const { store, options } = await fencedHarness();
+    await store.createSchedule({
+      ...scheduleRow('paused'),
+      cron: '',
+      at: ONE_OFF_NOW - 1,
+      nextFireAt: ONE_OFF_NOW - 1,
+      completedAt: ONE_OFF_NOW - 1,
+    });
+    const call = routerCaller(createScheduleRouter(options));
+    const updated = await call('PATCH', '/api/schedules/s1', {
+      cron: '*/5 * * * *',
+      timezone: 'UTC',
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body.schedule).toMatchObject({
+      status: 'active',
+      cron: '*/5 * * * *',
+      nextFireAt: ONE_OFF_NOW + 300_000,
+    });
+    expect(updated.body.schedule).not.toHaveProperty('at');
+    expect(updated.body.schedule).not.toHaveProperty('completedAt');
+  });
+
   async function seed(
     context: ActorContext = ctx('acme', 'operator'),
   ): Promise<Harness & { id: string }> {
@@ -1232,6 +1763,7 @@ describe('createScheduleRouter and the deployment execution fence', () => {
     await fence.transition({ expected: 'open', next: 'draining' });
     expect((await call('GET', '/api/schedules')).status).toBe(200);
     expect((await call('GET', '/api/schedules/s1')).status).toBe(200);
+    expect((await call('GET', '/api/schedules/s1/preview')).status).toBe(200);
     expect((await call('POST', '/api/schedules/s1/pause')).status).toBe(200);
     expect((await call('DELETE', '/api/schedules/s1')).status).toBe(200);
     await expect(store.listSchedules()).resolves.toEqual([]);
