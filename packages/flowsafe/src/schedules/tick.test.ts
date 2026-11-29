@@ -727,6 +727,51 @@ describe('createScheduleTick', () => {
     );
   });
 
+  it('refuses an unknown stored target kind even when the host policy allows it', async () => {
+    const store = new FakeStore();
+    store.seed(
+      workflowSchedule({
+        target: { type: 'webhook', workflowId: 'wf' } as never,
+      }),
+    );
+    const start = vi.fn(async () => ({ runId: 'run_a' }));
+    const startAgent = vi.fn();
+    const signalAgent = vi.fn();
+    const audit = vi.fn();
+
+    const result = await createScheduleTickImpl({
+      store,
+      start,
+      startAgent,
+      signalAgent,
+      audit,
+      status: async () => undefined,
+      targetPolicy: { authorize: () => ({ allowed: true }) },
+      executionFence: 'none',
+      now: () => NOW,
+    })();
+
+    expect(start).not.toHaveBeenCalled();
+    expect(startAgent).not.toHaveBeenCalled();
+    expect(signalAgent).not.toHaveBeenCalled();
+    expect(result).toEqual({ ...IDLE_TALLY, due: 1, failed: 1 });
+    expect(store.triggers).toEqual([
+      expect.objectContaining({
+        outcome: 'failed',
+        runId: null,
+        error: 'unknown-target-kind',
+        metadata: expect.objectContaining({ reason: 'unknown-target-kind' }),
+      }),
+    ]);
+    expect(audit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        target: 'workflow',
+        outcome: 'failed',
+        reason: 'unknown-target-kind',
+      }),
+    );
+  });
+
   it('fails closed on a legacy schedule without creator-role provenance', async () => {
     const store = new FakeStore();
     store.schedules.set('schedule_a', workflowSchedule());
@@ -1588,14 +1633,6 @@ describe('createScheduleTick', () => {
       reason: 'lost: concurrent-claim',
     },
     {
-      label: 'a target of an unknown kind the policy refuses',
-      schedule: workflowSchedule({ target: { type: 'webhook' } as never }),
-      loseClaim: false,
-      target: 'workflow',
-      outcome: 'failed',
-      reason: 'unknown-target',
-    },
-    {
       label: 'a target of an unknown kind nested past the depth bound',
       schedule: workflowSchedule({
         target: {
@@ -1607,17 +1644,17 @@ describe('createScheduleTick', () => {
       loseClaim: false,
       target: 'workflow',
       outcome: 'failed',
-      reason: 'input-too-deep',
+      reason: 'unknown-target-kind',
     },
     {
-      label: 'a target of an unknown kind the policy admits',
+      label: 'a target of an unknown kind the policy refuses by kind',
       schedule: workflowSchedule({
         target: { type: 'webhook', agentId: 'a1' } as never,
       }),
       loseClaim: false,
       target: 'workflow',
       outcome: 'failed',
-      reason: 'invalid-workflow-target',
+      reason: 'unknown-target-kind',
     },
     {
       label: 'a corrupt cron on an agent schedule',
@@ -1644,7 +1681,7 @@ describe('createScheduleTick', () => {
       outcome: 'lost',
       reason: 'lost: concurrent-claim',
     },
-  ])('audits $label under the target kind the tick dispatches it as', async ({
+  ])('audits $label with target $target', async ({
     schedule,
     loseClaim,
     target,
@@ -1670,8 +1707,6 @@ describe('createScheduleTick', () => {
       now: () => NOW,
     })();
 
-    // #then the fire's one event names the target kind the tick dispatches
-    // it as (an unknown kind as a workflow), and nothing is sent
     expect(events).toEqual([
       expect.objectContaining({ target, outcome, reason }),
     ]);
@@ -1927,9 +1962,6 @@ describe('createScheduleTick', () => {
         now: () => NOW,
       })();
 
-      // #then the fire is settled as failed and audited once with the
-      // workflow target the tick dispatches an unknown kind as, and nothing is
-      // logged
       expect(result).toEqual({ ...IDLE_TALLY, failed: 1, reconciled: 1 });
       expect(store.triggers[0]).toMatchObject({ outcome: 'failed' });
       expect(events).toEqual([

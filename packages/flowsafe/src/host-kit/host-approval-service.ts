@@ -22,6 +22,7 @@ import { type AuditQueue, queueAuditSink } from '../audit-export/index.js';
 import type { ExecutionFenceWiring } from '../do-runner/execution-fence.js';
 import { validateTablePrefix } from '../do-runner/table-prefix.js';
 import {
+  type ReconcileApprovalsOptions,
   type ResumeRunFn,
   reconcileApprovalsOnStatus,
   resumeRunWithRequeue,
@@ -382,8 +383,9 @@ export async function runSlaSweepMaintenance(
 export function reconcileApprovalsOnStatusDetached(
   systemPrincipalId: string,
   waitUntil: (promise: Promise<unknown>) => void,
+  options?: ReconcileApprovalsOptions,
 ): ReturnType<typeof reconcileApprovalsOnStatus> {
-  const reconcile = reconcileApprovalsOnStatus(systemPrincipalId);
+  const reconcile = reconcileApprovalsOnStatus(systemPrincipalId, options);
   return (context, workflowId, summary) => {
     waitUntil(
       reconcile(context, workflowId, summary).catch((error: unknown) =>

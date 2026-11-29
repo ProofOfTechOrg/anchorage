@@ -7,6 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 import { AGENT_AUDIT_CONTEXT_KEY, AuditLogger } from '../audit/index.js';
 import {
+  AGENT_DECISIONS,
+  agentDecisionRetryable,
+  isAgentDecisionCode,
+  isConnectorDecisionCode,
+} from '../index.js';
+import {
   ACTOR_CONTEXT_KEY,
   type Actor,
   actorFromRequestContext,
@@ -148,12 +154,14 @@ describe('RBACMiddleware', () => {
 
     // #then
     expect(caught).toBeInstanceOf(Tripwire);
-    expect((caught as Error).message).toMatch(
-      /role 'viewer' is not in allowed roles/,
+    expect((caught as Error).message).toBe(
+      "RBAC_ROLE_DENIED: the caller's role is not allowed for this agent",
     );
     expect(audit.events()[0]).toMatchObject({
       decision: 'denied',
+      decisionCode: 'RBAC_ROLE_DENIED',
       actor: { id: 'user-2', role: 'viewer' },
+      reason: "role 'viewer' is not in allowed roles [admin]",
     });
   });
 
@@ -164,11 +172,13 @@ describe('RBACMiddleware', () => {
 
     // #when / #then
     expect(() => rbac.processInput(makeInputArgs())).toThrowError(
-      /no actor in request context/,
+      new Tripwire('RBAC_ACTOR_MISSING: a caller identity is required'),
     );
     expect(audit.events()[0]).toMatchObject({
       decision: 'denied',
+      decisionCode: 'RBAC_ACTOR_MISSING',
       actor: null,
+      reason: "no actor in request context (key 'breakwater.actor')",
     });
   });
 
@@ -188,7 +198,7 @@ describe('RBACMiddleware', () => {
     for (const contextValue of malformed) {
       expect(() =>
         rbac.processInput(makeInputArgs({ contextValue })),
-      ).toThrowError(/no actor in request context/);
+      ).toThrowError(/^RBAC_ACTOR_MISSING:/);
     }
   });
 
@@ -211,7 +221,7 @@ describe('RBACMiddleware', () => {
     });
 
     expect(() => rbac.processInput(makeInputArgs())).toThrowError(
-      /no actor in request context/,
+      /^RBAC_ACTOR_MISSING:/,
     );
   });
 
@@ -229,11 +239,14 @@ describe('RBACMiddleware', () => {
     // #when / #then — the call is denied (fail closed) with a static reason,
     // and the audit trail records the gate failure, unlike a silent crash.
     expect(() => rbac.processInput(makeInputArgs())).toThrow(
-      new Tripwire('actor lookup failed'),
+      new Tripwire(
+        'RBAC_ACTOR_LOOKUP_FAILED: the caller identity could not be resolved',
+      ),
     );
     expect(audit.events()).toHaveLength(1);
     expect(audit.events()[0]).toMatchObject({
       decision: 'error',
+      decisionCode: 'RBAC_ACTOR_LOOKUP_FAILED',
       actor: null,
       reason: 'actor lookup failed',
     });
@@ -257,7 +270,7 @@ describe('RBACMiddleware', () => {
 
     // #when / #then
     expect(() => rbac.processInput(makeInputArgs())).toThrow(
-      new Tripwire('actor lookup failed'),
+      /^RBAC_ACTOR_LOOKUP_FAILED:/,
     );
     expect(audit.events()).toMatchObject([
       { decision: 'error', actor: null, reason: 'actor lookup failed' },
@@ -379,9 +392,7 @@ describe('RBACMiddleware principal kinds', () => {
 
     expect(() =>
       rbac.processInput(makeInputArgs({ contextValue: SCHEDULER })),
-    ).toThrow(
-      new Tripwire("principal kind 'system' is not in allowed kinds [human]"),
-    );
+    ).toThrow(/^RBAC_PRINCIPAL_KIND_DENIED:/);
     const humanArgs = makeInputArgs({ contextValue: OPERATOR });
     expect(rbac.processInput(humanArgs)).toBe(humanArgs.messages);
     expect(audit.events()).toMatchObject([
@@ -402,9 +413,14 @@ describe('RBACMiddleware principal kinds', () => {
     // this scheduled principal would execute with human authority.
     expect(() =>
       rbac.processInput(makeInputArgs({ contextValue: SCHEDULER })),
-    ).toThrowError(Tripwire);
+    ).toThrowError(
+      new Tripwire(
+        "RBAC_PRINCIPAL_KIND_DENIED: the caller's principal kind is not allowed for this agent",
+      ),
+    );
     expect(audit.events()[0]).toMatchObject({
       decision: 'denied',
+      decisionCode: 'RBAC_PRINCIPAL_KIND_DENIED',
       reason: "principal kind 'system' is not in allowed kinds [human]",
     });
   });
@@ -506,9 +522,7 @@ describe('RBACMiddleware principal kinds', () => {
           contextValue: { id: 'svc-1', role: 'operator', ...extra },
         }),
       ),
-    ).toThrow(
-      new Tripwire("no actor in request context (key 'breakwater.actor')"),
-    );
+    ).toThrow(/^RBAC_ACTOR_MISSING:/);
     expect(audit.events()).toMatchObject([{ decision: 'denied', actor: null }]);
     expect(
       actorFromRequestContext(
@@ -530,9 +544,7 @@ describe('RBACMiddleware principal kinds', () => {
           contextValue: { id: 'svc-1', role: 'operator', kind: 'service' },
         }),
       ),
-    ).toThrow(
-      new Tripwire("principal kind 'service' is not in allowed kinds [human]"),
-    );
+    ).toThrow(/^RBAC_PRINCIPAL_KIND_DENIED:/);
   });
 
   it.each<[string, unknown, string]>([
@@ -572,12 +584,15 @@ describe('RBACMiddleware principal kinds', () => {
     // #when / #then — the kind never reads as a human, and the reason does not
     // carry it
     expect(() => rbac.processInput(makeInputArgs())).toThrow(
-      new Tripwire('principal kind is not declared'),
+      new Tripwire(
+        'RBAC_PRINCIPAL_KIND_UNDECLARED: the caller principal kind is unrecognized',
+      ),
     );
     expect(audit.events()).toMatchObject([
       {
         action: 'agent.input.authorize',
         decision: 'denied',
+        decisionCode: 'RBAC_PRINCIPAL_KIND_UNDECLARED',
         actor: null,
         reason: 'principal kind is not declared',
       },
@@ -610,4 +625,16 @@ describe('RBACMiddleware principal kinds', () => {
   });
 });
 
-// AuditLogger's own tests live in ../audit/audit.test.ts.
+it('classifies agent and connector codes in their own catalogues', () => {
+  expect(isAgentDecisionCode('RBAC_ROLE_DENIED')).toBe(true);
+  expect(isConnectorDecisionCode('RBAC_ROLE_DENIED')).toBe(false);
+  expect(isConnectorDecisionCode('RATE_LIMIT_EXCEEDED')).toBe(true);
+  expect(isAgentDecisionCode('RATE_LIMIT_EXCEEDED')).toBe(false);
+});
+
+it('keeps a transient lookup failure retryable in the frozen catalogue', () => {
+  expect(Object.isFrozen(AGENT_DECISIONS)).toBe(true);
+  expect(Object.isFrozen(AGENT_DECISIONS.RBAC_ACTOR_LOOKUP_FAILED)).toBe(true);
+  expect(agentDecisionRetryable('RBAC_ACTOR_LOOKUP_FAILED')).toBe(true);
+  expect(agentDecisionRetryable('RBAC_ROLE_DENIED')).toBe(false);
+});
