@@ -8,6 +8,7 @@ import {
   type ConnectorDenialMetadata,
   captureConnectorDenialMetadata,
 } from '../connector-decision.js';
+import { readFrozenList } from '../host-input.js';
 import {
   assertEgressHostList,
   domainAllowed,
@@ -249,6 +250,8 @@ export interface EgressFetchOptions {
   /** Redirect hops followed before throwing a TypeError (default 20, the
    * fetch spec's cap). */
   maxRedirects?: number;
+  /** Additional credential header names to strip on followed redirects. */
+  credentialHeaders?: readonly string[];
 }
 
 // Internal view of the base fetch: what the guard actually sends and the
@@ -262,11 +265,16 @@ type InternalFetch = (
 interface UrlLike {
   readonly protocol: string;
   readonly hostname: string;
-  readonly origin: string;
+  readonly port: string;
   readonly href: string;
 }
 
 type UrlConstructor = new (input: string, base?: string) => UrlLike;
+
+function effectivePort(url: UrlLike): number {
+  if (url.port !== '') return Number(url.port);
+  return url.protocol === 'https:' ? 443 : 80;
+}
 
 interface HeadersLike {
   get(name: string): string | null;
@@ -305,14 +313,20 @@ const BODY_HEADER_NAMES = [
   'transfer-encoding',
 ] as const;
 
-// The fetch spec strips credentials on cross-ORIGIN hops; a manual follower
-// that forgot this would leak Authorization to whatever host the allowed one
-// redirected to.
 const CREDENTIAL_HEADER_NAMES = [
   'authorization',
   'cookie',
   'proxy-authorization',
 ] as const;
+
+/** @internal */
+export function isCredentialHeaderName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    !/[^!#$%&'*+.^_`|~0-9A-Za-z-]/.test(value)
+  );
+}
 
 // A one-shot body — a ReadableStream (getReader) or a Node Readable /
 // async-iterable (Symbol.asyncIterator) — can be sent exactly once; re-sending
@@ -375,6 +389,23 @@ export function egressFetch(
     (entry) =>
       `egressFetch: allowed host '${entry}' must be a bare hostname ('api.example.com') or wildcard ('*.example.com')`,
   );
+  const strippedHeaderNames = new Set<string>(CREDENTIAL_HEADER_NAMES);
+  const credentialHeaders = options.credentialHeaders;
+  if (credentialHeaders !== undefined) {
+    const names = readFrozenList(
+      'egressFetch: credentialHeaders',
+      credentialHeaders,
+      (name, index) => {
+        if (!isCredentialHeaderName(name)) {
+          throw new TypeError(
+            `egressFetch: credentialHeaders entry ${index} must be an HTTP token`,
+          );
+        }
+        return name.toLowerCase();
+      },
+    );
+    for (const name of names) strippedHeaderNames.add(name);
+  }
   // Normalize the allowlist ONCE per guard; only the incoming host is
   // normalized per hop (checkUrl).
   const normalizedHosts = hosts.map(normalizeDomain);
@@ -443,6 +474,27 @@ export function egressFetch(
       });
     }
     return url;
+  }
+
+  function refuseUnsafeHop(from: UrlLike, next: UrlLike, hop: number): void {
+    const fromPort = effectivePort(from);
+    const nextPort = effectivePort(next);
+    const downgrade = from.protocol === 'https:' && next.protocol === 'http:';
+    const defaultUpgrade =
+      from.protocol === 'http:' &&
+      fromPort === 80 &&
+      next.protocol === 'https:' &&
+      nextPort === 443;
+    if (downgrade || (fromPort !== nextPort && !defaultUpgrade)) {
+      throw denied({
+        code: downgrade
+          ? 'EGRESS_REDIRECT_SCHEME_DOWNGRADE'
+          : 'EGRESS_REDIRECT_PORT_CHANGED',
+        host: next.hostname,
+        reason: `redirect from ${from.protocol} port ${fromPort} to ${next.protocol} port ${nextPort}`,
+        hop,
+      });
+    }
   }
 
   return async function guardedFetch(input, init) {
@@ -526,6 +578,7 @@ export function egressFetch(
         );
       }
       const nextUrl = checkUrl(location, hop, url);
+      refuseUnsafeHop(url, nextUrl, hop);
       headers ??= new (requireGlobal<HeadersConstructor>('Headers'))(
         requestInit.headers,
       );
@@ -542,9 +595,7 @@ export function egressFetch(
           },
         );
       }
-      if (nextUrl.origin !== url.origin) {
-        for (const name of CREDENTIAL_HEADER_NAMES) headers.delete(name);
-      }
+      for (const name of strippedHeaderNames) headers.delete(name);
       method = nextMethod;
       url = nextUrl;
       response = await base(url.href, {

@@ -586,12 +586,19 @@ before enabling real execution.
 `runtime.fetch` accepts an absolute HTTP(S) URL string or URL object, not a
 `Request`. It refuses an `init.redirect` other than `'follow'`, `'manual'` or
 `'error'`. It checks the initial host and every followed redirect. It strips
-`authorization`, `cookie`, and `proxy-authorization` on a cross-origin
-redirect, rewrites methods according to fetch redirect rules, refuses to
-replay one-shot bodies across 307 or 308 redirects, and defaults to 20 hops.
+`authorization`, `cookie`, `proxy-authorization`, and headers named in
+`policies.credentialHeaders` on every followed redirect, including same-origin
+redirects. It refuses HTTPS-to-HTTP redirects and changes to the effective port
+between hops, with an exception for HTTP port 80 upgrading to HTTPS port 443.
+It rewrites methods according to fetch redirect rules, refuses to replay
+one-shot bodies across 307 or 308 redirects, and defaults to 20 hops.
 In `'error'` mode, a redirect response rejects with a `TypeError` (`fetch
 failed`) on every runtime, and the transport behind `runtime.fetch`
 (`policies.fetch` or the global `fetch`) always receives `redirect: 'manual'`.
+
+Declare every secret-bearing header name in `policies.credentialHeaders` or
+in `credentialHeaders` for standalone `egressFetch()`. Configure the final
+endpoint directly if it needs credentials.
 
 This enforcement cannot see:
 

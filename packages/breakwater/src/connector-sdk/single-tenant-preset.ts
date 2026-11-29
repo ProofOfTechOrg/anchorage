@@ -25,7 +25,10 @@ import type {
 } from './contracts.js';
 import { D1IdempotencyStore } from './d1-idempotency-store.js';
 import { D1RateLimitStore } from './d1-rate-limit-store.js';
-import type { EgressFetchBase } from './egress-fetch.js';
+import {
+  type EgressFetchBase,
+  isCredentialHeaderName,
+} from './egress-fetch.js';
 
 const auditRecordMethod = AuditLogger.prototype.record;
 const auditHasExternalSinkMethod = AuditLogger.prototype.hasExternalSink;
@@ -91,6 +94,8 @@ export interface SingleTenantConnectorPoliciesOptions {
   evaluators?: readonly ToolPolicyEvaluator[];
   /** Optional base fetch used by the connector runtime guard. */
   fetch?: EgressFetchBase;
+  /** Additional credential header names to strip on followed redirects. */
+  credentialHeaders?: readonly string[];
   /** Refuse connectors whose egress posture is not enforced. */
   requireEgressEnforcement?: true;
 }
@@ -179,6 +184,10 @@ const optionsSchema = z.strictObject({
       'must be a fetch function',
     )
     .optional(),
+  credentialHeaders: z
+    .array(z.string().refine(isCredentialHeaderName, 'must be an HTTP token'))
+    .readonly()
+    .optional(),
   requireEgressEnforcement: z.literal(true).optional(),
 });
 
@@ -256,6 +265,7 @@ export const CONNECTOR_POLICIES_KEYS = {
   rateLimitStore: true,
   audit: true,
   fetch: true,
+  credentialHeaders: true,
   requireEgressEnforcement: true,
 } satisfies Record<keyof ConnectorPolicies, true>;
 
@@ -354,6 +364,9 @@ export function singleTenantConnectorPolicies(
     ...(rateLimitStore === undefined ? {} : { rateLimitStore }),
     ...(audit === undefined ? {} : { audit }),
     ...(parsed.fetch === undefined ? {} : { fetch: parsed.fetch }),
+    ...(parsed.credentialHeaders === undefined
+      ? {}
+      : { credentialHeaders: parsed.credentialHeaders }),
     ...(parsed.requireEgressEnforcement === undefined
       ? {}
       : { requireEgressEnforcement: parsed.requireEgressEnforcement }),

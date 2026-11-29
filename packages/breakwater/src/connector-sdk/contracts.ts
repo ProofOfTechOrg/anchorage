@@ -258,6 +258,8 @@ export interface ConnectorPolicies {
    * here). Defaults to the runtime's global fetch.
    */
   fetch?: EgressFetchBase;
+  /** Additional credential header names to strip on followed redirects. */
+  credentialHeaders?: readonly string[];
   /**
    * Refuse, at construction, any connector whose resolved egress posture is not
    * 'enforced'. Pass it on a `createConnector()` call whose connector must not

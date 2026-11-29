@@ -305,6 +305,8 @@ Import `CONNECTOR_DECISIONS`, `isConnectorDecisionCode`, `connectorDecisionRetry
 | `EGRESS_REDIRECT_URL_INVALID` | unparseable redirect Location | false |
 | `EGRESS_REDIRECT_SCHEME_NOT_ALLOWED` | redirect to non-http(s) scheme | false |
 | `EGRESS_REDIRECT_HOST_DENIED` | redirect host outside manifest | false |
+| `EGRESS_REDIRECT_SCHEME_DOWNGRADE` | redirect from HTTPS to HTTP | false |
+| `EGRESS_REDIRECT_PORT_CHANGED` | effective port changes between hops, except HTTP port 80 upgrading to HTTPS port 443 | false |
 | `EGRESS_REDIRECT_UNVERIFIABLE` | opaque status-0 redirect; Location unavailable | false |
 | `EGRESS_REDIRECT_LIMIT_EXCEEDED` | guard refuses to follow beyond configured cap | false |
 | `EGRESS_REDIRECT_BODY_UNREPLAYABLE` | one-shot body cannot be resent safely | false |
@@ -380,13 +382,16 @@ Omit the policy when the deployment intentionally does not restrict declarations
 - follows redirects manually;
 - rejects a redirect response in `'error'` mode with a `TypeError` (`fetch failed`) on every runtime;
 - sends the base fetch `redirect: 'manual'` in every mode;
-- strips authorization, cookie, and proxy credential headers on a cross-origin redirect;
+- strips `authorization`, `cookie`, `proxy-authorization`, and headers listed in `policies.credentialHeaders` on every followed redirect, including same-origin redirects;
+- refuses redirects from HTTPS to HTTP and effective port changes between hops, except HTTP port 80 upgrading to HTTPS port 443;
 - rewrites method/body according to redirect status semantics;
 - refuses a 307/308 that would require replaying a one-shot stream body;
 - enforces a bounded redirect count;
 - reports the hostname, not a full query-bearing URL, in denial audit.
 
 The base fetch never runs for a denied hop.
+
+Declare every secret-bearing header name in `policies.credentialHeaders` or in `credentialHeaders` for standalone `egressFetch()`. The guard requires valid HTTP token names and matches them case-insensitively. A stripped header stays absent throughout the redirect chain. Configure the final endpoint directly if it needs credentials.
 
 ### Residual boundary
 

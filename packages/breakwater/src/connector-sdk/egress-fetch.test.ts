@@ -187,6 +187,16 @@ describe('egress decision metadata', () => {
       code: 'EGRESS_REDIRECT_HOST_DENIED',
       host: 'evil.example.org',
     },
+    {
+      location: 'http://api.example.com:443/private?secret=hidden',
+      code: 'EGRESS_REDIRECT_SCHEME_DOWNGRADE',
+      host: 'api.example.com',
+    },
+    {
+      location: 'https://api.example.com:8443/private?secret=hidden',
+      code: 'EGRESS_REDIRECT_PORT_CHANGED',
+      host: 'api.example.com',
+    },
   ])('classifies $code and releases the redirect before refusing its request', async ({
     location,
     code,
@@ -196,11 +206,14 @@ describe('egress decision metadata', () => {
     const { fn, calls } = baseFetch(
       stubResponse(302, { location }, { cancel }),
     );
-    const guarded = egressFetch(['api.example.com'], { fetch: fn });
+    const guarded = egressFetch(['api.example.com'], {
+      fetch: fn,
+      credentialHeaders: ['X-API-Key'],
+    });
 
-    const failure = await guarded('https://api.example.com/start').catch(
-      (error: unknown) => error,
-    );
+    const failure = await guarded('https://api.example.com/start', {
+      headers: { 'x-api-key': 'dummy-key' },
+    }).catch((error: unknown) => error);
 
     expect(failure).toBeInstanceOf(EgressDeniedError);
     expect(failure).toMatchObject({
@@ -209,8 +222,12 @@ describe('egress decision metadata', () => {
       retryable: false,
       details: { host, hop: 1 },
     });
+    expect((failure as EgressDeniedError).message).not.toMatch(/hidden|dummy-key/);
     expect(JSON.stringify(failure)).not.toContain('hidden');
-    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(failure)).not.toContain('dummy-key');
+    expect(calls.map((call) => call.url)).toEqual([
+      'https://api.example.com/start',
+    ]);
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
@@ -314,6 +331,15 @@ describe('egress decision metadata', () => {
 });
 
 describe('egressFetch construction', () => {
+  it.each(['', 'X API Key', 'X-API-Key:', 'X-API-Key\n', 'X-Café'])(
+    'rejects invalid credential header name %j at construction',
+    (name) => {
+      expect(() =>
+        egressFetch(['api.example.com'], { credentialHeaders: [name] }),
+      ).toThrow(TypeError);
+    },
+  );
+
   it('rejects allowlist entries that are not bare hostnames', () => {
     // #given / #when / #then
     expect(() => egressFetch(['https://api.example.com'])).toThrow(TypeError);
@@ -533,36 +559,86 @@ describe('egressFetch redirect following', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('strips credential headers on a cross-origin hop and keeps them same-origin', async () => {
-    // #given — the fetch spec strips Authorization when
-    // the origin changes, and a manual follower must do the same
-    const crossOrigin = baseFetch(
-      stubResponse(302, { location: 'https://other.example.com/next' }),
+  it.each([
+    ['/next', 'https://api.example.com/next'],
+    ['https://other.example.com/next', 'https://other.example.com/next'],
+  ])('strips credentials on the hop to %s and keeps them off later hops', async (location, nextUrl) => {
+    const { fn, calls } = baseFetch(
+      stubResponse(302, { location }),
+      stubResponse(302, { location: 'https://api.example.com:443/final' }),
       stubResponse(200),
     );
-    const sameOrigin = baseFetch(
-      stubResponse(302, { location: '/next' }),
-      stubResponse(200),
-    );
-    const hosts = ['api.example.com', 'other.example.com'];
-    const init = {
-      headers: { authorization: 'Bearer secret', 'x-vendor': 'keep' },
+    const observedHeaders: Headers[] = [];
+    const guarded = egressFetch(['api.example.com', 'other.example.com'], {
+      credentialHeaders: ['X-API-Key', 'X-Registry-Token', 'x-api-key'],
+      fetch: (url: string, init?: EgressRequestInit) => {
+        observedHeaders.push(new Headers(init?.headers as HeadersInit));
+        return fn(url, init);
+      },
+    });
+    const credentials = {
+      Authorization: 'Bearer dummy',
+      Cookie: 'session=dummy',
+      'Proxy-Authorization': 'Basic dummy',
+      'x-aPi-kEy': 'dummy-key',
+      'X-Registry-Token': 'dummy-token',
     };
-    // #when
-    await egressFetch(hosts, { fetch: crossOrigin.fn })(
+
+    const response = await guarded('https://api.example.com/start', {
+      headers: { ...credentials, 'X-Request-ID': 'keep' },
+    });
+
+    expect(response.status).toBe(200);
+    expect(calls.map((call) => call.url)).toEqual([
       'https://api.example.com/start',
-      init,
+      nextUrl,
+      'https://api.example.com/final',
+    ]);
+    for (const [name, value] of Object.entries(credentials)) {
+      expect(observedHeaders.map((headers) => headers.get(name))).toEqual([
+        value,
+        null,
+        null,
+      ]);
+    }
+    expect(
+      observedHeaders.map((headers) => headers.get('x-request-id')),
+    ).toEqual(['keep', 'keep', 'keep']);
+  });
+
+  it('follows a default-port HTTPS upgrade and subsequent relative redirect', async () => {
+    const { fn, calls } = baseFetch(
+      stubResponse(302, { location: 'https://api.example.com:443/secure' }),
+      stubResponse(302, { location: '/final' }),
+      stubResponse(200),
     );
-    await egressFetch(hosts, { fetch: sameOrigin.fn })(
-      'https://api.example.com/start',
-      init,
+    const guarded = egressFetch(['api.example.com'], { fetch: fn });
+
+    const response = await guarded('http://api.example.com:80/start');
+
+    expect(response.status).toBe(200);
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://api.example.com/start',
+      'https://api.example.com/secure',
+      'https://api.example.com/final',
+    ]);
+  });
+
+  it('refuses a later hop to the initial port after a default-port HTTPS upgrade', async () => {
+    const { fn, calls } = baseFetch(
+      stubResponse(302, { location: 'https://api.example.com/secure' }),
+      stubResponse(302, { location: 'https://api.example.com:80/final' }),
     );
-    // #then
-    const crossHop = hopHeaders(crossOrigin.calls[1] as BaseCall);
-    expect(crossHop.get('authorization')).toBeNull();
-    expect(crossHop.get('x-vendor')).toBe('keep');
-    const sameHop = hopHeaders(sameOrigin.calls[1] as BaseCall);
-    expect(sameHop.get('authorization')).toBe('Bearer secret');
+    const guarded = egressFetch(['api.example.com'], { fetch: fn });
+
+    await expect(guarded('http://api.example.com/start')).rejects.toMatchObject({
+      code: 'EGRESS_REDIRECT_PORT_CHANGED',
+      details: { host: 'api.example.com', hop: 2 },
+    });
+    expect(calls.map((call) => call.url)).toEqual([
+      'http://api.example.com/start',
+      'https://api.example.com/secure',
+    ]);
   });
 
   it('rewrites 303 to a bodiless GET and drops content headers', async () => {
