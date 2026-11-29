@@ -8686,11 +8686,10 @@ describe('agent host selector lookup isolation', () => {
               resumeData: {},
             }),
           });
-    const outcome = await f.host
-      .route(request, f.scope)
-      .catch((error) => error);
-    if (route === 'status') expect(outcome).toMatchObject({ status: 404 });
-    else expect(outcome).toBeInstanceOf(AgentRunSelectorMismatchError);
+    await expect(f.host.route(request, f.scope)).rejects.toMatchObject({
+      status: 404,
+      message: 'run not found',
+    });
     expect(resume).not.toHaveBeenCalled();
   });
 
@@ -8698,6 +8697,7 @@ describe('agent host selector lookup isolation', () => {
     ['modern', true, 'status'],
     ['modern', false, 'stream'],
     ['modern', true, 'terminate'],
+    ['modern', true, 'terminate replay'],
     ['v1', false, 'status'],
     ['v1', true, 'stream'],
     ['v1', false, 'terminate'],
@@ -8709,7 +8709,10 @@ describe('agent host selector lookup isolation', () => {
       provenance,
       threaded,
       keyed: true,
-      snapshotTarget: { agentId: 'other-agent', threadId: 'other-thread' },
+      snapshotTarget: {
+        agentId: provenance === 'modern' ? 'writer' : 'other-agent',
+        threadId: 'other-thread',
+      },
     });
     onTestFinished(() => {
       vi.restoreAllMocks();
@@ -8733,18 +8736,21 @@ describe('agent host selector lookup isolation', () => {
     const owners = f.owners();
     const state = structuredClone(f.state);
     const claim = await f.reservations.readForAdmission('host-lifecycle-key');
-    const suffix = route === 'status' ? '' : `/${route}`;
-    const request = new Request(
-      `https://thread/_flowsafe/agent-host/runs/writer/acme_run${suffix}?resourceId=${RESOURCE_ID}`,
-      {
-        method: route === 'terminate' ? 'POST' : 'GET',
-      },
-    );
+    const request =
+      route === 'terminate' || route === 'terminate replay'
+        ? hostAgentLifecycleRequest(
+            '/terminate',
+            route === 'terminate replay' ? '&replay=1' : '',
+          )
+        : new Request(
+            `https://thread/_flowsafe/agent-host/runs/writer/acme_run${route === 'stream' ? '/stream' : ''}?resourceId=${RESOURCE_ID}`,
+          );
     const outcome = await f.host
       .route(request, f.scope)
       .catch((error) => error);
-    expect(outcome).toMatchObject({ status: 404, message: 'run not found' });
-    expect(doErrorResponse(outcome).status).toBe(404);
+    const response = doErrorResponse(outcome);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'run not found' });
     expect(read).toHaveBeenCalledOnce();
     expect(cancel).not.toHaveBeenCalled();
     expect(terminate).not.toHaveBeenCalled();
@@ -8784,9 +8790,11 @@ describe('agent host selector lookup isolation', () => {
     const outcome = await f.host
       .route(hostAgentLifecycleRequest(), f.scope)
       .catch((error) => error);
-    expect(outcome).toBeInstanceOf(RunStateUnreadableError);
-    expect(outcome).not.toBeInstanceOf(AgentRunSelectorMismatchError);
-    expect(doErrorResponse(outcome).status).toBe(503);
+    const response = doErrorResponse(outcome);
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      reason: { code: 'RUN_STATE_UNREADABLE' },
+    });
     expect(selected).toHaveBeenCalledOnce();
     expect(f.state).toEqual(before);
     expect(f.approvals.list).not.toHaveBeenCalled();
@@ -8870,8 +8878,6 @@ describe('agent host selector lookup isolation', () => {
   it.each([
     'replay',
     'dispatch',
-    'terminate replay',
-    'resume',
     'schedule dispatch',
     'blocking',
     'proof',
@@ -8910,26 +8916,9 @@ describe('agent host selector lookup isolation', () => {
           'acme_run',
         );
       }
-      if (route === 'resume')
-        return f.host.route(
-          new Request('https://thread/_flowsafe/agent-host/resume', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              agentId: 'writer',
-              threadId: 'acme_thread',
-              resourceId: RESOURCE_ID,
-              runId: 'acme_run',
-              requestedBy: 'reviewer-2',
-              entryPath: 'approval.resume',
-              resumeData: {},
-            }),
-          }),
-          f.scope,
-        );
       return f.host.route(
         hostAgentLifecycleRequest(
-          route === 'terminate replay' ? '/terminate' : '',
+          '',
           route === 'dispatch' ? '&dispatch=1' : '&dispatch=1&replay=1',
         ),
         f.scope,

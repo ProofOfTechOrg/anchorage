@@ -23,6 +23,22 @@ describe('assertNoClientMemoryIds', () => {
     );
   });
 
+  it('accepts a wide array of safe values', () => {
+    const input = Array.from({ length: 200_000 }, () => null);
+
+    expect(() => assertNoClientMemoryIds(input)).not.toThrow();
+  });
+
+  it('rejects a nested client-owned key in a wide array with status 400', () => {
+    const input = Array.from({ length: 200_000 }, (_, index) =>
+      index === 100_000 ? { nested: { threadId: 'client-thread' } } : null,
+    );
+
+    expect(() => assertNoClientMemoryIds(input)).toThrow(
+      expect.objectContaining({ status: 400 }),
+    );
+  });
+
   it('handles cycles and deeply nested safe input without recursion', () => {
     const root: Record<string, unknown> = {};
     let cursor = root;

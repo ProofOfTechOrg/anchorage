@@ -116,11 +116,10 @@ export interface ConnectorConformanceCaseResult {
   /** Refused attempts recorded for this case; an escape recorded at run level is on `report.findings` instead. */
   readonly escapes: readonly ConnectorConformanceEscape[];
   /**
-   * The `decisionCode` of every event this case's AuditLogger recorded inside
-   * the invocation window, in record order; `undefined` for an event from an
-   * emitter that stamps none, so a foreign boundary writing to the same logger
-   * stays visible rather than being filtered away. Filled for a case
-   * eligible under the eligibility rule in CONNECTORS.md; empty otherwise.
+   * Connector decision codes this case's AuditLogger recorded inside the
+   * invocation window, in record order. Uncoded events contribute `undefined`
+   * so a foreign boundary writing to the same logger stays visible. Empty
+   * when the case is ineligible under the rule in CONNECTORS.md.
    */
   readonly decisionCodes: readonly (ConnectorDecisionCode | undefined)[];
   /**
@@ -129,9 +128,8 @@ export interface ConnectorConformanceCaseResult {
    */
   readonly transportCalls: number;
   /**
-   * Witness events on this case's AuditLogger: recorded inside the invocation
-   * window, carrying a decisionCode, and stamped with this case's SUBJECT as
-   * `resource` — a collaborator connector built on the same logger is not one.
+   * Witness events on this case's AuditLogger carry a connector decision code
+   * during the invocation window and identify the subject connector as `resource`.
    */
   readonly auditEvents: number;
   /**
@@ -1348,7 +1346,7 @@ export function createConformanceAssertion(collaborators: {
             let subjectId: string | undefined;
             const isWitness = (e: { event: AuditEvent; inWindow: boolean }) =>
               e.inWindow &&
-              e.event.decisionCode !== undefined &&
+              isConnectorDecisionCode(e.event.decisionCode) &&
               e.event.resource === subjectId;
             let invoked = false;
             let timedOut = false;
@@ -1489,7 +1487,11 @@ export function createConformanceAssertion(collaborators: {
               .map((e) => e.event);
             const decisionCodes = caseAuditEvents
               .filter((e) => e.inWindow)
-              .map((e) => e.event.decisionCode);
+              .map((e) => e.event.decisionCode)
+              .filter(
+                (code): code is ConnectorDecisionCode | undefined =>
+                  code === undefined || isConnectorDecisionCode(code),
+              );
             const transportCalls = caseTransport?.calls() ?? 0;
             // An invocation failure in an invoked but ineligible case raises no
             // CASE_INVOCATION_FAILED of its own: the finding that made it

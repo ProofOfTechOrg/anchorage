@@ -228,8 +228,8 @@ it('aborts a hung delivery after ten seconds and retries it', async () => {
     const entered = new Promise<AbortSignal>((resolve) => {
       started = resolve;
     });
-    const tick = drain((_intent, _record, signal) => {
-      started(signal);
+    const tick = drain((_intent, _record, deliverySignal) => {
+      started(deliverySignal);
       return new Promise<never>(() => undefined);
     });
     const signal = await entered;

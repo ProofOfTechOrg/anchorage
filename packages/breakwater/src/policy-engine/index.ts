@@ -39,6 +39,7 @@ import { RequestContext } from '@mastra/core/request-context';
 import type { ChunkType } from '@mastra/core/stream';
 import { type JSONType, z } from 'zod';
 
+import { agentDecisionReason } from '../agent-decision.js';
 import {
   type AuditLogger,
   agentAuditDetail,
@@ -62,6 +63,7 @@ import {
 import { type Actor, actorFromRequestContext } from '../rbac/index.js';
 import {
   assertPolicyText,
+  classifierEvaluators,
   copyRegExpEntry,
   readHoldBackChars,
   terminalPassStreamStates,
@@ -916,12 +918,18 @@ function assertPolicyEntryFields(
   assertKnownFields(subject, entry, POLICY_EVALUATOR_KEYS);
 }
 
+interface SnapshottedPolicy extends PolicyEvaluator {
+  readonly evaluationErrorCode:
+    | 'POLICY_EVALUATION_FAILED'
+    | 'POLICY_CLASSIFIER_FAILED_CLOSED';
+}
+
 function snapshotPolicies(
   caller: 'PolicyEngine' | 'createContentPolicyGate',
   policies: unknown,
   requireEntries = false,
-): readonly PolicyEvaluator[] {
-  return readFrozenList(
+): readonly SnapshottedPolicy[] {
+  return readFrozenList<SnapshottedPolicy>(
     `${caller}: policies`,
     policies,
     (entry, index) => {
@@ -931,7 +939,8 @@ function snapshotPolicies(
       const phases = policy.phases;
       const channels = policy.channels;
       const holdBackChars = policy.holdBackChars;
-      const evaluate = policy.evaluate.bind(policy);
+      const evaluator = policy.evaluate;
+      const evaluate = evaluator.bind(policy);
       const label = `${caller}: policy ${typeof name === 'string' ? `'${name}'` : index}`;
       return Object.freeze({
         name,
@@ -963,6 +972,9 @@ function snapshotPolicies(
               ),
             }
           : {}),
+        evaluationErrorCode: classifierEvaluators.has(evaluator)
+          ? 'POLICY_CLASSIFIER_FAILED_CLOSED'
+          : 'POLICY_EVALUATION_FAILED',
         evaluate,
       });
     },
@@ -978,15 +990,12 @@ export function policyDenialReason(
   policyName: string,
   phase: PolicyPhase,
 ): string {
-  return `policy '${policyName}' denied the ${phase}`;
+  return `POLICY_CONTENT_DENIED: policy '${policyName}' denied the ${phase}`;
 }
 
-/**
- * The reason an evaluator failure surfaces. Static because exception text may
- * carry the inspected payload; shared so the audit record and the streaming
- * abort reason cannot drift apart.
- */
-const POLICY_EVALUATION_FAILED = 'policy evaluation failed';
+const POLICY_EVALUATION_FAILURE_REASON = agentDecisionReason(
+  'POLICY_EVALUATION_FAILED',
+);
 
 /** The reason an output text chunk or reasoning step that is not a string aborts. */
 const NON_STRING_OUTPUT_TEXT = 'output text is not a string';
@@ -997,7 +1006,7 @@ type OrderedPolicyEvaluation =
   | { outcome: 'error' };
 
 interface OrderedPolicyEvaluationOptions {
-  policies: readonly PolicyEvaluator[];
+  policies: readonly SnapshottedPolicy[];
   context: PolicyContext;
   actor: Actor | null;
   audit?: AuditLogger;
@@ -1081,7 +1090,8 @@ async function evaluatePoliciesInOrder(
         action: `agent.${phase}.policy`,
         resource,
         decision: 'error',
-        reason: POLICY_EVALUATION_FAILED,
+        decisionCode: policy.evaluationErrorCode,
+        reason: 'policy evaluation failed',
         detail: agentAuditDetail(context.requestContext, {
           policy: policy.name,
           channel,
@@ -1095,6 +1105,7 @@ async function evaluatePoliciesInOrder(
         action: `agent.${phase}.policy`,
         resource,
         decision: 'denied',
+        decisionCode: 'POLICY_CONTENT_DENIED',
         reason: 'policy denied',
         detail: agentAuditDetail(context.requestContext, {
           policy: policy.name,
@@ -1319,7 +1330,7 @@ const POLICY_ENGINE_OPTION_KEYS = {
 export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
   /** Stable Mastra processor identifier. */
   readonly id = 'breakwater-policy-engine' as const;
-  readonly #policies: readonly PolicyEvaluator[];
+  readonly #policies: readonly SnapshottedPolicy[];
   readonly #audit?: AuditLogger;
   readonly #resource: string;
   readonly #holdBack: boolean;
@@ -1746,8 +1757,8 @@ export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
   // instead of a throw. Input needs it because Mastra's durable preparation
   // runs the model past an input processor's error that is not a tripwire,
   // and the stream because Mastra's stream driver emits the chunk on one (see
-  // processOutputStream). The final result throws the fixed
-  // POLICY_EVALUATION_FAILED error, which stops Mastra's standard loop.
+  // processOutputStream). The final result throws, which stops Mastra's
+  // standard loop.
   // During streaming, `streamAccumulator` (the processor's
   // per-request state) hands each policy a private namespace, exposed as
   // context.streamState for incremental scanning.
@@ -1770,8 +1781,8 @@ export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
       abort(result.reason);
     }
     if (result.outcome === 'error') {
-      if (abortOnError) abort(POLICY_EVALUATION_FAILED);
-      throw new Error(POLICY_EVALUATION_FAILED);
+      if (abortOnError) abort(POLICY_EVALUATION_FAILURE_REASON);
+      throw new Error(POLICY_EVALUATION_FAILURE_REASON);
     }
     return result.evaluated;
   }
@@ -1783,21 +1794,18 @@ export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
     ) {
       return;
     }
-    const names = this.#objectOnlyPolicyNames.join(', ');
-    const plural = this.#objectOnlyPolicyNames.length === 1 ? 'y' : 'ies';
     this.#audit?.record({
       actor: actorFromRequestContext(args.requestContext) ?? null,
       action: 'agent.output.policy',
       resource: this.#resource,
       decision: 'error',
+      decisionCode: 'POLICY_OUTPUT_UNCOVERED',
       reason: 'required object output channel was not observable',
       detail: agentAuditDetail(args.requestContext, {
         policies: [...this.#objectOnlyPolicyNames],
       }),
     });
-    args.abort(
-      `PolicyEngine: polic${plural} [${names}] require the 'object' output channel, but this invocation exposed no object to the processor`,
-    );
+    args.abort(agentDecisionReason('POLICY_OUTPUT_UNCOVERED'));
   }
 
   #abortOnNonStringText(
