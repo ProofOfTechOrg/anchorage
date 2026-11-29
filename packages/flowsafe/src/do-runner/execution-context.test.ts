@@ -20,6 +20,7 @@ const EXPECTED_RESERVED_EXECUTION_CONTEXT_KEYS = [
   'mastra:goal',
   'flowsafe.runProvenance',
   'flowsafe.runLifecycle',
+  'flowsafe.legOutcome',
   'startReservation',
   'runId',
   'threadId',
