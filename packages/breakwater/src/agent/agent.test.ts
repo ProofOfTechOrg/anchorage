@@ -15,8 +15,9 @@ import type {
   ProcessOutputStreamArgs,
 } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
+import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { AGENT_AUDIT_CONTEXT_KEY, AuditLogger } from '../audit/index.js';
@@ -39,6 +40,7 @@ import {
   type GuardedOutputProcessor,
   isGuardedAgentHandle,
 } from './index.js';
+import type { GuardedObjectOutput } from './structured-output.js';
 
 const usage = {
   inputTokens: 1,
@@ -2257,6 +2259,7 @@ describe('guarded construction and processor validation', () => {
       toolChoice: 'auto',
       applicationInputProcessors: [],
       applicationOutputProcessors: [],
+      structuredOutput: undefined,
       id: 'writer',
       name: 'Writer',
       description: 'Answers operator requests.',
@@ -3339,5 +3342,38 @@ function compileTimeConstructionSurface(
   return config;
 }
 
+function compileTimeGenerateOutput(
+  handle: GuardedAgentHandle,
+  options: GuardedAgentCallOptions,
+  method: 'generate' | 'stream',
+): void {
+  const { requestContext } = options;
+  const plain = handle.generate('hello', options);
+  const explicitUndefined = handle.generate('hello', {
+    requestContext,
+    structuredOutput: undefined,
+  });
+  const indexed = handle[method]('hello', { requestContext });
+  const structured = handle.generate('hello', {
+    requestContext,
+    structuredOutput: { schema: z.object({ answer: z.string() }) },
+  });
+
+  expectTypeOf(plain).toEqualTypeOf<Promise<FullOutput<undefined>>>();
+  expectTypeOf(explicitUndefined).toEqualTypeOf<
+    Promise<FullOutput<undefined>>
+  >();
+  expectTypeOf<Awaited<typeof indexed>>().toEqualTypeOf<
+    FullOutput<undefined> | MastraModelOutput<undefined>
+  >();
+  expectTypeOf<ReturnType<GuardedAgentHandle['generate']>>().toEqualTypeOf<
+    Promise<FullOutput<undefined>>
+  >();
+  expectTypeOf(structured).toEqualTypeOf<
+    Promise<GuardedObjectOutput<{ answer: string }>>
+  >();
+}
+
 void compileTimeSurface;
 void compileTimeConstructionSurface;
+void compileTimeGenerateOutput;

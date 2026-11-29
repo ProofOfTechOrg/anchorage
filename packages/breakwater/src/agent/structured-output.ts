@@ -529,7 +529,7 @@ async function validateObject(
 
 interface StructuredCall {
   messages: MessageListInput;
-  options: GuardedAgentCallOptions;
+  options: Omit<GuardedAgentCallOptions, 'structuredOutput'>;
   schema: z.ZodType;
   bounds: Bounds;
   actor: Actor;

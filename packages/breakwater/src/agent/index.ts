@@ -104,16 +104,16 @@ const INPUT_ASSET_ORIGIN_DENIED = 'input asset URL origin is not allowed';
 /** The reason a call stops when an input processor fails. */
 const INPUT_PROCESSOR_FAILED = 'input processor failed';
 
-// Exhaustive over GuardedAgentCallOptions: a member the interface gains is a
-// missing property here, one it drops an excess property.
-const GUARDED_CALL_OPTION_KEY_SET: Record<keyof GuardedAgentCallOptions, true> =
-  {
-    requestContext: true,
-    runId: true,
-    memory: true,
-    abortSignal: true,
-    structuredOutput: true,
-  };
+const GUARDED_CALL_OPTION_KEY_SET: Record<
+  keyof GuardedStructuredCallOptions,
+  true
+> = {
+  requestContext: true,
+  runId: true,
+  memory: true,
+  abortSignal: true,
+  structuredOutput: true,
+};
 
 const GUARDED_CALL_OPTION_KEYS = new Set(
   Object.keys(GUARDED_CALL_OPTION_KEY_SET),
@@ -478,8 +478,8 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   transform: true,
 } satisfies Record<keyof GuardedAgentConfig, true>;
 
-/** The only call options accepted by a guarded agent handle. */
-export interface GuardedAgentCallOptions<T = unknown> {
+/** Call options for unstructured guarded execution. */
+export interface GuardedAgentCallOptions {
   /** Trusted context containing the authenticated actor and host correlation. */
   requestContext: RequestContext;
   /** Optional host-minted run identifier. */
@@ -495,9 +495,15 @@ export interface GuardedAgentCallOptions<T = unknown> {
   };
   /** Optional caller cancellation signal. */
   abortSignal?: AbortSignal;
-  /** Schema for a structured generate call on an opted-in agent. */
-  structuredOutput?: { readonly schema: z.ZodType<T> };
+  structuredOutput?: undefined;
 }
+
+type GuardedStructuredCallOptions = Omit<
+  GuardedAgentCallOptions,
+  'structuredOutput'
+> & {
+  structuredOutput?: { readonly schema: z.ZodType };
+};
 
 /**
  * Narrow in-process API for a guarded agent.
@@ -521,26 +527,24 @@ export interface GuardedAgentHandle {
   /** Generate a validated, policy-approved value using the supplied schema. */
   generate<T>(
     messages: MessageListInput,
-    options: GuardedAgentCallOptions<T> & {
+    options: Omit<GuardedAgentCallOptions, 'structuredOutput'> & {
       structuredOutput: { readonly schema: z.ZodType<T> };
     },
   ): Promise<GuardedObjectOutput<T>>;
 
   /** Generate one unstructured result through all mandatory gates. */
-  generate(
-    messages: MessageListInput,
-    options: GuardedAgentCallOptions & { structuredOutput?: undefined },
-  ): Promise<FullOutput<undefined>>;
-
+  // ReturnType reads the last overload.
   generate(
     messages: MessageListInput,
     options: GuardedAgentCallOptions,
-  ): Promise<FullOutput<undefined> | GuardedObjectOutput<unknown>>;
+  ): Promise<FullOutput<undefined>>;
 
   /** Stream one unstructured result through all mandatory gates. */
   stream(
     messages: MessageListInput,
-    options: GuardedAgentCallOptions,
+    options: Omit<GuardedAgentCallOptions, 'structuredOutput'> & {
+      structuredOutput?: { readonly schema: z.ZodType };
+    },
   ): Promise<MastraModelOutput<undefined>>;
 }
 
@@ -1027,7 +1031,7 @@ function guardInputProcessor(
 function guardedCallOptions(
   options: unknown,
   allowStructuredOutput = false,
-): GuardedAgentCallOptions {
+): GuardedStructuredCallOptions {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError(
       'GuardedAgent: options must be a plain object with requestContext',
@@ -1054,7 +1058,7 @@ function guardedCallOptions(
       );
     }
   }
-  const candidate = options as Partial<GuardedAgentCallOptions>;
+  const candidate = options as Partial<GuardedStructuredCallOptions>;
   if (!(candidate.requestContext instanceof RequestContext)) {
     throw new TypeError(
       'GuardedAgent: requestContext is required and must be a RequestContext',
@@ -1120,7 +1124,7 @@ function readDataFields(
 
 function guardedStructuredOutputOption(
   value: unknown,
-): NonNullable<GuardedAgentCallOptions['structuredOutput']> {
+): NonNullable<GuardedStructuredCallOptions['structuredOutput']> {
   const fields = readDataFields(
     'structuredOutput',
     value,
@@ -1682,7 +1686,7 @@ class GuardedAgent<
   }
 
   #executionOptions(
-    options: GuardedAgentCallOptions,
+    options: GuardedStructuredCallOptions,
   ): AgentExecutionOptionsBase<unknown> & {
     requestContext: RequestContext;
     structuredOutput?: never;
