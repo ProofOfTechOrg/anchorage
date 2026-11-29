@@ -1,5 +1,18 @@
 # showcase
 
+## 0.0.41
+
+### Patch Changes
+
+- Updated dependencies [727db8d]
+- Updated dependencies [d9e22b4]
+- Updated dependencies [f862216]
+- Updated dependencies [332a6d4]
+- Updated dependencies [475b6e5]
+- Updated dependencies [7739c72]
+- Updated dependencies [f848b79]
+  - @proofoftech/flowsafe@0.36.0
+
 ## 0.0.40
 
 ### Patch Changes
