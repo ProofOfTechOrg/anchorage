@@ -22,6 +22,7 @@ import {
   isOwnedBy,
   samePrincipal,
 } from '../approval-api/principal.js';
+import type { ApprovalDatabase } from '../approval-api/types.js';
 import { readBoundedBody } from '../http-body.js';
 import { errorMessageOf } from './cause-chain.js';
 import type { DurableObjectRunnerState, WebSocketLike } from './cf-types.js';
@@ -56,6 +57,19 @@ import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
 import { ownDataCopy } from './own-data-copy.js';
 import { isPathSafeId } from './path-safe-id.js';
+import {
+  answerQuestion,
+  currentQuestions,
+  getQuestion,
+  isQuestionId,
+  listQuestions,
+  openQuestion,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionAnswerResumeData,
+  QuestionNotOpenError,
+  sameQuestionSuspension,
+  supersedeOpenQuestions,
+} from './questions.js';
 import {
   RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
@@ -602,21 +616,199 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
 
   /** Caller-supplied timeout data would select the timeout branch with caller provenance. */
   #resumeData(value: unknown): unknown {
-    if (
-      value !== null &&
-      typeof value === 'object' &&
-      (SUSPENSION_TIMEOUT_RESUME_KEY in value ||
-        WORKFLOW_REMOTE_STEP_RESULT_KEY in value)
-    ) {
-      const key =
-        SUSPENSION_TIMEOUT_RESUME_KEY in value
-          ? SUSPENSION_TIMEOUT_RESUME_KEY
-          : WORKFLOW_REMOTE_STEP_RESULT_KEY;
-      throw new InvalidRunRequestError(
-        `resume data must not carry the reserved '${key}' key`,
-      );
+    if (value !== null && typeof value === 'object') {
+      for (const key of [
+        SUSPENSION_TIMEOUT_RESUME_KEY,
+        WORKFLOW_REMOTE_STEP_RESULT_KEY,
+        QUESTION_ANSWER_RESUME_KEY,
+      ]) {
+        if (key in value) {
+          throw new InvalidRunRequestError(
+            `resume data must not carry the reserved '${key}' key`,
+          );
+        }
+      }
     }
     return value;
+  }
+
+  #questionDatabase(): ApprovalDatabase | undefined {
+    const db = (this.env as { DB?: unknown } | undefined)?.DB;
+    return isDatabaseBinding(db) ? (db as ApprovalDatabase) : undefined;
+  }
+
+  async #reconcileQuestions(
+    workflowId: string,
+    summary: RunSummary,
+  ): Promise<void> {
+    const questions = currentQuestions(workflowId, summary);
+    if (questions.length === 0 && !isTerminalRunStatus(summary.status)) return;
+    const db = this.#questionDatabase();
+    if (!db) {
+      if (questions.length > 0)
+        throw new Error('question suspensions require a D1 database');
+      return;
+    }
+    if (isTerminalRunStatus(summary.status)) {
+      await supersedeOpenQuestions(db, workflowId, summary.runId);
+    }
+    let checkedFence = false;
+    for (const question of questions) {
+      const existing = await getQuestion(
+        db,
+        workflowId,
+        summary.runId,
+        question.questionId,
+      );
+      if (existing && sameQuestionSuspension(existing, question)) continue;
+      if (!checkedFence) {
+        await this.#ensureRuntime().assertExistingRunAllowed(
+          workflowId,
+          summary.runId,
+        );
+        checkedFence = true;
+      }
+      await openQuestion(db, question);
+    }
+  }
+
+  async #reconcileQuestionsOnRead(
+    workflowId: string,
+    summary: RunSummary,
+  ): Promise<void> {
+    const questions = currentQuestions(workflowId, summary);
+    if (questions.length === 0) return;
+    const db = this.#questionDatabase();
+    if (db) {
+      const present = await Promise.all(
+        questions.map(async (question) => {
+          const existing = await getQuestion(
+            db,
+            workflowId,
+            summary.runId,
+            question.questionId,
+          );
+          return (
+            existing !== null && sameQuestionSuspension(existing, question)
+          );
+        }),
+      );
+      if (present.every(Boolean)) return;
+    }
+    await this.#withOperationLock(async () => {
+      const current = await this.#ensureRuntime().authoritativeStatus(
+        workflowId,
+        summary.runId,
+      );
+      if (current) await this.#reconcileQuestions(workflowId, current);
+    });
+  }
+
+  async #answerQuestion(
+    request: Request,
+    db: ApprovalDatabase,
+    workflowId: string,
+    runId: string,
+    questionId: string,
+    encodedPrincipal: string | null,
+  ): Promise<Response> {
+    const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+    const body = await readJson<{
+      answers?: unknown;
+      idempotencyKey?: unknown;
+      expected?: { stepKey: string; suspendedAt: number; resumeCount: number };
+    }>(request);
+    const idempotencyKey = body?.idempotencyKey;
+    const expected = body?.expected;
+    if (
+      !isPathSafeId(idempotencyKey) ||
+      !expected ||
+      typeof expected.stepKey !== 'string' ||
+      !Number.isSafeInteger(expected.suspendedAt) ||
+      expected.suspendedAt < 0 ||
+      !Number.isSafeInteger(expected.resumeCount) ||
+      expected.resumeCount < 0
+    ) {
+      throw new InvalidRunRequestError(
+        'question answer requires an idempotency key and suspension fingerprint',
+      );
+    }
+    return this.#withOperationLock(async () => {
+      const runtime = this.#ensureRuntime();
+      const summary = await runtime.authoritativeStatus(workflowId, runId);
+      if (!summary) throw new UnknownRunError(workflowId, runId);
+      await this.#reconcileQuestions(workflowId, summary);
+      const question = await getQuestion(db, workflowId, runId, questionId);
+      if (!question) throw new QuestionNotOpenError('question is not open');
+      if (!sameQuestionSuspension(question, expected)) {
+        throw new SuspensionChangedError(workflowId, runId, expected.stepKey);
+      }
+      const current = currentQuestions(workflowId, summary).find(
+        (entry) => entry.questionId === questionId,
+      );
+      if (
+        question.state === 'open' &&
+        current &&
+        sameQuestionSuspension(question, current)
+      ) {
+        await runtime.assertExistingRunAllowed(workflowId, runId);
+      } else if (question.state !== 'answered') {
+        throw new QuestionNotOpenError('question is not open');
+      }
+      const stored = await answerQuestion(
+        db,
+        question,
+        principal,
+        body?.answers,
+        idempotencyKey,
+      );
+      if (stored.replay) return json(stored.record);
+      const { answers: accepted } = stored.record;
+      if (!accepted) throw new Error('stored question answer has no answers');
+      const resumed = await this.#withLeg(
+        workflowId,
+        runId,
+        'resume',
+        () =>
+          runtime.resume(workflowId, runId, {
+            // The snapshot indexes the step attempt by its complete id, which can contain dots.
+            step: [question.stepKey],
+            expectedSuspension: {
+              suspendedAt: question.suspendedAt,
+              ...(question.resumeCount === 0
+                ? {}
+                : { resumeCount: question.resumeCount }),
+            },
+            requestedBy: principal.id,
+            requestedByKind: principal.kind,
+            resumeData: {
+              [QUESTION_ANSWER_RESUME_KEY]: {
+                questionId,
+                answered: true,
+                answers: accepted,
+                answeredBy: { kind: principal.kind, id: principal.id },
+              },
+            } satisfies QuestionAnswerResumeData,
+          }),
+        false,
+      );
+      if (
+        await this.#reconcileSuspensionDeadlinesBestEffort(
+          workflowId,
+          runId,
+          resumed,
+        )
+      ) {
+        try {
+          await this.#armNextAlarm();
+        } catch (error) {
+          console.error('question resume boundary re-arm failed', error);
+        }
+      }
+      await this.#reconcileApprovalsBestEffort(workflowId, runId, resumed);
+      this.#broadcastRunSummary(resumed);
+      return json(stored.record);
+    });
   }
 
   #trustedExecutionPrincipal(encoded: string | null): ExecutionPrincipal {
@@ -756,6 +948,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     validate?: () => Promise<void>,
   ): Promise<RunSummary> {
     if (validate) await validate();
+    await this.#reconcileQuestions(workflowId, result.summary);
     if (result.cleanup.cleanupCompleted) return result.summary;
     const hooks = this.runLifecycle(this.env);
     if (!hooks) {
@@ -1776,6 +1969,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         `run '${runId}' of workflow '${workflowId}' read back absent or self-inconsistent`,
       );
     }
+    await this.#reconcileQuestions(workflowId, summary);
     if (!this.#suspensionFenceMatches(summary, entry)) {
       // A discarded deadline must be visible: this is the branch a real signal
       // reaches, and also the one a projection disagreement would reach.
@@ -1935,6 +2129,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       return;
     }
+    await this.#reconcileQuestions(workflowId, summary);
     await this.#reconcileSuspensionDeadlines(
       workflowId,
       runId,
@@ -2311,10 +2506,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     this.#legs.add(frame);
     const clearIfDurable = async (summary: RunSummary | null) => {
       try {
-        if (summary && isDurableRunStatus(summary.status))
+        if (summary && isDurableRunStatus(summary.status)) {
+          const current =
+            currentQuestions(workflowId, summary).length > 0
+              ? await runtime.authoritativeStatus(workflowId, runId)
+              : summary;
+          if (current) await this.#reconcileQuestions(workflowId, current);
           await this.#clearLegMarker(frame.token);
+        }
       } catch (error) {
-        console.error('run leg marker clear failed', error);
+        console.error('run leg finalization failed', error);
       }
     };
     try {
@@ -2478,6 +2679,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
     }
     if (summary) {
+      await this.#reconcileQuestions(workflowId, summary);
       try {
         this.#broadcastRunSummary(summary);
       } catch (error) {
@@ -2489,9 +2691,19 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         summary,
       );
     } else if (settled.kind === 'durable') {
+      const current = await this.#authoritativeStatusOrUnreadable(
+        runtime,
+        workflowId,
+        runId,
+      );
+      if (current) await this.#reconcileQuestions(workflowId, current);
       // A leg that stopped after persisting a suspension reached it with no
       // host request to file its approval.
-      await this.#reconcileApprovalsBestEffort(workflowId, runId);
+      await this.#reconcileApprovalsBestEffort(
+        workflowId,
+        runId,
+        current ?? undefined,
+      );
     }
     await this.#clearLegMarker(marker.token);
   }
@@ -2857,6 +3069,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           ...state.execution,
           ...identity,
         });
+        if (state.kind !== 'initial')
+          await this.#reconcileQuestionsOnRead(workflowId, state.summary);
         return json(
           state.kind === 'initial'
             ? { kind: 'initial', execution }
@@ -2872,6 +3086,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       }
       const summary = await runtime.status(workflowId, runId);
       if (!summary) return json({ error: 'run not found' }, 404);
+      await this.#reconcileQuestionsOnRead(workflowId, summary);
       return json(await this.#withSuspensionTimers(workflowId, summary));
     }
     if (
@@ -2887,6 +3102,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         workflowId,
         runId,
       );
+      if (summary) await this.#reconcileQuestionsOnRead(workflowId, summary);
       return summary === null
         ? new Response(null, { status: 204 })
         : json(summary);
@@ -2904,6 +3120,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         await this.#recoverPendingRunOwner();
         const summary = await runtime.status(workflowId, runId);
         if (!summary) return json({ error: 'run not found' }, 404);
+        if (currentQuestions(workflowId, summary).length > 0) {
+          const current = await runtime.authoritativeStatus(workflowId, runId);
+          if (current) await this.#reconcileQuestions(workflowId, current);
+        }
         return json(await this.#withSuspensionTimers(workflowId, summary));
       });
     }
@@ -3114,6 +3334,51 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           summary: await this.#withSuspensionTimers(workflowId, summary),
         });
       });
+    }
+    if (
+      action === 'questions' &&
+      workflowId &&
+      runId &&
+      (request.method === 'GET' || request.method === 'POST')
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      const questionId = segments[4];
+      const db = this.#questionDatabase();
+      if (segments.length === 4 && request.method === 'GET') {
+        return json(db ? await listQuestions(db, workflowId, runId) : []);
+      }
+      if (!isQuestionId(questionId))
+        return json({ error: 'question not found' }, 404);
+      if (!db) return json({ error: 'question not found' }, 404);
+      if (segments.length === 5 && request.method === 'GET') {
+        if (new URL(request.url).searchParams.get('for-answer') === '1') {
+          await this.#withOperationLock(async () => {
+            const current = await this.#ensureRuntime().authoritativeStatus(
+              workflowId,
+              runId,
+            );
+            if (current) await this.#reconcileQuestions(workflowId, current);
+          });
+        }
+        const question = await getQuestion(db, workflowId, runId, questionId);
+        return question
+          ? json(question)
+          : json({ error: 'question not found' }, 404);
+      }
+      if (
+        segments.length === 6 &&
+        segments[5] === 'answer' &&
+        request.method === 'POST'
+      ) {
+        return this.#answerQuestion(
+          request,
+          db,
+          workflowId,
+          runId,
+          questionId,
+          encodedPrincipal,
+        );
+      }
     }
     if (
       request.method === 'POST' &&

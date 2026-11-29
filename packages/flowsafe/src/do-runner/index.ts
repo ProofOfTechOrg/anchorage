@@ -237,6 +237,14 @@ export { mintThreadId, resourceIdFromKey } from './memory-id.js';
 export { isPathSafeId, PATH_SAFE_ID_PATTERN } from './path-safe-id.js';
 export type { HostPubSub } from './pubsub.js';
 export { createHostPubSub } from './pubsub.js';
+export {
+  type AuthorizeAnswer,
+  isQuestionAnswerResumeData,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionAnswerResumeData,
+  type QuestionRecord,
+  questionSuspendPayload,
+} from './questions.js';
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,

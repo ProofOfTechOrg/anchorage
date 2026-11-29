@@ -95,6 +95,10 @@ Send `answers` as an object keyed by field ID with either an approve or reject d
 
 Flowsafe stores the validated values in the same database update as the decision. Include `flowsafe.approvalAnswers` in the step’s resume schema and read the values from `resumeData['flowsafe.approvalAnswers']`. The default approval resume sets this key when the reviewer supplies answers, and the public raw resume route refuses it. Treat `resumeData.answers` as caller input. Approval decision audit events include the submitted field IDs.
 
+## Collect an answer without an approval
+
+Use a [question suspension](do-runner-design.md#question-suspensions) when a workflow needs an answer independent of a connector decision. Questions reuse the form schema and store their own records. Answering a question grants no connector permission. The approval bridge skips question suspensions, and deciding an approval does not submit a question answer.
+
 ## Derive grants from stored decisions
 
 `approvalGrantProvider(deploymentStore)` reads approved records on every start or resume. A step-bound grant is available only when these values match the leg being resumed:
@@ -184,7 +188,7 @@ Configure `humanNotifications.deliver` and `maintenance.humanNotificationInterva
 
 Flowsafe re-reads the approval before delivery. Creation intents apply while the approval is open. Escalation intents apply while its status is `escalated`. Flowsafe retires obsolete intents without calling the delivery function.
 
-Your delivery function receives the intent, an approval projection, and an `AbortSignal`. The projection contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. Project or redact workflow-provided `payload` and `summary` before sending them to a lower-trust channel.
+Your delivery function receives the intent, a record, and an `AbortSignal`. For approvals, the record contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. A question creation intent delivers an open `QuestionRecord`. Check for `questionId` on the record to distinguish the two shapes. Project or redact workflow-provided fields before sending them to a lower-trust channel.
 
 Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s or when the tick budget expires, whichever comes first. Each delivery claim counts toward the ten-attempt limit, including claims that expire after a crash. Delivery uses at-least-once semantics, so deduplicate retries by `intent.id`.
 

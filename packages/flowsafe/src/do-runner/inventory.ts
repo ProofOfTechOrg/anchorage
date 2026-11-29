@@ -72,6 +72,7 @@ import {
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
 } from './remote-step-journal.js';
+import { QUESTIONS_TABLE } from './run-storage-tables.js';
 import {
   ABANDONABLE_RESERVATION_SQL,
   START_IDEMPOTENCY_TABLE,
@@ -136,6 +137,7 @@ export const INVENTORY_CATEGORIES = [
   'start-reservations',
   'schedules',
   'signal-subscriptions',
+  'open-questions',
   'expired-remote-steps',
   'abandoned-start-reservations',
 ] as const;
@@ -330,6 +332,11 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     table: HUMAN_NOTIFICATION_INTENTS_TABLE,
     purpose: 'durable notification intents for human decisions',
     accounting: { category: 'pending-human-notifications' },
+  },
+  {
+    table: QUESTIONS_TABLE,
+    purpose: 'typed questions bound to workflow suspensions',
+    accounting: { category: 'open-questions' },
   },
   {
     table: DEPLOYMENT_SENTINEL_TABLE,
@@ -602,6 +609,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: SIGNAL_SUBSCRIPTIONS_INVENTORY_TABLE,
       holds:
         'an armed provider subscription routing an external resource to a thread — carried, not drained',
+    },
+    {
+      category: 'open-questions',
+      class: 'standing',
+      table: QUESTIONS_TABLE,
+      holds: 'an open question bound to a workflow run suspension',
     },
     {
       category: 'expired-remote-steps',
@@ -1271,6 +1284,19 @@ export class DeploymentInventory {
             'next_attempt_at',
           ],
           where: "state = 'pending'",
+          binds: [],
+        };
+      case 'open-questions':
+        return {
+          key: [
+            'workflow_id',
+            'run_id',
+            'question_id',
+            'suspended_at',
+            'resume_count',
+          ],
+          detail: ['step_key'],
+          where: "state = 'open'",
           binds: [],
         };
       case 'background-tasks':

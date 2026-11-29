@@ -34,6 +34,22 @@ export type ApprovalDecision = 'approve' | 'reject';
 
 export type AnswerSchema = { version: 1; fields: AnswerField[] };
 
+export interface QuestionRecord {
+  workflowId: string;
+  runId: string;
+  questionId: string;
+  stepKey: string;
+  suspendedAt: number;
+  resumeCount: number;
+  schema: AnswerSchema;
+  state: 'open' | 'answered' | 'expired' | 'superseded';
+  answers?: AnswerValues;
+  answeredBy?: { kind: ExecutionPrincipalKind; id: string };
+  deliveryState?: 'pending' | 'delivered' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AnswerField =
   | {
       kind: 'choice';

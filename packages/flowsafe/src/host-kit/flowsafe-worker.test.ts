@@ -24,6 +24,8 @@ import {
   executionFenceFor,
   InvalidMutationEpochError,
   MUTATION_EPOCH_HEADER,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionRecord,
   type RunDeadlineCursor,
   type RunSummary,
   startIdempotencyFor,
@@ -1662,6 +1664,164 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(rejected.status).toBe(403);
     expect(verify).toHaveBeenCalledTimes(2);
     expect(await store.listSchedules()).toHaveLength(1);
+  });
+});
+
+describe('createFlowsafeWorker question routes', () => {
+  const path = 'http://host/runs/wf/question-run/questions';
+  const question: QuestionRecord = {
+    workflowId: 'wf',
+    runId: 'question-run',
+    questionId: 'confirm',
+    stepKey: 'review',
+    suspendedAt: 100,
+    resumeCount: 0,
+    state: 'open',
+    schema: {
+      version: 1,
+      fields: [
+        { kind: 'boolean', id: 'confirm', label: 'Confirm', required: true },
+      ],
+    },
+    createdAt: new Date(100).toISOString(),
+    updatedAt: new Date(100).toISOString(),
+  };
+
+  async function questionEnv(ownerId = 'ada') {
+    const { env, ctx } = makeEnv();
+    await approvalStoreFactoryFor(env.DB)
+      .resources()
+      .claim('run', question.runId, {
+        kind: 'human',
+        id: ownerId,
+      });
+    const transport = vi.fn<RunnerStubLike['fetch']>(async (url) =>
+      Response.json(
+        new URL(url).pathname.endsWith('/questions') ? [question] : question,
+      ),
+    );
+    env.RUNNER = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: transport }),
+    };
+    return { env, ctx, transport };
+  }
+
+  function answerRequest(token = 'tok-ada') {
+    return new Request(`${path}/confirm/answer`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        answers: { confirm: true },
+        idempotencyKey: 'answer-1',
+      }),
+    });
+  }
+
+  it('fails closed without an answer policy', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const response = await makeWorker().fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      reason: { code: 'ANSWER_AUTHORIZATION_UNCONFIGURED' },
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('passes the recorded question to the policy and does not apply a denied answer', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const authorize = vi.fn(() => false);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const response = await worker.fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(403);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(question, {
+      id: 'ada',
+      kind: 'human',
+      role: 'admin',
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0]?.[0]).toBe(
+      'http://do/runs/wf/question-run/questions/confirm?for-answer=1',
+    );
+  });
+
+  it.each([
+    {
+      role: 'operator',
+      ownerId: 'another-owner',
+      allowedRoles: undefined,
+      expected: 404,
+    },
+    {
+      role: 'viewer',
+      ownerId: 'reader',
+      allowedRoles: undefined,
+      expected: 403,
+    },
+    {
+      role: 'operator',
+      ownerId: 'reader',
+      allowedRoles: ['builder'],
+      expected: 403,
+    },
+  ] as const)('applies ownership and resume roles before authorization for $role with $ownerId', async ({
+    role,
+    ownerId,
+    allowedRoles,
+    expected,
+  }) => {
+    const { env, ctx, transport } = await questionEnv(ownerId);
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({
+      workflows: WORKFLOWS.map((workflow) => ({ ...workflow, allowedRoles })),
+      buildVerifier: () =>
+        staticTokenVerifier(new Map([['tok-reader', { id: 'reader', role }]])),
+      authorizeAnswer: () => authorize,
+    });
+    expect(
+      (await worker.fetch(answerRequest('tok-reader'), env, ctx)).status,
+    ).toBe(expected);
+    expect(authorize).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('lets a viewer with run read access list and read questions', async () => {
+    const { env, ctx } = await questionEnv();
+    const worker = makeWorker({
+      buildVerifier: () =>
+        staticTokenVerifier(
+          new Map([['tok-reader', { id: 'reader', role: 'viewer' } as const]]),
+        ),
+    });
+    const read = (url: string) =>
+      worker.fetch(
+        new Request(url, {
+          headers: { authorization: 'Bearer tok-reader' },
+        }),
+        env,
+        ctx,
+      );
+    expect(await (await read(path)).json()).toEqual([question]);
+    expect(await (await read(`${path}/confirm`)).json()).toEqual(question);
+  });
+
+  it('rejects a question answer envelope on the public raw resume route', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const response = await makeWorker().fetch(
+      authed('http://host/runs/wf/question-run/resume', {
+        method: 'POST',
+        body: JSON.stringify({
+          resumeData: { [QUESTION_ANSWER_RESUME_KEY]: { answered: true } },
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
   });
 });
 
@@ -4088,8 +4248,11 @@ describe('createFlowsafeWorker drain inventory', () => {
     expect(body.categories).toContainEqual(
       expect.objectContaining({ category: 'remote-steps', class: 'work' }),
     );
-    expect(body.categories.filter((c) => c.class === 'standing')).toHaveLength(
-      2,
+    expect(body.categories).toContainEqual(
+      expect.objectContaining({
+        category: 'open-questions',
+        class: 'standing',
+      }),
     );
     expect(body.unenumerable.map((entry) => entry.name)).toContain(
       'run-owner-recovery-journal',

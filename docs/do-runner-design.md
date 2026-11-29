@@ -459,6 +459,16 @@ An unlisted timer falls back to an ordinary approval, which a decision resumes w
 
 Set reserved suspend payload keys in trusted workflow code. Spreading untrusted data into the payload can let a step bypass approval. With `foreach` `concurrency` above 1, the first suspended iteration's payload applies to the batch.
 
+### Question suspensions
+
+Use `questionSuspendPayload()` from `@proofoftech/flowsafe/do-runner/constants` when a workflow step needs a typed answer. Pass a path-safe `questionId` of up to 128 characters and a Flowsafe [answer schema](approval-system.md#collect-answers-with-a-decision). Give each question step its own ID. Call `suspend(questionSuspendPayload({ questionId, schema }))` from trusted workflow code.
+
+Configure `createFlowsafeWorker({ authorizeAnswer: (env) => (question, principal) => … })` to decide who can answer each question. The Worker checks run write access, the caller’s run role, and the workflow’s `allowedRoles` before invoking the policy. With no policy, it returns HTTP 403 with `ANSWER_AUTHORIZATION_UNCONFIGURED`. The question list and detail routes use run read access.
+
+List records at `GET /runs/:workflowId/:runId/questions` or fetch one at `GET /runs/:workflowId/:runId/questions/:questionId`. Submit `{ answers, idempotencyKey }` to `POST /runs/:workflowId/:runId/questions/:questionId/answer`. Use a path-safe key and reuse it when retrying the same submission. An invalid answer returns `ANSWERS_INVALID` with the offending field IDs. A competing valid submission returns HTTP 409 with `already_answered`.
+
+In the step, use `isQuestionAnswerResumeData(resumeData)` to read `resumeData[QUESTION_ANSWER_RESUME_KEY]`. If the step declares a `resumeSchema`, let that schema accept the answer envelope. The envelope includes the question ID, validated answers, and the answering principal’s kind and ID. Public raw resume rejects the reserved answer key.
+
 ### Approvals the run object files
 
 The run object reaches these boundaries with no host request to reconcile their approvals, so it calls the optional `reconcileApprovals` member of the `runLifecycle()` hooks itself: from its alarm, or from the resume route for a refused resume. `createFlowsafeRunnerLifecycle()` fills it with a function that reconciles the summary with `reconcileApprovalsForSummary` on the Worker's approval service and, when the call names a suspension a timeout resume ended, then closes that suspension's approvals as described below. The boundaries are:

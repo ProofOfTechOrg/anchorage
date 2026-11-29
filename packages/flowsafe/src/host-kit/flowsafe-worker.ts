@@ -87,6 +87,10 @@ import {
   verifyDurableObjectDeploymentRequest,
 } from '../do-runner/index.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import {
+  type AuthorizeAnswer,
+  getQuestionForNotification,
+} from '../do-runner/questions.js';
 import type { BoundReservationSettlementCursor } from '../do-runner/start-idempotency.js';
 import { validateTablePrefix } from '../do-runner/table-prefix.js';
 import { readBoundedBody } from '../http-body.js';
@@ -408,6 +412,8 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   notify?: (env: Env) => ApprovalNotificationSink | undefined;
   /** Write and deliver durable human notification intents for approvals. */
   humanNotifications?: { deliver: (env: Env) => HumanNotificationDeliver };
+  /** Required for a caller to answer a question through the runs router. */
+  authorizeAnswer?: (env: Env) => AuthorizeAnswer;
   /** Prefix used by the runner's existing Mastra snapshot table. */
   storageTablePrefix?: string;
 }
@@ -1814,6 +1820,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
       return drainHumanNotifications({
         db: env.DB,
         getApproval: (id) => store.get(id),
+        getQuestion: (id) => getQuestionForNotification(env.DB, id),
         deliver: notifications.deliver(env),
         signal,
       });
@@ -2163,6 +2170,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
 
         const beforeStart = config.beforeStart;
         const beforeResume = config.beforeResume;
+        const authorizeAnswer = config.authorizeAnswer;
         const runResponse = await createRunRouter({
           workflows: config.workflows,
           resolve,
@@ -2171,6 +2179,11 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           status: topology.status,
           resume: topology.resume,
           terminate: topology.terminate,
+          questions: topology.questions,
+          authorizeAnswer: authorizeAnswer
+            ? (question, answeringPrincipal) =>
+                authorizeAnswer(env)(question, answeringPrincipal)
+            : undefined,
           // Both halves come from this env's own bindings: the store from the
           // per-database memo (so the runtime inside the run object settles the
           // very rows this router reserved), and the probe from the same DO

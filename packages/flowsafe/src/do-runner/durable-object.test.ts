@@ -16,6 +16,7 @@ import {
 } from '../../test-support/deployment-identity.js';
 import { durableKeyValueStorageFixture } from '../../test-support/durable-key-value-storage.js';
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
+import { drainHumanNotifications } from '../approval-api/human-notifications.js';
 import {
   ApprovalAuthzError,
   type ApprovalRecord,
@@ -31,6 +32,7 @@ import {
   RESOURCE_OWNERSHIP_TABLE,
   type ResourceOwnershipDatabase,
 } from '../approval-api/index.js';
+import type { ApprovalDatabase } from '../approval-api/types.js';
 import {
   reconcileApprovalsForSummary,
   reconcileApprovalsForSummaryAndEndedSuspension,
@@ -67,6 +69,13 @@ import {
 import type { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
 import { init } from './init.js';
 import { DeploymentInventory } from './inventory.js';
+import {
+  ensureQuestionSchema,
+  getQuestionForNotification,
+  isQuestionAnswerResumeData,
+  QUESTION_ANSWER_RESUME_KEY,
+  questionSuspendPayload,
+} from './questions.js';
 import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
@@ -10520,6 +10529,152 @@ async function storedSnapshot(
 }
 
 describe('DurableObjectRunner interrupted legs', () => {
+  async function questionWriteInterrupted() {
+    const storage = testStorage();
+    const journal = durableKeyValueStorageFixture();
+    const env = makeProductionEnv(storage);
+    const db = testDatabase(storage) as unknown as ApprovalDatabase;
+    const makeRuntime = () => {
+      const app = init(
+        { storage },
+        {
+          executionFence: env.fence ?? newTestExecutionFence(storage),
+          startIdempotency: newTestStartIdempotency(storage),
+        },
+      );
+      const inputSchema = z.object({});
+      const outputSchema = z.object({ confirmed: z.boolean() });
+      app
+        .createWorkflow({ id: 'question-workflow', inputSchema, outputSchema })
+        .then(
+          app.createStep({
+            id: 'confirm',
+            inputSchema,
+            outputSchema,
+            suspendSchema: z.record(z.string(), z.unknown()),
+            resumeSchema: z.record(z.string(), z.unknown()),
+            execute: async ({ resumeData, suspend }) => {
+              if (!resumeData)
+                return suspend(
+                  questionSuspendPayload({
+                    questionId: 'confirm',
+                    schema: {
+                      version: 1,
+                      fields: [
+                        {
+                          kind: 'boolean',
+                          id: 'confirm',
+                          label: 'Confirm',
+                          required: true,
+                        },
+                      ],
+                    },
+                  }),
+                );
+              if (!isQuestionAnswerResumeData(resumeData))
+                throw new Error('missing answer');
+              return {
+                confirmed:
+                  resumeData[QUESTION_ANSWER_RESUME_KEY].answers.confirm ===
+                  true,
+              };
+            },
+          }),
+        )
+        .commit();
+      return app.runtime;
+    };
+    await ensureQuestionSchema(db);
+    await db
+      .prepare(`CREATE TRIGGER interrupt_question_write BEFORE INSERT ON flowsafe_human_notification_intents
+      WHEN NEW.record_kind = 'question'
+      BEGIN SELECT RAISE(ABORT, 'question record write interrupted'); END`)
+      .run();
+    const live = new TestRunner(journal.state, {
+      ...env,
+      runtime: makeRuntime(),
+    });
+    const started = await live.fetch(
+      post('/runs', {
+        workflowId: 'question-workflow',
+        runId: 'run-question',
+        inputData: {},
+      }),
+    );
+    expect(await started.json()).toMatchObject({ status: 'suspended' });
+    const questionPath =
+      'http://do/runs/question-workflow/run-question/questions/confirm';
+    expect(
+      (await live.fetch(deploymentIdentityRequest(questionPath))).status,
+    ).toBe(404);
+    expect(journal.values.has('flowsafe:run-leg:v1')).toBe(true);
+    await db.prepare('DROP TRIGGER interrupt_question_write').run();
+    const runtime = makeRuntime();
+    const evicted = new TestRunner(journal.state, { ...env, runtime });
+    const topology = createDoRunTopology(
+      {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: (url, initRequest) =>
+            evicted.fetch(new Request(url, initRequest)),
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    return { db, evicted, journal, topology };
+  }
+
+  it('opens a missing question and its notification on the wake before clearing the stranded leg', async () => {
+    const { db, evicted, journal, topology } = await questionWriteInterrupted();
+    await evicted.alarm();
+    await expect(
+      topology.questions.get('question-workflow', 'run-question', 'confirm'),
+    ).resolves.toMatchObject({
+      state: 'open',
+      deliveryState: 'pending',
+    });
+    expect(journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const drain = () =>
+      drainHumanNotifications({
+        db,
+        getApproval: async () => null,
+        getQuestion: (id) => getQuestionForNotification(db, id),
+        deliver,
+      });
+    await drain();
+    await drain();
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ recordKind: 'question', event: 'created' }),
+      expect.objectContaining({ questionId: 'confirm', state: 'open' }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('opens and applies a question answer submitted before the question record was written', async () => {
+    const { topology } = await questionWriteInterrupted();
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+      true,
+    );
+    if (!question)
+      throw new Error('question must be available for authorization');
+    await expect(
+      topology.questions.answer(question, OWNER_PRINCIPAL, {
+        answers: { confirm: true },
+        idempotencyKey: 'confirm-1',
+      }),
+    ).resolves.toMatchObject({ state: 'answered', answers: { confirm: true } });
+    await expect(
+      topology.status('question-workflow', 'run-question'),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { confirmed: true },
+    });
+  });
+
   it('settles a start whose leg died mid-step as failed INTERRUPTED on the next wake', async () => {
     // #given a start leg executing a step that never returns, and the object
     // re-created over the same storage the way an eviction re-creates it

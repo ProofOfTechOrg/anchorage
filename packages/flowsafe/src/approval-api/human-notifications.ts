@@ -2,6 +2,7 @@
 
 import { missingTableReadsEmpty } from '../do-runner/cause-chain.js';
 import { d1Changes } from '../do-runner/d1-storage.js';
+import { ensureHumanNotificationSchema } from '../human-notification-storage.js';
 import {
   DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS,
   notificationRetryDelayMs,
@@ -12,8 +13,14 @@ import {
   type ApprovalPreparedStatement,
   type ApprovalRecord,
   OPEN_STATUSES,
+  type QuestionRecord,
   HUMAN_NOTIFICATION_INTENTS_TABLE as TABLE,
 } from './types.js';
+
+export {
+  ensureHumanNotificationSchema,
+  requireHumanNotificationBatch,
+} from '../human-notification-storage.js';
 
 export interface HumanNotificationIntent {
   id: string;
@@ -44,7 +51,7 @@ export type HumanNotificationApproval = Pick<
  */
 export type HumanNotificationDeliver = (
   intent: HumanNotificationIntent,
-  record: HumanNotificationApproval,
+  record: HumanNotificationApproval | QuestionRecord,
   signal: AbortSignal,
 ) => Promise<'delivered' | 'retry'>;
 
@@ -60,60 +67,6 @@ interface IntentRow {
 const CLAIM_MS = 60_000;
 const DELIVERY_TIMEOUT_MS = 10_000;
 const MAX_PER_TICK = 25;
-
-const schemaReady = new WeakMap<ApprovalDatabase, Promise<void>>();
-
-export function requireHumanNotificationBatch(
-  db: ApprovalDatabase,
-): NonNullable<ApprovalDatabase['batch']> {
-  if (typeof db.batch !== 'function') {
-    throw new Error(
-      'humanNotifications requires an approval database with batch',
-    );
-  }
-  return db.batch.bind(db);
-}
-
-async function createSchema(db: ApprovalDatabase): Promise<void> {
-  await db
-    .prepare(`CREATE TABLE IF NOT EXISTS ${TABLE} (
-    id TEXT PRIMARY KEY NOT NULL,
-    operation_key TEXT UNIQUE NOT NULL,
-    record_kind TEXT NOT NULL CHECK (record_kind IN ('approval', 'question')),
-    record_id TEXT NOT NULL,
-    event TEXT NOT NULL CHECK (event IN ('created', 'escalated')),
-    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed')),
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at INTEGER NOT NULL,
-    claimed_until INTEGER,
-    last_error TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-    )`)
-    .run();
-  await db
-    .prepare(`CREATE INDEX IF NOT EXISTS ${TABLE}_due
-      ON ${TABLE} (record_kind, next_attempt_at, id) WHERE state = 'pending'`)
-    .run();
-  await db
-    .prepare(`CREATE INDEX IF NOT EXISTS ${TABLE}_record
-      ON ${TABLE} (record_kind, record_id, event)`)
-    .run();
-}
-
-export function ensureHumanNotificationSchema(
-  db: ApprovalDatabase,
-): Promise<void> {
-  let ready = schemaReady.get(db);
-  if (!ready) {
-    ready = createSchema(db).catch((error: unknown) => {
-      schemaReady.delete(db);
-      throw error;
-    });
-    schemaReady.set(db, ready);
-  }
-  return ready;
-}
 
 export function prepareApprovalNotification(
   db: ApprovalDatabase,
@@ -147,7 +100,7 @@ type DeliveryOutcome = 'delivered' | 'retry' | 'timeout' | 'error' | 'not-open';
 async function attemptDelivery(
   deliver: HumanNotificationDeliver,
   intent: HumanNotificationIntent,
-  record: HumanNotificationApproval,
+  record: HumanNotificationApproval | QuestionRecord,
   tickSignal: AbortSignal | undefined,
 ): Promise<DeliveryOutcome> {
   const controller = new AbortController();
@@ -177,9 +130,43 @@ async function attemptDelivery(
   }
 }
 
+function approvalForDelivery(
+  approval: ApprovalRecord | null,
+  event: HumanNotificationIntent['event'],
+): HumanNotificationApproval | null {
+  if (
+    !approval ||
+    (event === 'escalated'
+      ? approval.status !== 'escalated'
+      : !OPEN_STATUSES.includes(approval.status))
+  )
+    return null;
+  const {
+    id,
+    workflowId,
+    runId,
+    title,
+    summary,
+    payload,
+    priority,
+    slaDeadlineAt,
+  } = approval;
+  return {
+    id,
+    workflowId,
+    runId,
+    title,
+    summary,
+    payload,
+    priority,
+    slaDeadlineAt,
+  };
+}
+
 export async function drainHumanNotifications(options: {
   db: ApprovalDatabase;
   getApproval: (id: string) => Promise<ApprovalRecord | null>;
+  getQuestion?: (id: string) => Promise<QuestionRecord | null>;
   deliver: HumanNotificationDeliver;
   signal?: AbortSignal;
   now?: () => number;
@@ -190,24 +177,36 @@ export async function drainHumanNotifications(options: {
   retried: number;
   failed: number;
 }> {
-  const { db, deliver, getApproval, signal, now = Date.now } = options;
+  const {
+    db,
+    deliver,
+    getApproval,
+    getQuestion,
+    signal,
+    now = Date.now,
+  } = options;
   const counts = { due: 0, delivered: 0, retired: 0, retried: 0, failed: 0 };
   await ensureHumanNotificationSchema(db);
   if (signal?.aborted) return counts;
   const dueAt = now();
-  const { results } = await db
-    .prepare(`SELECT id FROM ${TABLE} AS intent
-    WHERE record_kind = 'approval' AND state = 'pending' AND next_attempt_at <= ?
+  const approvalScope = `(record_kind = 'approval'
+    AND EXISTS (SELECT 1 FROM ${APPROVALS_TABLE} WHERE id = intent.record_id))`;
+  const questionScope = "record_kind = 'question'";
+  const readDue = (scope: string) =>
+    db
+      .prepare(`SELECT id FROM ${TABLE} AS intent
+    WHERE (${scope}) AND state = 'pending' AND next_attempt_at <= ?
       AND (claimed_until IS NULL OR claimed_until <= ?)
-      AND EXISTS (SELECT 1 FROM ${APPROVALS_TABLE} WHERE id = intent.record_id)
     ORDER BY next_attempt_at, attempts, id LIMIT ?`)
-    .bind(dueAt, dueAt, MAX_PER_TICK)
-    .all<{ id: string }>()
-    .catch((error: unknown) => {
-      if (missingTableReadsEmpty(error, APPROVALS_TABLE))
-        return { results: [] };
-      throw error;
-    });
+      .bind(dueAt, dueAt, MAX_PER_TICK)
+      .all<{ id: string }>();
+  const { results } = await readDue(
+    getQuestion ? `${approvalScope} OR ${questionScope}` : approvalScope,
+  ).catch((error: unknown) => {
+    if (missingTableReadsEmpty(error, APPROVALS_TABLE))
+      return getQuestion ? readDue(questionScope) : { results: [] };
+    throw error;
+  });
   counts.due = results.length;
   const exhausted = `attempts >= ${DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS}`;
   for (const { id } of results) {
@@ -234,7 +233,10 @@ export async function drainHumanNotifications(options: {
       continue;
     }
     if (signal?.aborted) break;
-    const record = await getApproval(row.record_id);
+    const record =
+      row.record_kind === 'question'
+        ? await getQuestion?.(row.record_id)
+        : approvalForDelivery(await getApproval(row.record_id), row.event);
     if (signal?.aborted) break;
     const intent: HumanNotificationIntent = {
       id: row.id,
@@ -245,27 +247,8 @@ export async function drainHumanNotifications(options: {
       attempts: row.attempts,
     };
     let outcome: DeliveryOutcome = 'not-open';
-    if (
-      record &&
-      (row.event === 'escalated'
-        ? record.status === 'escalated'
-        : OPEN_STATUSES.includes(record.status))
-    ) {
-      outcome = await attemptDelivery(
-        deliver,
-        intent,
-        {
-          id: record.id,
-          workflowId: record.workflowId,
-          runId: record.runId,
-          title: record.title,
-          summary: record.summary,
-          payload: record.payload,
-          priority: record.priority,
-          slaDeadlineAt: record.slaDeadlineAt,
-        },
-        signal,
-      );
+    if (record && (!('state' in record) || record.state === 'open')) {
+      outcome = await attemptDelivery(deliver, intent, record, signal);
     }
     const state =
       outcome === 'delivered' || outcome === 'not-open'

@@ -175,6 +175,7 @@ export type {
   ConnectorApprovalSuspension,
   CreateApprovalInput,
   DecideResult,
+  QuestionRecord,
   ResumeOutcome,
 } from './types.js';
 export {

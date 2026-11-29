@@ -36,6 +36,12 @@ import {
   type StartReservation,
   type StartReservationReading,
 } from '../do-runner/index.js';
+import {
+  type AuthorizeAnswer,
+  isQuestionId,
+  QUESTION_ANSWER_RESUME_KEY,
+  type QuestionRecord,
+} from '../do-runner/questions.js';
 import { assertRunInputDepth } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
 import { internalErrorResponse } from '../internal-error-response.js';
@@ -98,6 +104,22 @@ export interface RunRouterOptions {
     requestedBy: string,
     requestedByKind: ExecutionPrincipalKind,
   ) => Promise<RunSummary>;
+  /** Question records and the trusted run operation which applies an answer. */
+  questions?: {
+    list(workflowId: string, runId: string): Promise<QuestionRecord[]>;
+    get(
+      workflowId: string,
+      runId: string,
+      questionId: string,
+      forAnswer?: boolean,
+    ): Promise<QuestionRecord | null>;
+    answer(
+      question: QuestionRecord,
+      principal: ExecutionPrincipal,
+      body: { answers: unknown; idempotencyKey: string },
+    ): Promise<QuestionRecord>;
+  };
+  authorizeAnswer?: AuthorizeAnswer;
   /** Optional for compatibility; when supplied, mounts POST .../terminate. */
   terminate?: (
     workflowId: string,
@@ -690,6 +712,84 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         );
       }
 
+      if (action === 'questions' && workflowId && runId && options.questions) {
+        const questionId = segments[4];
+        if (request.method === 'GET' && segments.length === 4) {
+          return json(await options.questions.list(workflowId, runId));
+        }
+        if (!isQuestionId(questionId))
+          return json({ error: 'question not found' }, 404);
+        if (request.method === 'GET' && segments.length === 5) {
+          const question = await options.questions.get(
+            workflowId,
+            runId,
+            questionId,
+          );
+          return question
+            ? json(question)
+            : json({ error: 'question not found' }, 404);
+        }
+        if (
+          request.method === 'POST' &&
+          segments.length === 6 &&
+          segments[5] === 'answer'
+        ) {
+          if (!options.authorizeAnswer) {
+            throw new RunRouteError(
+              403,
+              'question answer authorization is not configured',
+              {
+                code: 'ANSWER_AUTHORIZATION_UNCONFIGURED',
+              },
+            );
+          }
+          const body = await readJson(request);
+          if (
+            body === null ||
+            typeof body !== 'object' ||
+            !('answers' in body) ||
+            !('idempotencyKey' in body) ||
+            !isPathSafeId(body.idempotencyKey)
+          ) {
+            throw new RunRouteError(
+              400,
+              'question answer requires answers and a path-safe idempotency key',
+            );
+          }
+          assertRunInputDepth('answers', body.answers);
+          const question = await options.questions.get(
+            workflowId,
+            runId,
+            questionId,
+            true,
+          );
+          if (
+            question &&
+            (question.workflowId !== workflowId ||
+              question.runId !== runId ||
+              question.questionId !== questionId)
+          ) {
+            throw new Error('question address does not match the request');
+          }
+          const allowed = await options.authorizeAnswer(
+            question ?? { workflowId, runId, questionId, state: 'not-open' },
+            context.principal,
+          );
+          if (allowed !== true) throw new RunRouteError(403, 'forbidden');
+          if (!question) {
+            throw new RunRouteError(409, 'question is not open', {
+              code: 'QUESTION_NOT_OPEN',
+            });
+          }
+          return json(
+            await options.questions.answer(question, context.principal, {
+              answers: body.answers,
+              idempotencyKey: body.idempotencyKey,
+            }),
+          );
+        }
+      }
+
       if (
         request.method === 'POST' &&
         segments.length === 4 &&
@@ -703,13 +803,19 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
             if (
               field === 'resumeData' &&
               value !== null &&
-              typeof value === 'object' &&
-              Object.hasOwn(value, APPROVAL_ANSWERS_RESUME_KEY)
+              typeof value === 'object'
             ) {
-              throw new RunRouteError(
-                400,
-                `resume data must not carry the reserved '${APPROVAL_ANSWERS_RESUME_KEY}' key`,
-              );
+              for (const key of [
+                APPROVAL_ANSWERS_RESUME_KEY,
+                QUESTION_ANSWER_RESUME_KEY,
+              ]) {
+                if (Object.hasOwn(value, key)) {
+                  throw new RunRouteError(
+                    400,
+                    `resume data must not carry the reserved '${key}' key`,
+                  );
+                }
+              }
             }
             // A caller's key can be as long as the body.
             assertRunInputDepth(

@@ -26,6 +26,7 @@ import {
   stampMutationEpoch,
 } from '../do-runner/index.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import type { QuestionRecord } from '../do-runner/questions.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
 import { captureReservation } from '../do-runner/start-reservation-contract.js';
@@ -36,10 +37,11 @@ import {
   doStartPrincipal,
   doSummary,
   doWorkflowRemoteStepResume,
+  objectAnswerError,
   type StartPrincipalReceipt,
 } from './do-response.js';
 import { RunRouteError } from './run-route-error.js';
-import type { RunStartInput } from './run-router.js';
+import type { RunRouterOptions, RunStartInput } from './run-router.js';
 
 /** The subset of a DurableObjectStub the topology uses. */
 export interface RunnerStubLike {
@@ -137,6 +139,7 @@ export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology & {
+  questions: NonNullable<RunRouterOptions['questions']>;
   authoritativeStatus(
     workflowId: string,
     runId: string,
@@ -172,6 +175,54 @@ export function createDoRunTopology<Id>(
     );
 
   return {
+    questions: {
+      list: async (workflowId, runId) => {
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions`,
+          { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord[];
+      },
+      get: async (workflowId, runId, questionId, forAnswer = false) => {
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}${forAnswer ? '?for-answer=1' : ''}`,
+          { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
+        );
+        if (response.status === 404) return null;
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord;
+      },
+      answer: async (question, principal, body) => {
+        const {
+          workflowId,
+          runId,
+          questionId,
+          stepKey,
+          suspendedAt,
+          resumeCount,
+        } = question;
+        const response = await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}/answer`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+              'content-type': 'application/json',
+              [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+            }),
+            body: JSON.stringify({
+              ...body,
+              expected: { stepKey, suspendedAt, resumeCount },
+            }),
+          },
+        );
+        if (!response.ok)
+          throw await objectAnswerError('runs', response, 'run object');
+        return (await response.json()) as QuestionRecord;
+      },
+    },
     resumeWorkflowRemoteStep: async (
       workflowId,
       runId,
