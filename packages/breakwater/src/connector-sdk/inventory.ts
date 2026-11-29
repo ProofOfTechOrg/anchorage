@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import {
+  assertEgressHostList,
+  domainAllowed,
+  normalizeDomain,
+} from '../policy-engine/tool-policy.js';
 import type {
   ConnectorEgressPosture,
   PermissionManifest,
@@ -18,6 +23,8 @@ export interface ConnectorInventoryRow {
   readonly hasIdempotencyStore: boolean;
   readonly dryRun: boolean;
   readonly rateLimit: string | undefined;
+  /** Whether the connector's audit logger has a configured external sink. */
+  readonly hasExternalAuditSink: boolean;
   readonly background: boolean;
   /** Whether the built-in `tenantIsolation()` evaluator is registered. */
   readonly requiresIsolationScope: boolean;
@@ -38,6 +45,7 @@ export function registerConnectorInventory(
     | 'egressEnforcement'
     | 'requiresApproval'
     | 'hasIdempotencyStore'
+    | 'hasExternalAuditSink'
     | 'requiresIsolationScope'
   >,
 ): void {
@@ -85,4 +93,79 @@ export function connectorInventory(
     rows.push(registration.row);
   }
   return Object.freeze(rows);
+}
+
+/** A missing control in a connector's declared or resolved posture. */
+export interface ConnectorPostureFinding {
+  readonly connectorId: string;
+  readonly code:
+    | 'MISSING_IDEMPOTENCY_STORE'
+    | 'MISSING_REQUIRED_APPROVAL'
+    | 'EMPTY_EGRESS'
+    | 'UNGUARDED_EGRESS'
+    | 'MISSING_DRY_RUN'
+    | 'MISSING_RATE_LIMIT'
+    | 'MISSING_AUDIT_SINK';
+}
+
+/** Security failures and advisory warnings in connector inventory order. */
+export interface ConnectorPostureReport {
+  readonly failures: readonly ConnectorPostureFinding[];
+  readonly warnings: readonly ConnectorPostureFinding[];
+}
+
+/**
+ * Check construction-time posture. The empty-egress check also applies to
+ * connectors that use platform bindings. The audit check reports whether an
+ * external sink is configured. Verify durable delivery separately.
+ */
+export function validateConnectorPosture(
+  rows: readonly ConnectorInventoryRow[],
+): ConnectorPostureReport {
+  const failures: ConnectorPostureFinding[] = [];
+  const warnings: ConnectorPostureFinding[] = [];
+  for (const row of rows) {
+    const connectorId = row.id;
+    if (row.sideEffect === 'write' || row.sideEffect === 'destructive') {
+      if (!row.hasIdempotencyStore) {
+        failures.push({ connectorId, code: 'MISSING_IDEMPOTENCY_STORE' });
+      }
+      if (row.declaresApproval && !row.requiresApproval) {
+        failures.push({ connectorId, code: 'MISSING_REQUIRED_APPROVAL' });
+      }
+    }
+    if (row.egress.length === 0) {
+      failures.push({ connectorId, code: 'EMPTY_EGRESS' });
+    }
+    if (row.egressEnforcement !== 'enforced') {
+      failures.push({ connectorId, code: 'UNGUARDED_EGRESS' });
+    }
+    if (!row.dryRun) {
+      warnings.push({ connectorId, code: 'MISSING_DRY_RUN' });
+    }
+    if (row.rateLimit === undefined) {
+      warnings.push({ connectorId, code: 'MISSING_RATE_LIMIT' });
+    }
+    if (!row.hasExternalAuditSink) {
+      warnings.push({ connectorId, code: 'MISSING_AUDIT_SINK' });
+    }
+  }
+  return { failures, warnings };
+}
+
+/** Return rows with an egress declaration outside the organization allowlist. */
+export function connectorPolicyDrift(
+  rows: readonly ConnectorInventoryRow[],
+  { allowedHosts }: { allowedHosts: readonly string[] },
+): readonly ConnectorInventoryRow[] {
+  const allowed = assertEgressHostList(
+    'connectorPolicyDrift: allowedHosts',
+    allowedHosts,
+    (entry) =>
+      `connectorPolicyDrift: allowed host '${entry}' must be a bare hostname or wildcard`,
+  ).map(normalizeDomain);
+
+  return rows.filter((row) =>
+    row.egress.some((host) => !domainAllowed(normalizeDomain(host), allowed)),
+  );
 }

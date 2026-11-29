@@ -93,6 +93,8 @@ export type {
   ConnectorInvocationOptions,
   ConnectorPolicies,
   ConnectorPolicyName,
+  ConnectorPostureFinding,
+  ConnectorPostureReport,
   ConnectorRuntime,
   ConnectorStoreName,
   ConnectorStoreOperation,
@@ -144,6 +146,7 @@ export {
   connectorEgressPosture,
   connectorInventory,
   connectorManifest,
+  connectorPolicyDrift,
   createConnector,
   D1IdempotencyStore,
   D1RateLimitStore,
@@ -159,6 +162,7 @@ export {
   isConnectorDecisionCode,
   migrateLegacyConnectorIdempotency,
   singleTenantConnectorPolicies,
+  validateConnectorPosture,
 } from './connector-sdk/index.js';
 export type {
   BackgroundExecutionOptions,

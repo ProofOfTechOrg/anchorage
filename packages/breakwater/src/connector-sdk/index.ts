@@ -9,6 +9,7 @@ import {
 import type { Tool, ToolExecutionContext } from '@mastra/core/tools';
 import { createTool, isValidationError, noopObserve } from '@mastra/core/tools';
 import {
+  AuditLogger,
   agentAuditDetail,
   malformedAgentAuditContextEvent,
 } from '../audit/index.js';
@@ -1928,11 +1929,15 @@ export function createConnector<TInput = unknown, TOutput = unknown>(
   }
   const connector = tool as Connector<TInput, TOutput>;
 
+  const audit = policies.audit;
   registerConnectorInventory(connector, manifest, {
     id,
     egressEnforcement,
     requiresApproval: needsApproval,
     hasIdempotencyStore: manifest.idempotencyKey === true && Boolean(store),
+    hasExternalAuditSink:
+      isInstanceOf(audit, AuditLogger) &&
+      AuditLogger.prototype.hasExternalSink.call(audit),
     requiresIsolationScope: evaluators.some(isTenantIsolationEvaluator),
   });
   registerConnectorInvocation(connector);
@@ -2191,11 +2196,17 @@ export {
   EgressGuardError,
   egressFetch,
 } from './egress-fetch.js';
-export type { ConnectorInventoryRow } from './inventory.js';
+export type {
+  ConnectorInventoryRow,
+  ConnectorPostureFinding,
+  ConnectorPostureReport,
+} from './inventory.js';
 export {
   connectorEgressPosture,
   connectorInventory,
   connectorManifest,
+  connectorPolicyDrift,
+  validateConnectorPosture,
 } from './inventory.js';
 export type {
   SingleTenantAuditPosture,
