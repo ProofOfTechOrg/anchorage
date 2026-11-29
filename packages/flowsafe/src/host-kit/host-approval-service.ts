@@ -78,10 +78,17 @@ export function approvalStoreFactoryFor(
   }
   let factory = factories.get(key);
   if (!factory) {
-    factory = new D1ApprovalStoreFactory(db, {
-      workflowSnapshotTable: `${prefix}mastra_workflow_snapshot`,
-      humanNotifications,
-    });
+    const batch = db.batch;
+    factory = new D1ApprovalStoreFactory(
+      {
+        prepare: db.prepare.bind(db),
+        batch: typeof batch === 'function' ? batch.bind(db) : undefined,
+      },
+      {
+        workflowSnapshotTable: `${prefix}mastra_workflow_snapshot`,
+        humanNotifications,
+      },
+    );
     factories.set(key, factory);
   }
   return factory;

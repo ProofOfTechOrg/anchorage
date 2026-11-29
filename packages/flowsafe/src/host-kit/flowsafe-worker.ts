@@ -1602,6 +1602,8 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
             },
           ) * dayMs;
     const now = Date.now();
+    // Capture the approval binding before the artifact factory can change it.
+    const approvalPurgeFactory = approvalFactory(env);
     let purged: number | undefined;
     try {
       const advanceCursor = context.advanceRetentionCursor;
@@ -1656,7 +1658,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
       recordFailure('start-reservation-abandoned-purge', error);
     }
     const approvalPurge = await runApprovalRetentionPurge({
-      store: approvalFactory(env).store(),
+      store: approvalPurgeFactory.store(),
       retentionDays: env.APPROVAL_RETENTION_DAYS,
       trigger,
     });

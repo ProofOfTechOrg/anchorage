@@ -922,7 +922,11 @@ export class D1ApprovalStore implements ApprovalStore {
     const purge = this.#db
       .prepare(`DELETE FROM ${TABLE} WHERE id IN (${expiredApprovals})`)
       .bind(...bindings);
-    if (this.#db.batch) {
+    const dbBatch = this.#db.batch;
+    const batch =
+      this.#notificationBatch ??
+      (typeof dbBatch === 'function' ? dbBatch.bind(this.#db) : undefined);
+    if (batch) {
       try {
         const [paired, expired] = preparePurgeExpiredApprovalNotifications(
           this.#db,
@@ -931,7 +935,7 @@ export class D1ApprovalStore implements ApprovalStore {
           cutoffIso,
           limit,
         );
-        const [, result] = await this.#db.batch([paired, purge, expired]);
+        const [, result] = await batch([paired, purge, expired]);
         return d1Changes(result);
       } catch (error) {
         if (
