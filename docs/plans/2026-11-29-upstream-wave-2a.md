@@ -1262,6 +1262,11 @@ replaced by that one change; resolver validation failures answer `500`.
   (id, registered owner, creator role, metadata, scheduled time, timing),
   which the claimed trigger keeps under `metadata.scheduleOrigin`."
 - PR: `feat(flowsafe): one-off schedules and schedule origin at run start`.
+- Carried from CP-S1's risk lane (29 Nov 2026): the triggers route returns raw
+  trigger metadata, so once this checkpoint writes `metadata.scheduleOrigin`
+  it would expose the owner's principal id and creator role that the schedule
+  view hides. Project the origin out of the triggers route (or to the fields
+  the schedule view already shows) and test it.
 
 ### CP-S3: Admission hook before a schedule fire (R2)
 
@@ -1288,6 +1293,14 @@ replaced by that one change; resolver validation failures answer `500`.
   spent. The hook may be called for a fire that is never claimed, so it must
   be side-effect free or idempotent per scheduled fire."
 - PR: `feat(flowsafe): admit or refuse a schedule fire before its claim`.
+- Carried from CP-S1's risk lane (29 Nov 2026): the trigger TTL purge is
+  opt-in and off by default, so it does not bound the skipped triggers an
+  admission-hook outage writes (one per one-off per pass, never deleted). Bound
+  them in this checkpoint: one `skipped` trigger per schedule per scheduled
+  occurrence for `admission-unavailable` (later passes update its count and
+  time instead of inserting), with a test over repeated unavailable passes.
+  The overlap check (CP-S4) must also not treat a published trigger the TTL
+  purge deleted as a finished run: CP-S4 reads run state, not trigger presence.
 
 ### CP-S4: Overlap policy (R2)
 
