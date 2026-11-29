@@ -36,13 +36,16 @@ export const AGENT_DECISION_MESSAGES = Object.freeze({
   AUTHZ_PERMISSION_DENIED: 'the caller is not authorized for this agent',
   AUTHZ_EVALUATOR_FAILED: 'the caller authorization could not be evaluated',
   POLICY_CONTENT_DENIED: 'a content policy denied the request',
-  POLICY_CLASSIFIER_FAILED_CLOSED: 'a content classifier could not be evaluated',
+  POLICY_CLASSIFIER_FAILED_CLOSED:
+    'a content classifier could not be evaluated',
   POLICY_EVALUATION_FAILED: 'a content policy could not be evaluated',
   POLICY_OUTPUT_UNCOVERED: 'no structured value reached the content policy',
 } satisfies Record<AgentDecisionCode, string>);
 
 /** Whether a value names an own member of the agent decision catalogue. */
-export function isAgentDecisionCode(value: unknown): value is AgentDecisionCode {
+export function isAgentDecisionCode(
+  value: unknown,
+): value is AgentDecisionCode {
   return typeof value === 'string' && Object.hasOwn(AGENT_DECISIONS, value);
 }
 
