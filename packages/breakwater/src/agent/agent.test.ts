@@ -229,6 +229,56 @@ describe('createGuardedAgent direct execution', () => {
   });
 
   it.each([
+    'generate',
+    'stream',
+  ] as const)('evaluates authorization once per %s call', async (method) => {
+    const authorize = vi.fn(() => true);
+    const modelCall = vi.fn();
+    const agent = guarded({
+      authorize,
+      model: testModel('authorized', modelCall),
+      requestContextSchema: z.strictObject({
+        [ACTOR_CONTEXT_KEY]: z.object({ id: z.string(), role: z.string() }),
+      }),
+    });
+    const requestContext = new RequestContext();
+    requestContext.set(ACTOR_CONTEXT_KEY, { id: 'actor-1', role: 'operator' });
+
+    const result = await agent[method]('hello', { requestContext });
+    expect(await result.text).toBe('authorized');
+    expect(authorize).toHaveBeenCalledOnce();
+
+    authorize.mockReturnValue(false);
+    await expect(agent[method]('hello', { requestContext })).rejects.toThrow(
+      /^GuardedAgent authorization denied: AUTHZ_PERMISSION_DENIED:/,
+    );
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(modelCall).toHaveBeenCalledOnce();
+  });
+
+  it('denies a Promise-returning authorization evaluator before model execution', async () => {
+    const audit = new AuditLogger();
+    const modelCall = vi.fn();
+    const agent = guarded({
+      audit,
+      authorize: (async () => {
+        throw new Error('private evaluator error');
+      }) as never,
+      model: testModel('unreachable', modelCall),
+    });
+
+    await expect(
+      agent.generate('hello', { requestContext: actorContext() }),
+    ).rejects.toThrow(
+      /^GuardedAgent authorization denied: AUTHZ_EVALUATOR_FAILED:/,
+    );
+    expect(audit.events()).toMatchObject([
+      { decision: 'error', decisionCode: 'AUTHZ_EVALUATOR_FAILED' },
+    ]);
+    expect(modelCall).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['missing', undefined],
     ['malformed', 42],
     ['whitespace id', { id: '   ', role: 'operator' }],
@@ -2199,6 +2249,7 @@ describe('guarded construction and processor validation', () => {
     const config: Record<keyof GuardedAgentConfig<'writer'>, unknown> = {
       allowedRoles: ['operator'],
       allowedPrincipalKinds: ['human'],
+      authorize: () => true,
       allowedInputAssetOrigins: [],
       policies: [],
       audit: new AuditLogger(),
@@ -2243,6 +2294,7 @@ describe('guarded construction and processor validation', () => {
 const GUARDED_CONFIG_FIELDS = [
   'allowedRoles',
   'allowedPrincipalKinds',
+  'authorize',
   'allowedInputAssetOrigins',
   'policies',
   'audit',

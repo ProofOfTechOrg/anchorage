@@ -5380,6 +5380,23 @@ describe('audit attribution', () => {
     ]);
   });
 
+  it('preserves leading whitespace in the audit actor id for a direct call', async () => {
+    const audit = new AuditLogger();
+    const { tool } = makeConnector({ policies: { audit } });
+    const context = makeContext({
+      actor: { id: ' actor-1', role: 'operator' },
+    });
+
+    await expect(run(tool, input, context)).resolves.toEqual({ ok: true });
+    expect(audit.events()).toMatchObject([
+      {
+        action: 'connector.execute',
+        decision: 'allowed',
+        actor: { id: ' actor-1', role: 'operator' },
+      },
+    ]);
+  });
+
   it('records execute crashes as errors and rethrows', async () => {
     // #given
     const audit = new AuditLogger();

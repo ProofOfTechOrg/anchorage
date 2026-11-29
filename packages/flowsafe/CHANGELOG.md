@@ -1,5 +1,20 @@
 # @proofoftech/flowsafe
 
+## 0.33.0
+
+### Minor Changes
+
+- 01b7ecc: The run-deadline sweep also enforces deadlines on runs whose stored snapshot SQLite cannot parse (rows stored before 0.26.0). Each pass scans up to 10 legacy rows. Runs already past their deadline time out as the maintenance passes reach them after upgrade. Before upgrading, count them with `countUnreadableExpiredRunDeadlines()`.
+
+  After upgrading, the maintenance status route reports the first page in `unreadableExpiredRunDeadlines`. It caches the lookup for 30 seconds and reports count failures in the same field while still returning maintenance health. The sweep skips non-JSON snapshots. Older versions ignore the new cursor key on rollback.
+
+### Patch Changes
+
+- 79acfa4: Approval reconciliation treats a stored approval with a later suspension time as current even when the resume count is equal, and withdraws an approval it filed from a status read that the run has already moved past.
+- 9160aae: Admin JSON responses of the Flowsafe Worker and its maintenance object send `cache-control: no-store`. A maintenance duty whose error renders as an empty string records `unknown error`, so health readers no longer reject the record. `assertNoClientMemoryIds` walks wide arrays and objects without spreading them as call arguments, so a large body answers 400 or passes instead of a 500.
+- 3800481: The schedule tick refuses unknown stored target kinds with `unknown-target-kind`, regardless of the host's policy. The built-in schedule target policy also refuses unknown kinds with status 400 and reason `unknown-target-kind`. Both values are now part of `ScheduleTargetDecision`.
+- 98f3053: Agent routes answer `404 run not found` when a run is addressed under a thread or agent it does not belong to, instead of a retryable `503 RUN_STATE_UNREADABLE`.
+
 ## 0.32.0
 
 ### Minor Changes

@@ -47,8 +47,12 @@ import {
   recordProcessorAdditions,
   snapshotPromptMessages,
 } from '../processor-additions.js';
-import { authorizeActor } from '../rbac/authorize.js';
 import {
+  type ActorAuthorizationEvaluator,
+  authorizeActor,
+} from '../rbac/authorize.js';
+import {
+  ACTOR_CONTEXT_KEY,
   actorFromRequestContext,
   RBACMiddleware,
   type Role,
@@ -402,6 +406,12 @@ export type GuardedAgentConfig<
    */
   allowedPrincipalKinds?: readonly PrincipalKind[];
   /**
+   * Optional synchronous authorization after the principal kind and role checks.
+   * Each direct `generate` or `stream` call uses a shallow copy of the
+   * caller's request context. Writes to context entries affect only that copy.
+   */
+  authorize?: ActorAuthorizationEvaluator;
+  /**
    * Origins user file and image parts may name as network URLs, regardless of
    * who fetches them. Absent or empty refuses all network URLs; data: URLs
    * are inline data. Network URLs in the client tool outputs the call supplies
@@ -433,6 +443,7 @@ export type GuardedAgentConfig<
 const GUARDED_AGENT_CONFIG_KEYS = {
   allowedRoles: true,
   allowedPrincipalKinds: true,
+  authorize: true,
   allowedInputAssetOrigins: true,
   policies: true,
   audit: true,
@@ -1198,6 +1209,8 @@ function directAuthorizationError(reason: string): never {
   throw new Error(`GuardedAgent authorization denied: ${reason}`);
 }
 
+const ACTOR_AUTHORIZATION_CONTEXT_KEY = Symbol('breakwater.actorAuthorization');
+
 class GuardedAgent<
   TAgentId extends string,
   TTools extends ToolsInput,
@@ -1213,6 +1226,7 @@ class GuardedAgent<
   readonly #guardedInput: readonly InputProcessor[];
   readonly #guardedOutput: readonly OutputProcessorOrWorkflow[];
   readonly #rbac: RBACMiddleware;
+  readonly #authorize?: ActorAuthorizationEvaluator;
   readonly #toolChoice: GuardedToolChoice;
   readonly #memoryError: InputProcessor;
   readonly #clientToolOutcomeRecorder: InputProcessor;
@@ -1330,6 +1344,7 @@ class GuardedAgent<
     const {
       allowedRoles: _allowedRoles,
       allowedPrincipalKinds: _allowedPrincipalKinds,
+      authorize,
       allowedInputAssetOrigins: _allowedInputAssetOrigins,
       policies: _policies,
       audit,
@@ -1354,6 +1369,7 @@ class GuardedAgent<
     const rbac = new RBACMiddleware({
       allowedRoles,
       allowedPrincipalKinds,
+      authorize,
       audit,
       resource: `agent:${options.id}`,
     });
@@ -1420,6 +1436,7 @@ class GuardedAgent<
       assetCheck,
     );
     this.#rbac = rbac;
+    this.#authorize = authorize;
     this.#toolChoice = toolChoice;
     this.#guardedInput = Object.freeze([
       ...applicationInputProcessors,
@@ -1506,32 +1523,35 @@ class GuardedAgent<
     const bounds = this.#structuredOutput;
     const options = guardedCallOptions(rawOptions, bounds !== undefined);
     assertNoGuardedSystemMessages(messages);
-    const actor = this.#preauthorize(options.requestContext);
     if (bounds && options.structuredOutput) {
+      const { actor, requestContext } = this.#preauthorize(
+        options.requestContext,
+      );
       const validation = await this.requestContextSchema?.[
         '~standard'
-      ].validate(options.requestContext.all);
+      ].validate(requestContext.all);
       if (validation?.issues) {
         throw new TypeError('GuardedAgent: request context validation failed');
       }
-      await this.requireAgentExecutionFGA(options);
+      const structuredOptions = { ...options, requestContext };
+      await this.requireAgentExecutionFGA(structuredOptions);
       const result = await generateGuardedObject({
         messages,
-        options,
+        options: structuredOptions,
         schema: options.structuredOutput.schema,
         bounds,
         actor,
         agent: this,
-        resolveModel: () =>
-          this.#resolveStructuredModel(options.requestContext),
+        resolveModel: () => this.#resolveStructuredModel(requestContext),
         policy: this.#policy,
         audit: this.#audit,
       });
       return result as unknown as FullOutput<unknown>;
     }
+    const execution = this.#executionOptions(options);
     this.#assertUnstructuredCallAllowed();
-    await this.#assertResolvedMemoryTitleDisabled(options.requestContext);
-    return super.generate(messages, this.#executionOptions(options));
+    await this.#assertResolvedMemoryTitleDisabled(execution.requestContext);
+    return super.generate(messages, execution);
   }
 
   async #resolveStructuredModel(requestContext: RequestContext) {
@@ -1575,10 +1595,10 @@ class GuardedAgent<
   ): Promise<MastraModelOutput<any>> {
     const options = guardedCallOptions(rawOptions);
     assertNoGuardedSystemMessages(messages);
-    this.#preauthorize(options.requestContext);
+    const execution = this.#executionOptions(options);
     this.#assertUnstructuredCallAllowed();
-    await this.#assertResolvedMemoryTitleDisabled(options.requestContext);
-    return super.stream(messages, this.#executionOptions(options));
+    await this.#assertResolvedMemoryTitleDisabled(execution.requestContext);
+    return super.stream(messages, execution);
   }
 
   override async listInputProcessors(
@@ -1641,25 +1661,54 @@ class GuardedAgent<
     }
   }
 
-  #preauthorize(requestContext: RequestContext) {
-    return authorizeActor({
+  #preauthorize(callerContext: RequestContext) {
+    const requestContext = this.#authorize
+      ? new RequestContext(callerContext.entries())
+      : callerContext;
+    const actor = authorizeActor({
       allowedRoles: this.allowedRoles,
-      // Direct calls bypass the processor chain entirely, so this gate must
-      // carry the same kind allowlist or it is a hole around the middleware.
       allowedPrincipalKinds: this.allowedPrincipalKinds,
       audit: this.#audit,
       resource: `agent:${this.id}`,
       requestContext,
       resolveActor: () => actorFromRequestContext(requestContext),
+      authorize: this.#authorize,
       deny: directAuthorizationError,
     });
+    if (this.#authorize !== undefined) {
+      requestContext.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
+    }
+    return { actor, requestContext };
   }
 
   #executionOptions(
     options: GuardedAgentCallOptions,
-  ): AgentExecutionOptionsBase<unknown> & { structuredOutput?: never } {
+  ): AgentExecutionOptionsBase<unknown> & {
+    requestContext: RequestContext;
+    structuredOutput?: never;
+  } {
+    const { requestContext } = this.#preauthorize(options.requestContext);
+    const inputProcessors = [...this.#guardedInput];
+    if (this.#authorize !== undefined) {
+      // A private context property keeps the decision out of request-context schemas.
+      const decision = Symbol();
+      Object.defineProperty(requestContext, ACTOR_AUTHORIZATION_CONTEXT_KEY, {
+        value: decision,
+      });
+      inputProcessors.unshift({
+        id: this.#rbac.id,
+        processInput: (args) =>
+          args.requestContext &&
+          Object.getOwnPropertyDescriptor(
+            args.requestContext,
+            ACTOR_AUTHORIZATION_CONTEXT_KEY,
+          )?.value === decision
+            ? args.messages
+            : this.#rbac.processInput(args),
+      });
+    }
     return {
-      requestContext: options.requestContext,
+      requestContext,
       ...(options.runId !== undefined ? { runId: options.runId } : {}),
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.abortSignal !== undefined
@@ -1671,7 +1720,7 @@ class GuardedAgent<
       // A step's server tools start after its stream policies judge the later
       // chunks in that step.
       eagerToolExecution: false,
-      inputProcessors: [...this.#guardedInput],
+      inputProcessors,
       outputProcessors: [...this.#guardedOutput],
     };
   }
