@@ -236,6 +236,29 @@ export class ChildRunLedger {
     ]);
   }
 
+  listUnresolved(
+    parent: ChildRunParentAddress,
+  ): Promise<ChildRunLedgerEntry[]> {
+    return this.#select(`${PARENT_MATCH} AND ${UNRESOLVED_CHILD_RUNS_SQL}`, [
+      parent.parentWorkflowId,
+      parent.parentRunId,
+    ]);
+  }
+
+  async requestCancellation(
+    parent: ChildRunParentAddress,
+    now = Date.now(),
+  ): Promise<ChildRunLedgerEntry[]> {
+    const { results } = await this.#db
+      .prepare(
+        `UPDATE ${CHILD_RUNS_TABLE} SET cancel_requested_at = COALESCE(cancel_requested_at, ?)
+         WHERE ${PARENT_MATCH} AND ${UNRESOLVED_CHILD_RUNS_SQL} RETURNING *`,
+      )
+      .bind(now, parent.parentWorkflowId, parent.parentRunId)
+      .all<ChildRunLedgerRow>();
+    return results.map(entryFromRow);
+  }
+
   listTerminal(
     parent: ChildRunParentAddress,
     keys: readonly string[],
@@ -255,7 +278,9 @@ export class ChildRunLedger {
       )
       .bind(parent.parentWorkflowId, parent.parentRunId)
       .all<{ count: number }>();
-    return results[0].count;
+    const result = results[0];
+    if (!result) throw new Error('child run count is missing');
+    return result.count;
   }
 
   async #select(
@@ -302,6 +327,16 @@ export class ChildRunLedger {
       "state = 'indeterminate', updated_at = ?",
       [now],
       "state IN ('starting', 'started')",
+    );
+  }
+
+  refuseCancelledStart(childRunId: string, now = Date.now()): Promise<boolean> {
+    return this.#update(
+      childRunId,
+      "state = 'refused', outcome = json_object('refusalCode', 'HOST_REFUSED'), updated_at = ?",
+      [now],
+      `(state = 'starting' OR (state = 'indeterminate' AND json_extract(outcome, '$.dispatchDigest') IS NOT NULL))
+       AND cancel_requested_at IS NOT NULL`,
     );
   }
 

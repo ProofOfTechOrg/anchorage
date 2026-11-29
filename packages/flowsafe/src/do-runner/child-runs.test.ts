@@ -66,6 +66,7 @@ const START_REQUEST = {
 } satisfies ChildRunStartRequest;
 
 type StepBody = (args: {
+  abortSignal: AbortSignal;
   inputData: Record<string, unknown>;
   resumeData: Record<string, unknown> | undefined;
   suspend(payload?: Record<string, unknown>): Promise<InnerOutput>;
@@ -81,6 +82,10 @@ function fixture(options: {
   requestContextForRun?: RequestContextProvider;
   forwardChildStart?: (request: Request) => Promise<void> | void;
   forwardChildNotice?: () => Response | undefined;
+  forwardChildCascade?: (
+    runId: string,
+    forward: () => Promise<Response>,
+  ) => Promise<Response>;
 }) {
   const db = deploymentIdentityDatabase();
   const owners = new D1ResourceOwnershipStore(db);
@@ -131,8 +136,15 @@ function fixture(options: {
               outputSchema: output,
               suspendSchema: z.record(z.string(), z.unknown()),
               resumeSchema: z.record(z.string(), z.unknown()),
-              execute: ({ inputData, suspend, resumeData, requestContext }) =>
+              execute: ({
+                abortSignal,
+                inputData,
+                suspend,
+                resumeData,
+                requestContext,
+              }) =>
                 body({
+                  abortSignal,
                   inputData,
                   suspend: async (payload = { reason: 'review' }) =>
                     suspend(payload),
@@ -177,6 +189,11 @@ function fixture(options: {
           const reply = options.forwardChildNotice?.();
           if (reply) return reply;
         }
+        if (path.endsWith('/cascade-terminate') && options.forwardChildCascade)
+          return options.forwardChildCascade(
+            name.slice(name.indexOf(':') + 1),
+            () => runnerFor(name).fetch(request),
+          );
         return runnerFor(name).fetch(request);
       },
     }),
@@ -791,6 +808,315 @@ describe('child workflow starts', () => {
     ).resolves.toMatchObject({
       runRequester: HUMAN_REQUESTER,
     });
+  });
+});
+
+describe('child run cascades', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('cascades a matched parent deadline through descendants with clamped deadlines', async () => {
+    const h = fixture({
+      parent: async ({ suspend }) => {
+        await childRuns().start({
+          ...START_REQUEST,
+          inputData: { remaining: 1 },
+          deadlineMs: 10_000,
+        });
+        return suspend();
+      },
+      child: async ({ inputData, suspend }) => {
+        if (inputData.remaining === 1)
+          await childRuns().start({
+            ...START_REQUEST,
+            inputData: { remaining: 0 },
+          });
+        return suspend();
+      },
+    });
+    const deadlineAt = Date.now() + 1_000;
+    await h.startParent({ deadlineMs: 1_000 });
+    const child = await childId(h, 'work');
+    const [grandchild] = await h.ledger.list({
+      parentWorkflowId: 'child',
+      parentRunId: child,
+    });
+    if (!grandchild) throw new Error('missing grandchild');
+    for (const runId of [child, grandchild.childRunId]) {
+      await expect(h.topology.status('child', runId)).resolves.toMatchObject({
+        status: 'suspended',
+        deadlineAt,
+      });
+    }
+    const root = await h.db
+      .prepare(
+        'SELECT json_extract(snapshot, ?) AS revision FROM mastra_workflow_snapshot WHERE workflow_name = ? AND run_id = ?',
+      )
+      .bind(
+        `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}".revision`,
+        'parent',
+        ROOT_RUN_ID,
+      )
+      .first<{ revision: number }>();
+    if (!root) throw new Error('missing parent lifecycle');
+    const sweep = {
+      kind: 'system',
+      id: 'deadline-sweep',
+      purpose: 'expire due runs',
+    } as const;
+    vi.setSystemTime(deadlineAt);
+    await expect(
+      h.topology.timeOut(
+        'parent',
+        ROOT_RUN_ID,
+        {
+          expectedRevision: root.revision + 1,
+          expectedDeadlineAt: deadlineAt,
+        },
+        sweep,
+      ),
+    ).resolves.toMatchObject({ status: 'suspended' });
+    await expect(h.topology.status('child', child)).resolves.toMatchObject({
+      status: 'suspended',
+    });
+    await expect(
+      h.topology.timeOut(
+        'parent',
+        ROOT_RUN_ID,
+        {
+          expectedRevision: root.revision,
+          expectedDeadlineAt: deadlineAt,
+        },
+        sweep,
+      ),
+    ).resolves.toMatchObject({ status: 'timed_out' });
+    for (const runId of [child, grandchild.childRunId]) {
+      await expect(h.topology.status('child', runId)).resolves.toMatchObject({
+        status: 'timed_out',
+        errorEnvelope: { code: 'TIMED_OUT' },
+      });
+      await expect(h.ledger.getByRunId(runId)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'timed_out',
+      });
+    }
+  });
+
+  it('bounds a hanging child call while its sibling settles, then retries after eviction', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(
+          () => controller.abort(new DOMException('Timed out', 'TimeoutError')),
+          ms,
+        );
+        return controller.signal;
+      });
+    const hanging = deferred<void>();
+    const siblingSettled = deferred<void>();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let hangingId = '';
+    let attempts = 0;
+    const h = fixture({
+      parent: joiningParent(['hang', 'sibling'], 'all'),
+      child: suspendedChild,
+      forwardChildCascade: async (runId, forward) => {
+        if (runId === hangingId) {
+          attempts += 1;
+          if (attempts === 1) {
+            hanging.resolve();
+            return new Promise<Response>(() => {});
+          }
+        }
+        const response = await forward();
+        if (runId !== hangingId) siblingSettled.resolve();
+        return response;
+      },
+    });
+    try {
+      await h.startParent();
+      await h.flushQueued();
+      hangingId = await childId(h, 'hang');
+      const siblingId = await childId(h, 'sibling');
+      const finished = vi.fn();
+      const termination = h.topology
+        .terminate('parent', ROOT_RUN_ID, OWNER)
+        .then((summary) => {
+          finished(summary.status);
+          return summary;
+        });
+      await hanging.promise;
+      await siblingSettled.promise;
+      await expect(h.ledger.getByRunId(siblingId)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'cancelled',
+      });
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(finished).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(termination).resolves.toMatchObject({ status: 'cancelled' });
+      await expect(h.ledger.getByRunId(hangingId)).resolves.toMatchObject({
+        state: 'indeterminate',
+      });
+      h.evictParent();
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+      expect(attempts).toBe(2);
+      await expect(h.ledger.getByRunId(hangingId)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'cancelled',
+      });
+    } finally {
+      timeout.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it('cancels a running child when its parent succeeds', async () => {
+    const parentWaiting = deferred<void>();
+    const finishParent = deferred<void>();
+    const childRunning = deferred<void>();
+    const h = fixture({
+      parent: async () => {
+        await childRuns().start(START_REQUEST);
+        parentWaiting.resolve();
+        await finishParent.promise;
+        return { complete: true };
+      },
+      child: async ({ abortSignal, resumeData, suspend }) => {
+        if (!resumeData) return suspend();
+        childRunning.resolve();
+        if (!abortSignal.aborted)
+          await new Promise<void>((resolve) =>
+            abortSignal.addEventListener('abort', () => resolve(), {
+              once: true,
+            }),
+          );
+        return {};
+      },
+    });
+    const parent = h.startParent();
+    await parentWaiting.promise;
+    const child = finishChild(h, 'work');
+    const settledChild = Promise.allSettled([child]);
+    await childRunning.promise;
+    finishParent.resolve();
+    await expect(parent).resolves.toMatchObject({
+      status: 'success',
+      result: { complete: true },
+    });
+    await settledChild;
+    await expect(
+      h.topology.status('child', await childId(h, 'work')),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+  });
+
+  it('refuses an in-transit child start before the parent commits termination', async () => {
+    const dispatched = deferred<void>();
+    const deliver = deferred<void>();
+    const h = fixture({
+      parent: async () => {
+        await childRuns().start(START_REQUEST);
+        return {};
+      },
+      forwardChildStart: async () => {
+        dispatched.resolve();
+        await deliver.promise;
+      },
+    });
+    const started = Promise.allSettled([h.startParent()]);
+    await dispatched.promise;
+    try {
+      await expect(
+        h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+      ).resolves.toMatchObject({
+        status: 'cancelled',
+      });
+      await expectRefused(h, 'work', 'HOST_REFUSED');
+    } finally {
+      deliver.resolve();
+    }
+    await started;
+  });
+
+  it('cancels a child when an alarm settles an interrupted parent', async () => {
+    const waiting = deferred<void>();
+    const release = deferred<void>();
+    const h = fixture({
+      parent: async () => {
+        await childRuns().start(START_REQUEST);
+        waiting.resolve();
+        await release.promise;
+        return {};
+      },
+      child: suspendedChild,
+    });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const started = Promise.allSettled([h.startParent()]);
+    try {
+      await waiting.promise;
+      h.evictParent();
+      vi.setSystemTime(Date.now() + 360_000);
+      await h.wake('parent', ROOT_RUN_ID);
+      await expect(
+        h.topology.status('parent', ROOT_RUN_ID),
+      ).resolves.toMatchObject({
+        status: 'failed',
+        errorEnvelope: { code: 'INTERRUPTED' },
+      });
+      await expect(
+        h.ledger.getByRunId(await childId(h, 'work')),
+      ).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'cancelled',
+      });
+    } finally {
+      release.resolve();
+      await started;
+      log.mockRestore();
+    }
+  });
+
+  it('abandons cascade retries 24 hours after a child becomes indeterminate', async () => {
+    const forwardChildCascade = vi.fn(
+      async () => new Response(null, { status: 503 }),
+    );
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const h = fixture({
+        parent: joiningParent(['work'], 'all'),
+        child: suspendedChild,
+        forwardChildCascade,
+      });
+      await h.startParent();
+      await h.flushQueued();
+      await h.topology.terminate('parent', ROOT_RUN_ID, OWNER);
+      const runId = await childId(h, 'work');
+      const first = await h.ledger.getByRunId(runId);
+      if (!first) throw new Error('missing child row');
+      expect(first.state).toBe('indeterminate');
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+      expect(forwardChildCascade).toHaveBeenCalledTimes(2);
+      vi.setSystemTime(first.updatedAt + 86_400_000);
+      await h.wake('parent', ROOT_RUN_ID);
+      expect(forwardChildCascade).toHaveBeenCalledTimes(2);
+      expect(await h.alarmAt('parent', ROOT_RUN_ID)).toBeNull();
+      await expect(h.ledger.getByRunId(runId)).resolves.toMatchObject({
+        state: 'indeterminate',
+        updatedAt: first.updatedAt,
+      });
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('child-run-retry-abandoned'),
+      );
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 

@@ -53,6 +53,8 @@ import {
 } from '../host-kit/do-run-topology.js';
 import { createRunRouter } from '../host-kit/run-router.js';
 import type { DurableKeyValueStorage } from './cf-types.js';
+import { ChildRunLedger } from './child-run-ledger.js';
+import { childRuns } from './child-runs.js';
 import {
   createD1Storage,
   purgeExpiredWorkflowRuns,
@@ -924,6 +926,215 @@ const OWNER_PRINCIPAL: ExecutionPrincipal = {
   id: 'owner-1',
   role: 'operator',
 };
+
+describe('DurableObjectRunner termination of descendants', () => {
+  const workflowId = 'cascade-tree';
+  const rootRunId = 'root';
+  const root = { parentWorkflowId: workflowId, parentRunId: rootRunId };
+
+  function treeFixture(
+    options: {
+      beforeCascade?: (runId: string) => Promise<void>;
+      afterCascade?: (runId: string) => Promise<void>;
+      holdChild?: (signal: AbortSignal) => Promise<void>;
+    } = {},
+  ) {
+    const db = deploymentIdentityDatabase();
+    const ledger = new ChildRunLedger(db);
+    const owners = new D1ResourceOwnershipStore(db);
+    const env = {
+      DB: db,
+      DEPLOYMENT_TENANT: 'acme',
+      DEPLOYMENT_IDENTITY_SECRET: TEST_DEPLOYMENT_IDENTITY_SECRET,
+    };
+    class TreeRunner extends DurableObjectRunner<typeof env> {
+      protected runOwnership() {
+        return owners;
+      }
+
+      protected runLifecycle(): DurableObjectRunLifecycleHooks {
+        return {
+          childRunTopology: topology,
+          abandonApprovals: async () => undefined,
+        };
+      }
+
+      protected build(runnerEnv: typeof env) {
+        const { runtime, createWorkflow, createStep } = init(runnerEnv);
+        const inputSchema = z.object({
+          remaining: z.number(),
+          root: z.boolean(),
+        });
+        const outputSchema = z.object({ completed: z.boolean() });
+        createWorkflow({ id: workflowId, inputSchema, outputSchema })
+          .then(
+            createStep({
+              id: 'descend',
+              inputSchema,
+              outputSchema,
+              suspendSchema: z.object({ reason: z.string() }),
+              resumeSchema: z.object({ complete: z.boolean() }),
+              execute: async ({
+                inputData,
+                suspend,
+                resumeData,
+                abortSignal,
+              }) => {
+                if (resumeData?.complete) return { completed: true };
+                if (inputData.remaining > 0)
+                  await childRuns().start({
+                    key: 'descendant',
+                    workflowId,
+                    inputData: {
+                      remaining: inputData.remaining - 1,
+                      root: false,
+                    },
+                  });
+                if (!inputData.root && options.holdChild)
+                  await options.holdChild(abortSignal);
+                return suspend({ reason: 'review' });
+              },
+            }),
+          )
+          .commit();
+        return runtime;
+      }
+    }
+    const objects = new Map<string, TreeRunner>();
+    const topology = createDoRunTopology<string>(
+      {
+        idFromName: (name) => name,
+        get: (name) => ({
+          fetch: async (url, initRequest) => {
+            let runner = objects.get(name);
+            if (!runner) {
+              runner = new TreeRunner(
+                {
+                  id: { name },
+                  storage: durableKeyValueStorageFixture().storage,
+                },
+                env,
+              );
+              objects.set(name, runner);
+            }
+            const request = new Request(url, initRequest);
+            if (!new URL(url).pathname.endsWith('/cascade-terminate'))
+              return runner.fetch(request);
+            const runId = name.slice(workflowId.length + 1);
+            await options.beforeCascade?.(runId);
+            const response = await runner.fetch(request);
+            await options.afterCascade?.(runId);
+            return response;
+          },
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    return {
+      ledger,
+      topology,
+      childOf: async (parentRunId: string) => {
+        const child = await ledger.get({
+          ...root,
+          parentRunId,
+          childKey: 'descendant',
+        });
+        if (!child) throw new Error('missing child run');
+        return child.childRunId;
+      },
+      start: (remaining: number) =>
+        topology.start({
+          workflowId,
+          runId: rootRunId,
+          principal: OWNER_PRINCIPAL,
+          inputData: { remaining, root: true },
+        }),
+      terminate: () =>
+        topology.terminate(workflowId, rootRunId, OWNER_PRINCIPAL),
+    };
+  }
+
+  it('persists three levels of descendant cancellations before the root terminal state', async () => {
+    const order: string[] = [];
+    const parentStatuses: (RunSummary['status'] | undefined)[] = [];
+    const tree = treeFixture({
+      afterCascade: async (childRunId) => {
+        order.push(childRunId);
+        parentStatuses.push(
+          (await tree.topology.status(workflowId, rootRunId))?.status,
+        );
+        await expect(tree.ledger.getByRunId(childRunId)).resolves.toMatchObject(
+          {
+            state: 'terminal',
+            terminalStatus: 'cancelled',
+          },
+        );
+      },
+    });
+    await tree.start(3);
+    const child = await tree.childOf(rootRunId);
+    const grandchild = await tree.childOf(child);
+    const greatGrandchild = await tree.childOf(grandchild);
+    await expect(tree.terminate()).resolves.toMatchObject({
+      status: 'cancelled',
+    });
+    expect(order).toEqual([greatGrandchild, grandchild, child]);
+    expect(parentStatuses).toEqual(['suspended', 'suspended', 'suspended']);
+  });
+
+  it('preserves a child completion racing the parent cascade', async () => {
+    const tree = treeFixture({
+      beforeCascade: async (runId) => {
+        await tree.topology.resume(
+          workflowId,
+          runId,
+          { resumeData: { complete: true } },
+          OWNER_PRINCIPAL.id,
+          OWNER_PRINCIPAL.kind,
+        );
+      },
+    });
+    await tree.start(1);
+    const child = await tree.childOf(rootRunId);
+    await expect(tree.terminate()).resolves.toMatchObject({
+      status: 'cancelled',
+    });
+    await expect(
+      tree.topology.status(workflowId, child),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { completed: true },
+    });
+    await expect(tree.ledger.getByRunId(child)).resolves.toMatchObject({
+      state: 'terminal',
+      terminalStatus: 'success',
+      outcome: { status: 'success' },
+    });
+  });
+
+  it('cuts a parent waiting for its child to return from the first leg', async () => {
+    const entered = deferredSignal();
+    const tree = treeFixture({
+      holdChild: async (signal) => {
+        entered.resolve();
+        if (!signal.aborted)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+      },
+    });
+    const started = Promise.allSettled([tree.start(1)]);
+    await entered.promise;
+    await expect(tree.terminate()).resolves.toMatchObject({
+      status: 'cancelled',
+    });
+    await started;
+    const child = await tree.childOf(rootRunId);
+    await expect(
+      tree.topology.status(workflowId, child),
+    ).resolves.toMatchObject({ status: 'cancelled' });
+  });
+});
 
 function post(
   path: string,

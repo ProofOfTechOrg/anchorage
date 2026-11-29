@@ -167,7 +167,7 @@ export function createDoRunTopology<Id>(
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology &
   ChildRunTopology &
-  Required<Pick<ChildRunTopology, 'notifyChildSettled'>> &
+  Required<Pick<ChildRunTopology, 'cascadeTerminate' | 'notifyChildSettled'>> &
   Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
     questions: Required<NonNullable<RunRouterOptions['questions']>>;
     authoritativeStatus(
@@ -437,6 +437,23 @@ export function createDoRunTopology<Id>(
         throw error;
       }
       return doSummary(response);
+    },
+    cascadeTerminate: async (workflowId, runId, parent, signal) => {
+      if (!isPathSafeId(workflowId) || !isPathSafeId(runId))
+        throw new RunRouteError(400, 'invalid child run identity');
+      const response = await stub(workflowId, runId).fetch(
+        `http://do/runs/${workflowId}/${runId}/cascade-terminate`,
+        {
+          method: 'POST',
+          headers: deploymentIdentityHeaders(deploymentIdentitySecret, {
+            'content-type': 'application/json',
+          }),
+          body: JSON.stringify(parent),
+          signal,
+        },
+      );
+      if (!response.ok)
+        throw await objectAnswerError('run-object', response, 'child run');
     },
     notifyChildSettled: async (workflowId, runId, signal) => {
       if (!isPathSafeId(workflowId) || !isPathSafeId(runId))

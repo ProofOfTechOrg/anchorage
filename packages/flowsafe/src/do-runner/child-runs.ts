@@ -4,7 +4,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { DoStatusError } from './do-status-error.js';
 import { assertNoReservedExecutionContext } from './execution-context.js';
 import { isPathSafeId } from './path-safe-id.js';
-import type { RunTerminalErrorEnvelope } from './run-lifecycle.js';
+import type {
+  RunTerminalErrorEnvelope,
+  RunTerminalStatus,
+} from './run-lifecycle.js';
 import {
   assertRunInputDepth,
   currentWorkflowLeg,
@@ -47,6 +50,16 @@ export interface ChildRunStartDispatch {
 export interface ChildRunTopology {
   startChild(input: ChildRunStartDispatch): Promise<RunSummary>;
   status(workflowId: string, runId: string): Promise<RunSummary | undefined>;
+  cascadeTerminate?(
+    workflowId: string,
+    runId: string,
+    parent: {
+      parentWorkflowId: string;
+      parentRunId: string;
+      status: RunTerminalStatus;
+    },
+    signal: AbortSignal,
+  ): Promise<void>;
   notifyChildSettled?(
     workflowId: string,
     runId: string,

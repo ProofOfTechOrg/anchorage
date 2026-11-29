@@ -1653,6 +1653,7 @@ type ActiveRun = {
 const activeWorkflowLeg = new AsyncLocalStorage<{
   workflowId: string;
   runId: string;
+  signal?: AbortSignal;
   isActive(): boolean;
 }>();
 
@@ -1665,6 +1666,7 @@ type TerminalTransitionOptions = {
   cas?: RunLifecycleCas;
   replayPrincipals?: readonly RunLifecyclePrincipal[];
   replayingPrincipal?: RunLifecyclePrincipal;
+  beforeCommit?: (status: RunTerminalStatus) => Promise<void>;
 };
 
 type TransitionRead = {
@@ -3164,6 +3166,7 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
+    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
     return this.#transitionTerminal(
       workflowId,
@@ -3173,6 +3176,7 @@ export class RunnerRuntime {
       undefined,
       [principal, owner],
       principal,
+      beforeCommit,
     );
   }
 
@@ -3205,6 +3209,7 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
+    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
     return this.#transitionTerminal(
       workflowId,
@@ -3214,6 +3219,27 @@ export class RunnerRuntime {
       cas,
       [principal, owner],
       principal,
+      beforeCommit,
+    );
+  }
+
+  /** @internal A verified parent cascade can end a child before its own deadline. */
+  cascadeTerminateAsPrincipal(
+    workflowId: string,
+    runId: string,
+    status: RunTerminalStatus,
+    owner: RunLifecyclePrincipal,
+    beforeCommit: (status: RunTerminalStatus) => Promise<void>,
+  ): Promise<RunLifecycleTransitionResult> {
+    return this.#transitionTerminal(
+      workflowId,
+      runId,
+      status,
+      Date.now(),
+      undefined,
+      [owner],
+      undefined,
+      beforeCommit,
     );
   }
 
@@ -3225,19 +3251,22 @@ export class RunnerRuntime {
     cas?: RunLifecycleCas,
     replayPrincipals?: readonly RunLifecyclePrincipal[],
     replayingPrincipal?: RunLifecyclePrincipal,
+    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
     this.#getWorkflow(workflowId);
     return this.#withRunLock(workflowId, runId, async () => {
       const source = await this.#captureWorkflowStorage(workflowId);
-      return this.#retryOnRowChange(workflowId, runId, async () =>
-        this.#transitionTerminalLocked(
-          workflowId,
-          runId,
-          status,
-          now,
-          { cas, replayPrincipals, replayingPrincipal },
-          source,
-          await this.#readForTransition(source, workflowId, runId),
+      return this.#withLifecycleLock(workflowId, runId, () =>
+        this.#retryOnRowChange(workflowId, runId, async () =>
+          this.#transitionTerminalLocked(
+            workflowId,
+            runId,
+            status,
+            now,
+            { cas, replayPrincipals, replayingPrincipal, beforeCommit },
+            source,
+            await this.#readForTransition(source, workflowId, runId),
+          ),
         ),
       );
     });
@@ -3253,7 +3282,12 @@ export class RunnerRuntime {
     runId: string,
     status: RunTerminalStatus,
     now: number,
-    { cas, replayPrincipals, replayingPrincipal }: TerminalTransitionOptions,
+    {
+      cas,
+      replayPrincipals,
+      replayingPrincipal,
+      beforeCommit,
+    }: TerminalTransitionOptions,
     source: CapturedWorkflowStorage,
     { state, row }: TransitionRead,
   ): Promise<RunLifecycleTransitionResult> {
@@ -3354,6 +3388,10 @@ export class RunnerRuntime {
       replayPrincipals ??
         transitionIntent?.replayPrincipals ?? [fallbackPrincipal],
     );
+    if (beforeCommit) {
+      await beforeCommit(status);
+      now = Date.now();
+    }
     const next = projectTerminalLifecycle(lifecycle, status, now, principals);
     await this.#persistLifecycle(
       workflowId,
@@ -4207,6 +4245,7 @@ export class RunnerRuntime {
       {
         workflowId,
         runId,
+        signal: active.run?.abortController.signal,
         isActive: () =>
           this.#activeRuns.get(key) === active &&
           !this.#terminalAbortIntents.has(key) &&
@@ -4239,6 +4278,7 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     now = Date.now(),
+    beforeCommit?: (status: RunTerminalStatus) => Promise<void>,
   ): Promise<InterruptedRunSettlement> {
     this.#getWorkflow(workflowId);
     // Checked before queueing: a live leg holds the run lock for its whole
@@ -4285,7 +4325,7 @@ export class RunnerRuntime {
                 runId,
                 recorded.status,
                 now,
-                {},
+                { beforeCommit },
                 source,
                 { state: current, row: silent },
               ),
