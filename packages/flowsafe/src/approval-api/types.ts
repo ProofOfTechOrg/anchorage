@@ -215,9 +215,13 @@ export interface ApprovalRecord {
    * treated as `human` by separation-of-duties checks (fail closed).
    */
   requestedByKind?: ExecutionPrincipalKind;
+  /** Human principal id supplied at filing by trusted host code. */
+  readonly onBehalfOf?: string;
   claimedBy?: string;
   decidedBy?: string;
   decision?: ApprovalDecision;
+  /** The rejection closes a stale record without a reviewer decision. */
+  readonly superseded?: true;
   comment?: string;
   /** Latest delegation target (also reflected in claimedBy). */
   delegatedTo?: string;
@@ -285,6 +289,8 @@ export interface CreateApprovalInput {
   requestedBy?: string;
   /** Trusted requester kind paired with `requestedBy`. */
   requestedByKind?: ExecutionPrincipalKind;
+  /** Human principal id on whose behalf trusted code files the approval. */
+  onBehalfOf?: string;
   /**
    * Epoch-ms suspendedAt of the suspension this approval binds to, observed
    * from RunSummary.suspendedAt by the creating bridge (core clock, so grant

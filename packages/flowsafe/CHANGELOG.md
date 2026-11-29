@@ -1,5 +1,20 @@
 # @proofoftech/flowsafe
 
+## 0.34.0
+
+### Minor Changes
+
+- 9f33adb: Trusted filing code can set the optional, immutable `onBehalfOf` human principal ID. By default, `decide` refuses both that principal and the human requester. The cross-gate separation-of-duties check bars reviewers who approved or rejected an earlier gate from deciding a later gate in the same run. Review flows that let the same reviewer reject and then decide the next gate now require another reviewer or an `allowSelfDecision` exemption.
+
+  `ApprovalRecord.superseded` marks a rejection caused by closing a stale approval. The cross-gate check skips these records. The D1 schema adds `on_behalf_of TEXT` and `superseded INTEGER`. Versions 0.31.0 and 0.32.0 ignore both columns on rollback, so `onBehalfOf` alone cannot bar a decision in those versions.
+
+- b1585a9: Runs record an optional `runRequester` (a human principal id) supplied by the trusted host on start and carried unchanged across resumes. The starting principal still owns the run and sets `requestedBy` on start. `RunSummary` exposes `runRequester`. Flowsafe 0.31.0 and 0.32.0 drop the field during decoding, and resuming a run under either version permanently erases it from the run.
+- f4e04da: `createRunRouter` and `createFlowsafeWorker` accept `resolveRunRequester` and `runRequesterRoles`. The default roles are `admin` and `operator`. A host can start a run with its operator credential and name the human who requested it. Each approval keeps the starting or resuming principal as `requestedBy` and records the human as `onBehalfOf`. Separation of duties checks both fields. An invalid resolver result returns `500`, and a resolver that throws returns `503`.
+
+  Enable the resolver in a separate deploy after the upgrade reaches every Worker and run object. Approvals filed by older code retain the `onBehalfOf` value from filing, which can be absent.
+
+  Breaking change for callers that send attribution fields in a start body. `POST /runs` now returns `400` when the body includes `runRequester`, `requestedBy`, or `requestedByKind`.
+
 ## 0.33.0
 
 ### Minor Changes

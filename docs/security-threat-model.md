@@ -203,12 +203,13 @@ The provider returns the grant key on every leg, including an empty array, so pr
 
 ## Separation of duties
 
-`ApprovalService` denies:
+By default, `ApprovalService` refuses decisions from the following people.
 
-- an actor deciding a request they requested;
-- a non-exempt actor deciding a later gate after approving an earlier gate that advanced the run.
+- The human requester
+- The human principal named in `onBehalfOf`
+- A reviewer who approved or rejected an earlier gate of the same run at or before the current gate's creation
 
-The earlier-gate check pages complete approved history. It also counts an approval whose resume was refused because the step had left that suspension, so that reviewer is barred from the step's current gate although the approval advanced nothing; the check fails closed. A deployment can configure a role or global exemption, and permitted self-decision is audited.
+The cross-gate check pages through retained decisions and skips rejections marked as superseded. An earlier decision still counts if the step left its suspension before the decision could resume it. A deployment can exempt named roles or all deciders. The service audits permitted requester and `onBehalfOf` self-decisions.
 
 A host with only one human reviewer must consciously choose availability or separation of duties.
 

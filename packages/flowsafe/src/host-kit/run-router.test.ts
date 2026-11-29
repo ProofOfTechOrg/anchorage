@@ -18,6 +18,7 @@ import {
   ApprovalService,
   type ApprovalStore,
   createActorResolver,
+  createApprovalRouter,
   humanPrincipal,
   InMemoryApprovalStoreFactory,
   type SelfDecisionPolicy,
@@ -34,6 +35,7 @@ import {
   MutationEpochMismatchError,
   RunLifecycleBlockedError,
   RunNotSuspendedError,
+  type RunRequester,
   RunSettledConflictError,
   RunStateUnreadableError,
   type RunSummary,
@@ -62,6 +64,7 @@ const BUILDER: ReqActor = { id: 'bo', role: 'builder' };
 const OPERATOR: ReqActor = { id: 'opal', role: 'operator' };
 const REVIEWER: ReqActor = { id: 'ray', role: 'reviewer' };
 const VIEWER: ReqActor = { id: 'vic', role: 'viewer' };
+const RUN_REQUESTER = { id: 'human-1', kind: 'human' } as const;
 
 // The two shapes that matter: open-to-any-starter, and role-restricted.
 const OPEN_FLOW: WorkflowMeta = {
@@ -96,6 +99,8 @@ function suspendedSummary(runId: string): RunSummary {
 interface HarnessOptions {
   transformContext?: (context: ActorContext) => ActorContext;
   beforeStart?: RunRouterOptions['beforeStart'];
+  resolveRunRequester?: RunRouterOptions['resolveRunRequester'];
+  runRequesterRoles?: RunRouterOptions['runRequesterRoles'];
   start?: RunRouterOptions['start'];
   status?: (
     workflowId: string,
@@ -190,6 +195,8 @@ function makeHarness(options: HarnessOptions = {}) {
         : context;
     },
     beforeStart: options.beforeStart,
+    resolveRunRequester: options.resolveRunRequester,
+    runRequesterRoles: options.runRequesterRoles,
     systemPrincipalId: SYSTEM.id,
     startIdempotency:
       options.startIdempotency === undefined ||
@@ -244,6 +251,7 @@ function makeHarness(options: HarnessOptions = {}) {
     service,
     resources: backend.resources(),
     handle,
+    approvals: createApprovalRouter({ resolve }),
     started,
     resumed,
   };
@@ -1370,10 +1378,14 @@ describe('createRunRouter — POST /runs', () => {
     expect(await store.list()).toEqual([]);
   });
 
-  it('queues an approval attributed to the STARTING actor on a suspension', async () => {
+  it.each([
+    ['no resolver', undefined],
+    ['a resolver returning undefined', () => undefined],
+  ] as const)('attributes a suspension approval to the starter with %s', async (_label, resolveRunRequester) => {
     // #given — the bridge's SoD contract: whoever advanced the run is the
     // requester, so they cannot also decide it
     const { handle, store } = makeHarness({
+      resolveRunRequester,
       start: async ({ runId, principal }) => ({
         ...suspendedSummary(runId),
         requestedBy: principal.id,
@@ -1399,7 +1411,9 @@ describe('createRunRouter — POST /runs', () => {
         requestedByKind: 'human',
       },
     });
-    expect(await store.list({ status: 'pending' })).toHaveLength(1);
+    const records = await store.list({ status: 'pending' });
+    expect(records).toHaveLength(1);
+    expect(records[0]).not.toHaveProperty('onBehalfOf');
   });
 
   it('the starting actor cannot decide the approval their own start queued', async () => {
@@ -1423,18 +1437,253 @@ describe('createRunRouter — POST /runs', () => {
     ).rejects.toThrow(/cannot decide their own approval/);
   });
 
+  it('files an operator-started approval on behalf of the human and blocks their decision', async () => {
+    const { handle, approvals, resources, store } = makeHarness({
+      resolveRunRequester: () => RUN_REQUESTER,
+      start: async ({ principal, runId, runRequester }) => ({
+        ...suspendedSummary(runId),
+        requestedBy: principal.id,
+        requestedByKind: principal.kind,
+        runRequester,
+      }),
+    });
+    const response = await handle(
+      req('/runs', { body: { workflowId: OPEN_FLOW.id } }),
+    );
+    expect(response?.status).toBe(200);
+    const [approval] = await store.list({ status: 'pending' });
+    if (!approval) throw new Error('approval missing');
+    expect(approval).toMatchObject({
+      requestedBy: OPERATOR.id,
+      requestedByKind: 'human',
+      onBehalfOf: 'human-1',
+    });
+    expect(await resources.owner('run', approval.runId)).toEqual({
+      kind: 'human',
+      id: OPERATOR.id,
+    });
+    const status = await handle(
+      req(`/runs/${OPEN_FLOW.id}/${approval.runId}`, {
+        actor: { id: RUN_REQUESTER.id, role: 'operator' },
+      }),
+    );
+    expect(status?.status).toBe(404);
+
+    const decide = (actor: ReqActor) =>
+      approvals(
+        req(`/api/approvals/${approval.id}/decide`, {
+          actor,
+          body: { decision: 'approve' },
+        }),
+      );
+    const denied = await decide({ id: RUN_REQUESTER.id, role: 'reviewer' });
+    expect(denied?.status).toBe(403);
+    expect(await denied?.json()).toMatchObject({
+      error: expect.stringContaining('separation of duties'),
+    });
+    const approved = await decide({ id: 'reviewer-2', role: 'reviewer' });
+    expect(approved?.status).toBe(200);
+    expect(await approved?.json()).toMatchObject({
+      record: { status: 'approved', decidedBy: 'reviewer-2' },
+    });
+  });
+
+  it('still blocks an admin starter from deciding an on-behalf approval', async () => {
+    const { handle, approvals, store } = makeHarness({
+      resolveRunRequester: () => RUN_REQUESTER,
+      start: async ({ runId, runRequester }) => ({
+        ...suspendedSummary(runId),
+        runRequester,
+      }),
+    });
+    const response = await handle(
+      req('/runs', { actor: ADMIN, body: { workflowId: OPEN_FLOW.id } }),
+    );
+    expect(response?.status).toBe(200);
+    const [approval] = await store.list({ status: 'pending' });
+    if (!approval) throw new Error('approval missing');
+    expect(approval).toMatchObject({
+      requestedBy: ADMIN.id,
+      onBehalfOf: 'human-1',
+    });
+
+    const denied = await approvals(
+      req(`/api/approvals/${approval.id}/decide`, {
+        actor: ADMIN,
+        body: { decision: 'approve' },
+      }),
+    );
+    expect(denied?.status).toBe(403);
+    expect(await denied?.json()).toMatchObject({
+      error: expect.stringContaining('separation of duties'),
+    });
+  });
+
+  it.each([
+    'runRequester',
+    'requestedBy',
+    'requestedByKind',
+  ])('refuses the caller-supplied %s field before starting', async (field) => {
+    const { handle, started } = makeHarness();
+    const response = await handle(
+      req('/runs', { body: { workflowId: OPEN_FLOW.id, [field]: null } }),
+    );
+    expect(response?.status).toBe(400);
+    expect(started).toEqual([]);
+  });
+
+  it('refuses a resolved requester for a builder by default', async () => {
+    const { handle, started } = makeHarness({
+      resolveRunRequester: () => RUN_REQUESTER,
+    });
+    const response = await handle(
+      req('/runs', { actor: BUILDER, body: { workflowId: OPEN_FLOW.id } }),
+    );
+    expect(response?.status).toBe(403);
+    expect(await response?.json()).toMatchObject({
+      reason: 'run-requester-not-permitted',
+    });
+    expect(started).toEqual([]);
+  });
+
+  it.each([
+    null,
+    undefined,
+  ])('starts without a requester when a builder resolves %s', async (requester) => {
+    const start = vi.fn<RunRouterOptions['start']>(async ({ runId }) => ({
+      runId,
+      status: 'success',
+    }));
+    const { handle } = makeHarness({
+      resolveRunRequester: () => requester,
+      start,
+    });
+
+    const response = await handle(
+      req('/runs', { actor: BUILDER, body: { workflowId: OPEN_FLOW.id } }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls[0]?.[0]).not.toHaveProperty('runRequester');
+  });
+
+  it('allows a configured builder to resolve a requester after body parsing and before start policy', async () => {
+    const resolveRunRequester = vi.fn<
+      NonNullable<RunRouterOptions['resolveRunRequester']>
+    >(async (context, request, target) => {
+      expect(context.actor).toEqual(BUILDER);
+      expect(request.bodyUsed).toBe(true);
+      expect(target).toEqual({ workflowId: OPEN_FLOW.id });
+      return RUN_REQUESTER;
+    });
+    const { handle, store } = makeHarness({
+      resolveRunRequester,
+      runRequesterRoles: ['builder'],
+      beforeStart: async () => {
+        expect(resolveRunRequester).toHaveBeenCalledOnce();
+      },
+      start: async ({ runId, runRequester }) => ({
+        ...suspendedSummary(runId),
+        runRequester,
+      }),
+    });
+    const response = await handle(
+      req('/runs', { actor: BUILDER, body: { workflowId: OPEN_FLOW.id } }),
+    );
+    expect(response?.status).toBe(200);
+    expect(await store.list({ status: 'pending' })).toMatchObject([
+      { requestedBy: BUILDER.id, onBehalfOf: 'human-1' },
+    ]);
+  });
+
+  it.each([
+    { kind: 'service', id: 'human-1' },
+    { kind: 'agent', id: 'human-1' },
+    { kind: 'system', id: 'human-1' },
+    { kind: 'human', id: 'x'.repeat(201) },
+  ])('returns 500 for an invalid $kind resolver result without starting', async (requester) => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { handle, started } = makeHarness({
+        resolveRunRequester: () => requester as RunRequester,
+      });
+      const response = await handle(
+        req('/runs', { body: { workflowId: OPEN_FLOW.id } }),
+      );
+      expect(response?.status).toBe(500);
+      expect(await response?.json()).toMatchObject({
+        reason: 'run-requester-invalid',
+      });
+      expect(started).toEqual([]);
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining('run-requester-invalid'),
+        expect.any(Error),
+      );
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('returns a fixed 500 and skips initial filing when start drops the requester', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { handle, store } = makeHarness({
+        resolveRunRequester: () => RUN_REQUESTER,
+        start: async ({ runId }) => suspendedSummary(runId),
+      });
+
+      const response = await handle(
+        req('/runs', { body: { workflowId: OPEN_FLOW.id } }),
+      );
+
+      expect(response?.status).toBe(500);
+      expect(await response?.json()).toEqual({
+        error: 'internal error',
+        reason: 'run-requester-not-recorded',
+      });
+      expect(await store.list({ status: 'pending' })).toEqual([]);
+      expect(logged).toHaveBeenCalledExactlyOnceWith(expect.any(String));
+      expect(JSON.parse(String(logged.mock.calls[0]?.[0]))).toEqual({
+        type: 'run-requester-not-recorded',
+        workflowId: 'open-flow',
+        runId: 'generated-run-id',
+      });
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('returns 503 when the resolver throws and starts nothing', async () => {
+    const { handle, started } = makeHarness({
+      resolveRunRequester: () => {
+        throw new RunRouteError(409, 'identity lookup failed');
+      },
+    });
+    const response = await handle(
+      req('/runs', { body: { workflowId: OPEN_FLOW.id } }),
+    );
+    expect(response?.status).toBe(503);
+    expect(await response?.json()).toEqual({ error: 'internal error' });
+    expect(started).toEqual([]);
+  });
+
   it('returns a committed suspended run when initial filing fails and heals with its durable requester', async () => {
+    let persisted: RunSummary | undefined;
     const { handle, service, store } = makeHarness({
       resourceOwner: ADMIN,
       approvalCreateFailures: 1,
-      start: async ({ runId, principal }) => ({
-        ...suspendedSummary(runId),
-        requestedBy: principal.id,
-      }),
-      status: async (_workflowId, runId) => ({
-        ...suspendedSummary(runId),
-        requestedBy: ADMIN.id,
-      }),
+      resolveRunRequester: () => RUN_REQUESTER,
+      start: async ({ runId, principal, runRequester }) => {
+        persisted = {
+          ...suspendedSummary(runId),
+          requestedBy: principal.id,
+          requestedByKind: principal.kind,
+          runRequester,
+        };
+        return persisted;
+      },
+      status: async () => persisted,
       reconcileApprovals: reconcileApprovalsOnStatus(SYSTEM.id),
     });
 
@@ -1455,7 +1704,10 @@ describe('createRunRouter — POST /runs', () => {
     );
     expect(status?.status).toBe(200);
     const [healed] = await store.list({ status: 'pending' });
-    expect(healed?.requestedBy).toBe(ADMIN.id);
+    expect(healed).toMatchObject({
+      requestedBy: ADMIN.id,
+      onBehalfOf: 'human-1',
+    });
     await expect(
       service.decide(
         healed?.id ?? '',
@@ -2289,6 +2541,79 @@ function keyedHarness(
 }
 
 describe('createRunRouter — idempotent start', () => {
+  it('replays the original requester when repairing a failed approval filing', async () => {
+    let persisted: RunSummary | undefined;
+    const fetch = async () => {
+      if (!persisted) return new Response(null, { status: 404 });
+      return Response.json({
+        kind: 'result',
+        value: persisted,
+        execution: {
+          tablePrefix: '',
+          workflowId: OPEN_FLOW.id,
+          runId: persisted.runId,
+          startToken: 'test-generation',
+          owner: { kind: 'human', id: OPERATOR.id },
+          target: { kind: 'workflow', id: OPEN_FLOW.id },
+        },
+      });
+    };
+    const topology = createDoRunTopology(
+      { idFromName: (name: string) => name, get: () => ({ fetch }) },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    const resolveRunRequester = vi
+      .fn<NonNullable<RunRouterOptions['resolveRunRequester']>>()
+      .mockReturnValueOnce(RUN_REQUESTER)
+      .mockReturnValueOnce({ id: 'human-2', kind: 'human' });
+    const start = vi.fn<RunRouterOptions['start']>(
+      async ({ runId, principal, runRequester }) => {
+        persisted = {
+          ...suspendedSummary(runId),
+          requestedBy: principal.id,
+          requestedByKind: principal.kind,
+          runRequester,
+        };
+        return persisted;
+      },
+    );
+    const { handle, store } = makeHarness({
+      resolveRunRequester,
+      start,
+      startIdempotency: {
+        store: startIdempotencyStoreFixture(),
+        executionFence: 'none',
+        live: async () => false,
+        persistedStart: topology.persistedStart,
+      },
+      approvalCreateFailures: 1,
+      reconcileApprovals: reconcileApprovalsOnStatus(SYSTEM.id),
+    });
+    const request = () =>
+      req('/runs', {
+        body: { workflowId: OPEN_FLOW.id, idempotencyKey: 'requester-key' },
+      });
+    const first = await handle(request());
+    expect(first?.status).toBe(200);
+    expect(await first?.json()).toMatchObject({
+      runId: 'generated-run-id',
+      runRequester: { id: 'human-1', kind: 'human' },
+    });
+    expect(await store.list({ status: 'pending' })).toEqual([]);
+
+    const retry = await handle(request());
+    expect(retry?.status).toBe(200);
+    expect(await retry?.json()).toMatchObject({
+      runId: 'generated-run-id',
+      runRequester: { id: 'human-1', kind: 'human' },
+    });
+    expect(start).toHaveBeenCalledOnce();
+    expect(resolveRunRequester).toHaveBeenCalledTimes(2);
+    expect(await store.list({ status: 'pending' })).toMatchObject([
+      { requestedBy: OPERATOR.id, onBehalfOf: 'human-1' },
+    ]);
+  });
+
   it('revalidates context and host policy on replay while retaining the first accepted context', async () => {
     let persisted: RunSummary | undefined;
     const beforeStart = vi.fn<NonNullable<RunRouterOptions['beforeStart']>>(
