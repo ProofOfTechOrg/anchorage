@@ -38,9 +38,11 @@ import {
 } from '../do-runner/index.js';
 import {
   type AuthorizeAnswer,
+  isQuestionFingerprint,
   isQuestionId,
   QUESTION_ANSWER_RESUME_KEY,
   type QuestionRecord,
+  sameQuestionSuspension,
 } from '../do-runner/questions.js';
 import { assertRunInputDepth } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
@@ -104,14 +106,23 @@ export interface RunRouterOptions {
     requestedBy: string,
     requestedByKind: ExecutionPrincipalKind,
   ) => Promise<RunSummary>;
-  /** Question records and the trusted run operation which applies an answer. */
+  /**
+   * Question records and the trusted run operation that applies an answer.
+   * POST .../questions/:questionId/answer accepts `{ answers, idempotencyKey,
+   * suspension: { stepKey, suspendedAt, resumeCount } }`. Copy the suspension
+   * fields from the question record and reuse them when retrying the submission.
+   */
   questions?: {
     list(workflowId: string, runId: string): Promise<QuestionRecord[]>;
+    /** With a suspension fingerprint, read the record for that suspension. */
     get(
       workflowId: string,
       runId: string,
       questionId: string,
-      forAnswer?: boolean,
+      suspension?: Pick<
+        QuestionRecord,
+        'stepKey' | 'suspendedAt' | 'resumeCount'
+      >,
     ): Promise<QuestionRecord | null>;
     answer(
       question: QuestionRecord,
@@ -749,11 +760,13 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
             typeof body !== 'object' ||
             !('answers' in body) ||
             !('idempotencyKey' in body) ||
-            !isPathSafeId(body.idempotencyKey)
+            !isPathSafeId(body.idempotencyKey) ||
+            !('suspension' in body) ||
+            !isQuestionFingerprint(body.suspension)
           ) {
             throw new RunRouteError(
               400,
-              'question answer requires answers and a path-safe idempotency key',
+              'question answer requires answers, a path-safe idempotency key, and a suspension fingerprint',
             );
           }
           assertRunInputDepth('answers', body.answers);
@@ -761,15 +774,16 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
             workflowId,
             runId,
             questionId,
-            true,
+            body.suspension,
           );
           if (
             question &&
             (question.workflowId !== workflowId ||
               question.runId !== runId ||
-              question.questionId !== questionId)
+              question.questionId !== questionId ||
+              !sameQuestionSuspension(question, body.suspension))
           ) {
-            throw new Error('question address does not match the request');
+            throw new Error('question record does not match the request');
           }
           const allowed = await options.authorizeAnswer(
             question ?? { workflowId, runId, questionId, state: 'not-open' },

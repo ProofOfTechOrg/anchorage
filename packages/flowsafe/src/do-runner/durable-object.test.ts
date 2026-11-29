@@ -10532,7 +10532,13 @@ describe('DurableObjectRunner interrupted legs', () => {
   async function questionWriteInterrupted() {
     const storage = testStorage();
     const journal = durableKeyValueStorageFixture();
-    const env = makeProductionEnv(storage);
+    const env = {
+      ...makeProductionEnv(storage),
+      lifecycle: {
+        humanNotifications: true,
+        abandonApprovals: async () => undefined,
+      },
+    };
     const db = testDatabase(storage) as unknown as ApprovalDatabase;
     const makeRuntime = () => {
       const app = init(
@@ -10621,7 +10627,7 @@ describe('DurableObjectRunner interrupted legs', () => {
       },
       TEST_DEPLOYMENT_IDENTITY_SECRET,
     );
-    return { db, evicted, journal, topology };
+    return { db, evicted, journal, runtime, topology };
   }
 
   it('opens a missing question and its notification on the wake before clearing the stranded leg', async () => {
@@ -10652,12 +10658,19 @@ describe('DurableObjectRunner interrupted legs', () => {
   });
 
   it('opens and applies a question answer submitted before the question record was written', async () => {
-    const { topology } = await questionWriteInterrupted();
+    const { runtime, topology } = await questionWriteInterrupted();
+    const summary = await runtime.authoritativeStatus(
+      'question-workflow',
+      'run-question',
+    );
+    const suspendedAt = summary?.suspendedAt?.confirm;
+    if (suspendedAt === undefined)
+      throw new Error('question must be suspended');
     const question = await topology.questions.get(
       'question-workflow',
       'run-question',
       'confirm',
-      true,
+      { stepKey: 'confirm', suspendedAt, resumeCount: 0 },
     );
     if (!question)
       throw new Error('question must be available for authorization');

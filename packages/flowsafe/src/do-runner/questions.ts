@@ -18,7 +18,6 @@ import {
 import {
   ensureHumanNotificationSchema,
   prepareQuestionNotification,
-  requireHumanNotificationBatch,
 } from '../human-notification-storage.js';
 import { missingTableReadsEmpty } from './cause-chain.js';
 import { DoStatusError } from './do-status-error.js';
@@ -66,7 +65,7 @@ class QuestionAlreadyAnsweredError extends DoStatusError {
   readonly reason = { code: 'already_answered' };
 }
 
-type QuestionFingerprint = Pick<
+export type QuestionFingerprint = Pick<
   QuestionRecord,
   'stepKey' | 'suspendedAt' | 'resumeCount'
 >;
@@ -86,6 +85,22 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 export function isQuestionId(value: unknown): value is string {
   return isPathSafeId(value) && value.length <= 128;
+}
+
+export function isQuestionFingerprint(
+  value: unknown,
+): value is QuestionFingerprint {
+  const fields = record(value);
+  return (
+    typeof fields?.stepKey === 'string' &&
+    fields.stepKey.length > 0 &&
+    typeof fields.suspendedAt === 'number' &&
+    Number.isSafeInteger(fields.suspendedAt) &&
+    fields.suspendedAt >= 0 &&
+    typeof fields.resumeCount === 'number' &&
+    Number.isSafeInteger(fields.resumeCount) &&
+    fields.resumeCount >= 0
+  );
 }
 
 export function questionSuspendPayload(input: {
@@ -316,11 +331,22 @@ export async function getQuestion(
   workflowId: string,
   runId: string,
   questionId: string,
+  expected?: QuestionFingerprint,
 ): Promise<QuestionRecord | null> {
+  const address = [workflowId, runId, questionId];
   const [row] = await readQuestions(
     db,
-    'q.workflow_id = ? AND q.run_id = ? AND q.question_id = ?',
-    [workflowId, runId, questionId],
+    expected
+      ? `${MATCH_SUSPENSION} AND q.step_key = ?`
+      : 'q.workflow_id = ? AND q.run_id = ? AND q.question_id = ?',
+    expected
+      ? [
+          ...address,
+          expected.suspendedAt,
+          expected.resumeCount,
+          expected.stepKey,
+        ]
+      : address,
     'LIMIT 1',
   );
   return row ? questionRecord(row) : null;
@@ -357,18 +383,23 @@ export async function getQuestionForNotification(
 export async function openQuestion(
   db: ApprovalDatabase,
   question: NewQuestion,
+  humanNotifications = false,
 ): Promise<void> {
-  const batch = requireHumanNotificationBatch(db);
+  if (typeof db.batch !== 'function') {
+    throw new Error('question suspensions require a D1 database with batch');
+  }
   await ensureQuestionSchema(db);
   const at = new Date().toISOString();
   const key = questionKey(question);
-  await batch([
+  await db.batch([
     db
       .prepare(`INSERT OR IGNORE INTO ${QUESTIONS_TABLE}
       (workflow_id, run_id, question_id, suspended_at, resume_count, step_key, schema, state, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`)
       .bind(...key, question.stepKey, JSON.stringify(question.schema), at, at),
-    prepareQuestionNotification(db, JSON.stringify(key), at),
+    ...(humanNotifications
+      ? [prepareQuestionNotification(db, JSON.stringify(key), at)]
+      : []),
     db
       .prepare(`UPDATE ${QUESTIONS_TABLE} AS old SET state = 'superseded', updated_at = ?
       WHERE old.workflow_id = ? AND old.run_id = ? AND old.question_id = ?
@@ -411,7 +442,7 @@ export async function answerQuestion(
   principal: ExecutionPrincipal,
   answers: unknown,
   idempotencyKey: string,
-): Promise<{ record: QuestionRecord; replay: boolean }> {
+): Promise<QuestionRecord> {
   const validated = validateAnswers(question.schema, answers);
   const key = questionKey(question);
   const row = await db
@@ -430,13 +461,7 @@ export async function answerQuestion(
     )
     .first<QuestionRow>();
   if (row) {
-    return {
-      record: questionRecord({
-        ...row,
-        delivery_state: question.deliveryState,
-      }),
-      replay: false,
-    };
+    return questionRecord({ ...row, delivery_state: question.deliveryState });
   }
   const [stored] = await readQuestions(db, MATCH_SUSPENSION, key);
   if (!stored || stored.state !== 'answered') {
@@ -452,5 +477,5 @@ export async function answerQuestion(
   ) {
     throw new QuestionAlreadyAnsweredError('question is already answered');
   }
-  return { record: answered, replay: true };
+  return answered;
 }

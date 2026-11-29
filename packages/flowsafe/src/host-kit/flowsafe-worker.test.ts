@@ -1669,13 +1669,12 @@ describe('createFlowsafeWorker fetch pipeline', () => {
 
 describe('createFlowsafeWorker question routes', () => {
   const path = 'http://host/runs/wf/question-run/questions';
+  const suspension = { stepKey: 'review', suspendedAt: 100, resumeCount: 0 };
   const question: QuestionRecord = {
     workflowId: 'wf',
     runId: 'question-run',
     questionId: 'confirm',
-    stepKey: 'review',
-    suspendedAt: 100,
-    resumeCount: 0,
+    ...suspension,
     state: 'open',
     schema: {
       version: 1,
@@ -1707,17 +1706,21 @@ describe('createFlowsafeWorker question routes', () => {
     return { env, ctx, transport };
   }
 
-  function answerRequest(token = 'tok-ada') {
+  function answerRequest(
+    token = 'tok-ada',
+    body: object = {
+      answers: { confirm: true },
+      idempotencyKey: 'answer-1',
+      suspension,
+    },
+  ) {
     return new Request(`${path}/confirm/answer`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({
-        answers: { confirm: true },
-        idempotencyKey: 'answer-1',
-      }),
+      body: JSON.stringify(body),
     });
   }
 
@@ -1744,8 +1747,48 @@ describe('createFlowsafeWorker question routes', () => {
     });
     expect(transport).toHaveBeenCalledTimes(1);
     expect(transport.mock.calls[0]?.[0]).toBe(
-      'http://do/runs/wf/question-run/questions/confirm?for-answer=1',
+      'http://do/runs/wf/question-run/questions/confirm?stepKey=review&suspendedAt=100&resumeCount=0',
     );
+  });
+
+  it('requires a suspension fingerprint before looking up a question answer', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const worker = makeWorker({ authorizeAnswer: () => () => true });
+    const response = await worker.fetch(
+      answerRequest('tok-ada', {
+        answers: { confirm: true },
+        idempotencyKey: 'answer-1',
+      }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('authorizes the named suspension when the same question has been re-asked', async () => {
+    const { env, ctx, transport } = await questionEnv();
+    const answered: QuestionRecord = { ...question, state: 'answered' };
+    transport.mockImplementation(async (url, init) => {
+      if (init?.method === 'POST') return Response.json(answered);
+      return Response.json(
+        new URL(url).searchParams.get('suspendedAt') === '100'
+          ? answered
+          : { ...question, suspendedAt: 200, resumeCount: 1 },
+      );
+    });
+    const authorize = vi.fn(() => true);
+    const worker = makeWorker({ authorizeAnswer: () => authorize });
+    const response = await worker.fetch(answerRequest(), env, ctx);
+    expect(response.status).toBe(200);
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(answered, {
+      id: 'ada',
+      kind: 'human',
+      role: 'admin',
+    });
+    const forwardedBody = transport.mock.calls[1]?.[1]?.body;
+    if (forwardedBody === undefined) throw new Error('missing answer body');
+    expect(JSON.parse(forwardedBody)).toMatchObject({ expected: suspension });
   });
 
   it.each([

@@ -465,7 +465,11 @@ Use `questionSuspendPayload()` from `@proofoftech/flowsafe/do-runner/constants` 
 
 Configure `createFlowsafeWorker({ authorizeAnswer: (env) => (question, principal) => … })` to decide who can answer each question. The Worker checks run write access, the caller’s run role, and the workflow’s `allowedRoles` before invoking the policy. With no policy, it returns HTTP 403 with `ANSWER_AUTHORIZATION_UNCONFIGURED`. The question list and detail routes use run read access.
 
-List records at `GET /runs/:workflowId/:runId/questions` or fetch one at `GET /runs/:workflowId/:runId/questions/:questionId`. Submit `{ answers, idempotencyKey }` to `POST /runs/:workflowId/:runId/questions/:questionId/answer`. Use a path-safe key and reuse it when retrying the same submission. An invalid answer returns `ANSWERS_INVALID` with the offending field IDs. A competing valid submission returns HTTP 409 with `already_answered`.
+List records at `GET /runs/:workflowId/:runId/questions` or fetch one at `GET /runs/:workflowId/:runId/questions/:questionId`. Submit `{ answers, idempotencyKey, suspension: { stepKey, suspendedAt, resumeCount } }` to `POST /runs/:workflowId/:runId/questions/:questionId/answer`. Copy the suspension fields from the record you intend to answer. Use a path-safe idempotency key and reuse the same body when retrying a submission.
+
+The answer route returns HTTP 400 for a missing or malformed suspension fingerprint. Invalid answers return `ANSWERS_INVALID` with the offending field IDs. A competing valid submission for an answered record returns HTTP 409 with `already_answered`. A missing, expired, or superseded record returns HTTP 409 with `QUESTION_NOT_OPEN`.
+
+If the run is still at the answered suspension after a resume failure, retrying the same submission retries the resume. When the workflow asks the same question again, fetch the new record before submitting an answer for it.
 
 In the step, use `isQuestionAnswerResumeData(resumeData)` to read `resumeData[QUESTION_ANSWER_RESUME_KEY]`. If the step declares a `resumeSchema`, let that schema accept the answer envelope. The envelope includes the question ID, validated answers, and the answering principal’s kind and ID. Public raw resume rejects the reserved answer key.
 

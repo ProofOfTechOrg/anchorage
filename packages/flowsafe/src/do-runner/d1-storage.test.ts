@@ -3265,15 +3265,19 @@ it('purges the questions and notification intents of a retained run only when th
   retentionSnapshot(sqlite, 'finished');
   retentionSnapshot(sqlite, 'in-progress', { status: 'suspended' });
   for (const runId of ['finished', 'in-progress']) {
-    await openQuestion(db, {
-      workflowId: 'wf',
-      runId,
-      questionId: 'confirm',
-      stepKey: 'confirm',
-      suspendedAt: 100,
-      resumeCount: 0,
-      schema: { version: 1, fields: [] },
-    });
+    await openQuestion(
+      db,
+      {
+        workflowId: 'wf',
+        runId,
+        questionId: 'confirm',
+        stepKey: 'confirm',
+        suspendedAt: 100,
+        resumeCount: 0,
+        schema: { version: 1, fields: [] },
+      },
+      true,
+    );
   }
   await expect(
     purgeExpiredWorkflowRuns(retentionDb(sqlite), retentionCycle().options()),

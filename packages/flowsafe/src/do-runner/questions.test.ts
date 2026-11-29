@@ -16,6 +16,7 @@ import type { AnswerSchema } from '../approval-api/types.js';
 import { createDoRunTopology } from '../host-kit/do-run-topology.js';
 import { DurableObjectRunner } from './durable-object.js';
 import { init } from './init.js';
+import { DeploymentInventory } from './inventory.js';
 import {
   isQuestionAnswerResumeData,
   QUESTION_ANSWER_RESUME_KEY,
@@ -47,7 +48,7 @@ const principal = {
 } satisfies ExecutionPrincipal;
 const validAnswers = { priority: 'normal' };
 
-async function fixture() {
+async function fixture({ reask = false } = {}) {
   const deployment = 'test-deployment';
   const db = deploymentIdentityDatabase(deployment);
   const { createStep, createWorkflow, runtime } = init({ DB: db });
@@ -71,6 +72,10 @@ async function fixture() {
             throw new Error('missing question answer');
           const envelope = resumeData[QUESTION_ANSWER_RESUME_KEY];
           resumed(envelope, requestContext.get(QUESTION_ANSWER_RESUME_KEY));
+          if (reask && envelope.answers.priority === 'normal')
+            return suspend(
+              questionSuspendPayload({ questionId: 'priority', schema }),
+            );
           return { priority: String(envelope.answers.priority) };
         },
       }),
@@ -115,7 +120,7 @@ async function fixture() {
   const answer = (answers: unknown, idempotencyKey = 'submit-1') =>
     topology.questions.answer(question, principal, { answers, idempotencyKey });
 
-  return { answer, resumed, topology };
+  return { answer, db, resumed, runtime, topology };
 }
 
 it('resumes the question with validated answers in resume data', async () => {
@@ -196,4 +201,65 @@ it('conflicts on a competing answer and replays the accepted submission without 
     answers: accepted.answers,
   });
   expect(resumed).toHaveBeenCalledOnce();
+});
+
+it('replays and conflicts on the answered suspension after the question is re-asked', async () => {
+  const { answer, resumed, topology } = await fixture({ reask: true });
+  const first = await answer(validAnswers);
+  const next = await topology.questions.get('workflow', 'run', 'priority');
+  expect(next).toMatchObject({ state: 'open', resumeCount: 1 });
+  if (!next) throw new Error('re-asked question is missing');
+
+  await expect(answer(validAnswers)).resolves.toEqual(first);
+  await expect(
+    answer({ priority: 'urgent' }, 'submit-2'),
+  ).rejects.toMatchObject({
+    status: 409,
+    reason: { code: 'already_answered' },
+  });
+  expect(resumed).toHaveBeenCalledOnce();
+
+  await expect(
+    topology.questions.answer(next, principal, {
+      answers: { priority: 'urgent' },
+      idempotencyKey: 'submit-3',
+    }),
+  ).resolves.toMatchObject({ state: 'answered', resumeCount: 1 });
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'success',
+    result: { priority: 'urgent' },
+  });
+});
+
+it('resumes an answered suspension when the same submission is retried after a resume failure', async () => {
+  const { answer, resumed, runtime, topology } = await fixture();
+  vi.spyOn(runtime, 'resume').mockRejectedValueOnce(new Error('resume failed'));
+
+  await expect(answer(validAnswers)).rejects.toMatchObject({ status: 500 });
+  await expect(
+    topology.questions.get('workflow', 'run', 'priority'),
+  ).resolves.toMatchObject({ state: 'answered', answers: validAnswers });
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'suspended',
+  });
+
+  await expect(answer(validAnswers)).resolves.toMatchObject({
+    state: 'answered',
+    answers: validAnswers,
+  });
+  expect(resumed).toHaveBeenCalledOnce();
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'success',
+    result: { priority: 'normal' },
+  });
+});
+
+it('leaves human notification inventory empty when a question opens without a drain', async () => {
+  const { db, topology } = await fixture();
+  await expect(
+    topology.questions.get('workflow', 'run', 'priority'),
+  ).resolves.toMatchObject({ state: 'open' });
+  await expect(
+    new DeploymentInventory(db).read('pending-human-notifications'),
+  ).resolves.toMatchObject({ entries: [] });
 });

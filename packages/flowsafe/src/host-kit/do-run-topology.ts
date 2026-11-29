@@ -185,9 +185,16 @@ export function createDoRunTopology<Id>(
           throw await objectAnswerError('runs', response, 'run object');
         return (await response.json()) as QuestionRecord[];
       },
-      get: async (workflowId, runId, questionId, forAnswer = false) => {
+      get: async (workflowId, runId, questionId, suspension) => {
+        const query = suspension
+          ? `?${new URLSearchParams({
+              stepKey: suspension.stepKey,
+              suspendedAt: String(suspension.suspendedAt),
+              resumeCount: String(suspension.resumeCount),
+            })}`
+          : '';
         const response = await stub(workflowId, runId).fetch(
-          `http://do/runs/${workflowId}/${runId}/questions/${questionId}${forAnswer ? '?for-answer=1' : ''}`,
+          `http://do/runs/${workflowId}/${runId}/questions/${questionId}${query}`,
           { headers: deploymentIdentityHeaders(deploymentIdentitySecret) },
         );
         if (response.status === 404) return null;

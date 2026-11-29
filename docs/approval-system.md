@@ -190,6 +190,8 @@ Flowsafe re-reads the approval before delivery. Creation intents apply while the
 
 Your delivery function receives the intent, a record, and an `AbortSignal`. For approvals, the record contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. A question creation intent delivers an open `QuestionRecord`. Check for `questionId` on the record to distinguish the two shapes. Project or redact workflow-provided fields before sending them to a lower-trust channel.
 
+To enqueue question notifications, pass the same `humanNotifications` configuration to `createFlowsafeRunnerLifecycle()`. If you supply your own lifecycle hooks, set their `humanNotifications` flag when the deployment runs a human notification drain.
+
 Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s or when the tick budget expires, whichever comes first. Each delivery claim counts toward the ten-attempt limit, including claims that expire after a crash. Delivery uses at-least-once semantics, so deduplicate retries by `intent.id`.
 
 Approval reads include `deliveryState` when an intent is retained and durable notifications are enabled. The state comes from the latest retained escalation intent, or the creation intent if no escalation intent remains. It is `pending` while delivery is outstanding, `delivered` after acknowledgement or retirement, or `failed` when attempts are exhausted.

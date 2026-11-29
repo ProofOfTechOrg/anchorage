@@ -410,7 +410,7 @@ export interface FlowsafeRunnerLifecycleConfig<Env extends FlowsafeWorkerEnv> {
   buildResumeRun?: (fallback: ResumeRunFn, env: Env) => ResumeRunFn;
   /** Reviewer-facing notification transport used by the same service. */
   notify?: (env: Env) => ApprovalNotificationSink | undefined;
-  /** Write and deliver durable human notification intents for approvals. */
+  /** Write and deliver durable human notification intents for approvals and questions. */
   humanNotifications?: { deliver: (env: Env) => HumanNotificationDeliver };
   /** Required for a caller to answer a question through the runs router. */
   authorizeAnswer?: (env: Env) => AuthorizeAnswer;
@@ -728,6 +728,7 @@ export function createFlowsafeRunnerLifecycle<Env extends FlowsafeWorkerEnv>(
       : undefined,
   });
   return {
+    humanNotifications: config.humanNotifications !== undefined,
     abandonApprovals: (workflowId, runId, status) =>
       abandonApprovalsForRun(
         service,
