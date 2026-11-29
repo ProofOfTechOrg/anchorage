@@ -751,7 +751,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   #childRunLedger(): ChildRunLedger {
     const db = (this.env as { DB?: unknown } | undefined)?.DB;
     if (!isDatabaseBinding(db)) throw new ChildRunRefusedError('HOST_REFUSED');
-    return (this.#childLedger ??= new ChildRunLedger(db as SnapshotDatabase));
+    if (!this.#childLedger) {
+      this.#childLedger = new ChildRunLedger(db as SnapshotDatabase);
+    }
+    return this.#childLedger;
   }
 
   async #childParent(workflowId: string, runId: string, key: string) {
