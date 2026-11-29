@@ -449,9 +449,22 @@ Runtime workflow and execution values overwrite sanitized context. The exact-leg
 
 Schedules are standing configuration and have no TTL. Trigger history has an opt-in retention duty.
 
+### Preview cron fires and set fire policy
+
+Call `GET /api/schedules/:id/preview?count=10` with the same read access as `GET /api/schedules/:id`. The count defaults to 10 and accepts integers from 1 to 50. The response includes the schedule ID, status, completion flag, effective `overlapPolicy`, and a list of fires. Each fire lists its nominal time as `scheduledFireAt` and its due time as `fireAt`, both in epoch milliseconds.
+
+An active one-off returns its `at` instant. A paused or completed schedule returns an empty list. For a cron schedule, the preview uses the stored due time for an already scheduled occurrence and computes the jitter for future occurrences. The preview projects timing without evaluating catch-up, overlap, or admission. From host code, use `previewScheduleFires(schedule, { after, count })` from `@proofoftech/flowsafe/schedules`.
+
+Cron previews use the same Mastra cron implementation as the tick. With the pinned Croner version, a daily time in a spring-forward gap shifts forward by the size of the gap. A daily time in a repeated hour runs at the first occurrence.
+
+Set a policy when you create or update a cron schedule.
+
+- Set `jitterMs` to an integer from 0 to 900,000, strictly below the cron's sampled fire interval. The offset depends on the schedule ID and nominal fire time. The planner caps the delay so it ends before the next nominal occurrence.
+- Set `catchUp: { maxMissed, windowMs }` to retain the latest `maxMissed + 1` occurrences newer than the start of the window. Use an integer from 0 to 10 for `maxMissed` and an integer from 60,000 to 86,400,000 for `windowMs`. A tick that uses the planner replays one occurrence per pass, with no added jitter for an overdue replay. With `overlapPolicy: 'skip'`, it can skip a replay while the previous run is still active.
+
 ### Control overlapping schedule runs
 
-Use `overlapPolicy` on a workflow or threadless agent cron schedule to control what happens while its previous run is active. Set the tick’s `defaultOverlapPolicy` to apply a policy to those schedules that have no stored value. The default is `allow`. One-off schedules fire independently, and threaded agent schedules follow their thread’s `ifActive` policy.
+Use `overlapPolicy` on a workflow or threadless agent cron schedule to control what happens while its previous run is active. A host can set `defaultOverlapPolicy` on the router and tick to apply a policy to those schedules without a stored value. The default is `allow`. One-off schedules fire independently, and threaded agent schedules follow their thread’s `ifActive` policy. The router reports `allow` for both.
 
 - `allow` starts the occurrence without checking the previous run.
 - `skip` advances to the next occurrence and records a skipped trigger with reason `overlap`.
