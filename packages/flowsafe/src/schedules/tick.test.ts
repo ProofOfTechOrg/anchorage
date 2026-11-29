@@ -10,6 +10,7 @@ import {
   PAST_SQLITE_JSON_DEPTH,
 } from '../../test-support/deep-json.js';
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
+import type { AgentRunEnvelope } from '../agent-host/types.js';
 import {
   type ExecutionFenceDatabase,
   ExecutionFenceStore,
@@ -22,6 +23,7 @@ import {
   MAX_RUN_INPUT_DEPTH,
   runInputDepthMessage,
 } from '../do-runner/run-input-depth.js';
+import { RunRouteError } from '../host-kit/run-route-error.js';
 import type {
   FlowsafeSchedule,
   ScheduleOrigin,
@@ -3822,6 +3824,18 @@ describe('schedule overlap policy', () => {
     },
   });
 
+  it('rejects an unknown default overlap policy at construction', () => {
+    expect(() =>
+      Reflect.apply(createScheduleTick, undefined, [
+        {
+          store: new FakeStore(),
+          start: vi.fn(),
+          defaultOverlapPolicy: 'queue-one',
+        },
+      ]),
+    ).toThrow(RangeError);
+  });
+
   it.each<{
     label: string;
     summary: Awaited<ReturnType<ScheduleTickStatus>>;
@@ -3937,6 +3951,43 @@ describe('schedule overlap policy', () => {
     ).toMatchObject({ fired: 1 });
     expect(status).not.toHaveBeenCalled();
     expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('releases a stored hold after a downgraded tick publishes without a dispatch reference', async () => {
+    const schedule = workflowSchedule({
+      overlapPolicy: 'queue_one',
+      heldFireAt: heldAt,
+      nextFireAt: successor,
+    });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    await store.recordTrigger({
+      id: 'legacy-publish',
+      scheduleId: schedule.id,
+      runId: 'legacy-run',
+      scheduledFireAt: NOW,
+      actualFireAt: NOW,
+      outcome: 'published',
+    });
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn<ScheduleTickOptions['start']>(async ({ runId }) => ({
+      runId,
+    }));
+
+    expect(
+      await createScheduleTick({
+        store,
+        status,
+        start,
+        now: () => successor,
+      })(),
+    ).toMatchObject({ fired: 1 });
+    expect(status).not.toHaveBeenCalled();
+    expect(
+      start.mock.calls.map(([input]) => input.schedule.scheduledFireAt),
+    ).toEqual([heldAt]);
   });
 
   it('counts a failed status lookup as active', async () => {
@@ -4090,6 +4141,41 @@ describe('schedule overlap policy', () => {
     );
   });
 
+  it('fires the hold before the due minute and queues that minute on the next pass', async () => {
+    const schedule = workflowSchedule({
+      overlapPolicy: 'queue_one',
+      heldFireAt: heldAt,
+      nextFireAt: NOW,
+    });
+    const store = await seededStore(schedule);
+    await store.recordTrigger(previousDispatch(schedule.id));
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockResolvedValueOnce({ status: 'success' })
+      .mockResolvedValue({ status: 'running' });
+    const start = vi.fn<ScheduleTickOptions['start']>(async ({ runId }) => ({
+      runId,
+    }));
+    let at = NOW;
+    const tick = createScheduleTick({ store, status, start, now: () => at });
+
+    expect(await tick()).toMatchObject({ fired: 1 });
+    expect(
+      start.mock.calls.map(([input]) => input.schedule.scheduledFireAt),
+    ).toEqual([heldAt]);
+    const stored = await store.getSchedule(schedule.id);
+    expect(stored).not.toHaveProperty('heldFireAt');
+    expect(stored).toMatchObject({ nextFireAt: NOW });
+
+    at = successor;
+    expect(await tick()).toEqual({ ...IDLE_TALLY, due: 1 });
+    expect(start).toHaveBeenCalledOnce();
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      heldFireAt: NOW,
+      nextFireAt: NOW + 120_000,
+    });
+  });
+
   it.each([
     'allow',
     'skip',
@@ -4108,7 +4194,7 @@ describe('schedule overlap policy', () => {
     ]);
   });
 
-  it('rejects a stale due claim after a concurrent held claim starts', async () => {
+  it('claims the held occurrence once when it also appears on a concurrent due page', async () => {
     const schedule = workflowSchedule({
       overlapPolicy: 'queue_one',
       heldFireAt: heldAt,
@@ -4116,22 +4202,20 @@ describe('schedule overlap policy', () => {
     });
     const store = await seededStore(schedule);
     const start = vi.fn(async ({ runId }) => ({ runId }));
-    let dueAtHook!: () => void;
-    let releaseDue!: () => void;
-    const dueEntered = new Promise<void>((resolve) => {
-      dueAtHook = resolve;
+    let heldAtHook!: () => void;
+    let releaseHeld!: () => void;
+    const heldEntered = new Promise<void>((resolve) => {
+      heldAtHook = resolve;
     });
-    const holdDue = new Promise<void>((resolve) => {
-      releaseDue = resolve;
+    const holdAdmission = new Promise<void>((resolve) => {
+      releaseHeld = resolve;
     });
-    const admit: ScheduleAdmissionHook = async (input) => {
-      if (input.schedule.scheduledFireAt === NOW) {
-        dueAtHook();
-        await holdDue;
-      }
+    const admit: ScheduleAdmissionHook = async () => {
+      heldAtHook();
+      await holdAdmission;
       return { admit: true };
     };
-    const dueTick = createScheduleTick({ store, start, admit, now: () => NOW });
+    const dueTick = createScheduleTick({ store, start, now: () => NOW });
     const heldTick = createScheduleTick({
       store,
       start,
@@ -4139,14 +4223,14 @@ describe('schedule overlap policy', () => {
       now: () => NOW - 1,
     });
 
-    const pendingDue = dueTick();
-    await dueEntered;
+    const pendingHeld = heldTick();
+    await heldEntered;
     try {
-      expect(await heldTick()).toMatchObject({ fired: 1 });
+      expect(await dueTick()).toMatchObject({ fired: 1 });
     } finally {
-      releaseDue();
+      releaseHeld();
     }
-    expect(await pendingDue).toMatchObject({ fired: 0, lost: 1 });
+    expect(await pendingHeld).toMatchObject({ fired: 0, lost: 1 });
     expect(start).toHaveBeenCalledOnce();
     expect(await store.getSchedule(schedule.id)).toMatchObject({
       nextFireAt: NOW,
@@ -4345,7 +4429,7 @@ describe('schedule overlap policy', () => {
     ).toHaveBeenCalledTimes(fired ? 1 : 0);
   });
 
-  it('checks a threadless agent run after its published trigger expires', async () => {
+  it('reads the threadless agent status envelope after its published trigger expires', async () => {
     const database = sqliteUnitDatabase(openSqlite());
     const store = new D1SchedulesStorage(database);
     const schedule = {
@@ -4353,9 +4437,17 @@ describe('schedule overlap policy', () => {
       overlapPolicy: 'skip',
     } as const;
     await store.createSchedule(scheduleWithCreatorRole(schedule, 'operator'));
-    const status = vi
-      .fn<ScheduleTickStatus>()
-      .mockResolvedValue({ status: 'running' });
+    let runStatus: AgentRunEnvelope['summary']['status'] = 'running';
+    const status = vi.fn<ScheduleTickStatus>(async (ref) => {
+      if (ref.target !== 'agent') throw new Error('expected an agent run');
+      return {
+        agentId: ref.agentId,
+        threadId: ref.threadId,
+        resourceId: 'resource',
+        runId: ref.runId,
+        summary: { runId: ref.runId, status: runStatus },
+      } satisfies AgentRunEnvelope;
+    });
     const startAgent = vi.fn<NonNullable<ScheduleTickOptions['startAgent']>>(
       async ({ runId }) => ({ runId }),
     );
@@ -4398,9 +4490,43 @@ describe('schedule overlap policy', () => {
     expect(startAgent).toHaveBeenCalledOnce();
 
     at += 60_000;
-    status.mockResolvedValue({ status: 'success' });
+    runStatus = 'success';
     expect(await tick()).toMatchObject({ fired: 1 });
     expect(startAgent).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { code: 404, fired: 1, skipped: 0 },
+    { code: 503, fired: 0, skipped: 1 },
+  ])('handles status lookup $code for a published threadless agent run', async ({
+    code,
+    fired,
+    skipped,
+  }) => {
+    const schedule = {
+      ...threadlessSchedule(),
+      overlapPolicy: 'skip',
+    } as const;
+    const store = await seededStore(schedule);
+    const status = vi
+      .fn<ScheduleTickStatus>()
+      .mockRejectedValue(new RunRouteError(code, 'status lookup failed'));
+    const startAgent = vi.fn<NonNullable<ScheduleTickOptions['startAgent']>>(
+      async ({ runId }) => ({ runId }),
+    );
+    let at = NOW;
+    const tick = createScheduleTick({
+      store,
+      status,
+      startAgent,
+      start: vi.fn(),
+      now: () => at,
+    });
+
+    expect(await tick()).toMatchObject({ fired: 1 });
+    at = successor;
+    expect(await tick()).toMatchObject({ fired, skipped });
+    expect(startAgent).toHaveBeenCalledTimes(1 + fired);
   });
 
   it('audits an unsupported overlap store and leaves the fire due', async () => {

@@ -1630,7 +1630,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     }
     const fireColumn = operation === 'held' ? 'heldFireAt' : 'nextFireAt';
     const phaseGuard = {
-      due: ' AND at IS NULL',
+      due: ' AND at IS NULL AND heldFireAt IS NULL',
       hold: ' AND at IS NULL AND heldFireAt IS NULL',
       held: ' AND at IS NULL',
       complete: ' AND at IS NOT NULL',
