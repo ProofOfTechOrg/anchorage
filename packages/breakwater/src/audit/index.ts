@@ -377,7 +377,9 @@ export class AuditLogger {
       sinkPending: this.#sinkPending.size,
       sinkSucceeded: this.#sinkSucceeded,
       sinkFailed: this.#sinkFailed,
-      oldestPendingAgeMs: oldest ? Math.max(0, Date.now() - oldest.startedAt) : 0,
+      oldestPendingAgeMs: oldest
+        ? Math.max(0, Date.now() - oldest.startedAt)
+        : 0,
     };
   }
 
