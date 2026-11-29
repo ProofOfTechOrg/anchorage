@@ -382,7 +382,7 @@ Omit the policy when the deployment intentionally does not restrict declarations
 - follows redirects manually;
 - rejects a redirect response in `'error'` mode with a `TypeError` (`fetch failed`) on every runtime;
 - sends the base fetch `redirect: 'manual'` in every mode;
-- strips `authorization`, `cookie`, `proxy-authorization`, and headers listed in `policies.credentialHeaders` on every followed redirect, including same-origin redirects;
+- removes `authorization`, `cookie`, `proxy-authorization`, and headers listed in `policies.credentialHeaders` from the request headers it passes to the base fetch on each followed redirect, including same-origin redirects;
 - refuses redirects from HTTPS to HTTP and effective port changes between hops, except HTTP port 80 upgrading to HTTPS port 443;
 - rewrites method/body according to redirect status semantics;
 - refuses a 307/308 that would require replaying a one-shot stream body;
@@ -391,9 +391,13 @@ Omit the policy when the deployment intentionally does not restrict declarations
 
 The base fetch never runs for a denied hop.
 
-Declare every secret-bearing header name in `policies.credentialHeaders` or in `credentialHeaders` for standalone `egressFetch()`. The guard requires valid HTTP token names and matches them case-insensitively. A stripped header stays absent throughout the redirect chain. Configure the final endpoint directly if it needs credentials.
+Declare every secret-bearing header name in `policies.credentialHeaders` or in `credentialHeaders` for standalone `egressFetch()`. The guard requires valid HTTP token names and matches them case-insensitively.
+
+Configure the final endpoint directly if it needs credentials. If an endpoint responds to a write with a redirect, call it with `redirect: 'manual'` and handle the redirect response in the connector. An unauthenticated follow-up can fail after the write commits. If the connector throws on that failure, retrying with the same idempotency key can repeat the write.
 
 ### Residual boundary
+
+Headers that the transport adds through `policies.fetch` or a request option such as `init.dispatcher` are outside the guard.
 
 The wrapper does not intercept:
 

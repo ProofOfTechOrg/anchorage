@@ -549,9 +549,11 @@ even though the portable TypeScript surface models only common response methods.
 
 Declare every secret-bearing header name in `policies.credentialHeaders` or in
 `credentialHeaders` for standalone `egressFetch()`. The names must be valid
-HTTP tokens and match case-insensitively. Stripped headers stay absent for the
-rest of the redirect chain. Configure the final endpoint directly if it needs
-credentials.
+HTTP tokens and match case-insensitively.
+
+Configure the final endpoint directly if it needs credentials. If an endpoint
+responds to a write with a redirect, call it with `redirect: 'manual'` and
+handle the redirect response in the connector.
 
 For redirects, an omitted port counts as 80 for HTTP or 443 for HTTPS.
 

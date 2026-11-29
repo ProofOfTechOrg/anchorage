@@ -598,7 +598,9 @@ failed`) on every runtime, and the transport behind `runtime.fetch`
 
 Declare every secret-bearing header name in `policies.credentialHeaders` or
 in `credentialHeaders` for standalone `egressFetch()`. Configure the final
-endpoint directly if it needs credentials.
+endpoint directly if it needs credentials. If an endpoint responds to a write
+with a redirect, call it with `redirect: 'manual'` and handle the redirect
+response in the connector.
 
 This enforcement cannot see:
 
