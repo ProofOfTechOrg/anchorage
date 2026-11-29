@@ -837,7 +837,8 @@ describe('approval queue end to end', () => {
       }),
       startIdempotency: 'none',
       start: (input) => runtime.start(input.workflowId, input),
-      status: (id, runId) => runtime.status(id, runId),
+      status: async (id, runId) =>
+        (await runtime.status(id, runId)) ?? undefined,
       resume: (id, runId, body) =>
         runtime.resume(id, runId, body as ResumeRunOptions),
     });
