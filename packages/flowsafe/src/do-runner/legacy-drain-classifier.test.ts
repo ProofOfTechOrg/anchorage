@@ -448,7 +448,13 @@ describe('classifyLegacyDrainRow', () => {
       binding === 'bound'
         ? await h.reservation(key, OTHER_PREFIX)
         : 'legacy-live-run';
-    if (binding === 'legacy') h.legacyReservation(key, runId);
+    if (binding === 'legacy') {
+      await h.reservation(key);
+      h.sqlite
+        .prepare(`DELETE FROM ${START_IDEMPOTENCY_TABLE} WHERE key = ?`)
+        .run(key);
+      h.legacyReservation(key, runId);
+    }
     h.snapshot(runId, 'suspended', OTHER_PREFIX);
     expect(
       classifyLegacyDrainRow({
