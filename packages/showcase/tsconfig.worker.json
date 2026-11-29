@@ -8,7 +8,7 @@
   "extends": ["../../tsconfig.base.json", "./tsconfig.paths.json"],
   "compilerOptions": {
     "noEmit": true,
-    "types": ["@cloudflare/workers-types"],
+    "types": ["@cloudflare/workers-types", "node"],
     // tsc enforces rootDir even under noEmit; widen it to the repo root so the
     // flowsafe/breakwater source resolved via the shared paths is admitted.
     "rootDir": "../.."

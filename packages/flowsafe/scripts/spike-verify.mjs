@@ -3227,7 +3227,8 @@ async function main() {
           work.includes('remote-steps') &&
           work.includes('pending-human-notifications') &&
           work.includes('child-runs') &&
-          standing.length === 2,
+          standing.length === 3 &&
+          standing.includes('open-questions'),
         'the index splits work from standing configuration',
         { work, standing },
       );
