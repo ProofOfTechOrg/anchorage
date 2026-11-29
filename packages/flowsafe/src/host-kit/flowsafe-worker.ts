@@ -915,7 +915,7 @@ export interface FlowsafeWorker<Env extends FlowsafeWorkerEnv> {
 function json(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
   });
 }
 
@@ -2704,7 +2704,8 @@ function setLastError(
   duty: MaintenanceDuty,
   value: string,
 ): void {
-  health[DUTY_HEALTH_FIELDS[duty].error] = value.slice(0, 1_024);
+  const text = value.length > 0 ? value : 'unknown error';
+  health[DUTY_HEALTH_FIELDS[duty].error] = text.slice(0, 1_024);
 }
 
 function clearLastError(

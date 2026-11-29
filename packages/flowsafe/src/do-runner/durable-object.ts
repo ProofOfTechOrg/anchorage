@@ -54,6 +54,7 @@ import {
 } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { isDefinitiveInitialAdmissionRefusal } from './initial-admission-refusal.js';
+import { ownDataCopy } from './own-data-copy.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
   RemoteStepSettlementFencedError,
@@ -280,17 +281,9 @@ interface RunStartFrame {
 }
 
 function recoveryObject(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value))
+  return ownDataCopy(value, () => {
     throw new Error('stored run owner recovery is malformed');
-  const copy: Record<string, unknown> = Object.create(null);
-  for (const [key, descriptor] of Object.entries(
-    Object.getOwnPropertyDescriptors(value),
-  )) {
-    if (!('value' in descriptor))
-      throw new Error('stored run owner recovery is malformed');
-    copy[key] = descriptor.value;
-  }
-  return copy;
+  });
 }
 
 function runLegMarker(value: unknown): RunLegMarker {
