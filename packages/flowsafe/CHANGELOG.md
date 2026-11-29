@@ -1,5 +1,24 @@
 # @proofoftech/flowsafe
 
+## 0.32.0
+
+### Minor Changes
+
+- e3ad810: `beginIdempotentStart` accepts `{ signal }` and writes no claim after the signal fires (`IdempotentStartAbortedError`). Maintenance and `POST /admin/settle-unprogressable` abandon unbound reservations idle for five minutes. Same-key retries return `IDEMPOTENT_START_PENDING` while the original start is live and can reclaim the reservation after it unwinds. The drain inventory reports expired and abandoned unbound reservations as informational, and retention purges abandoned reservations on the terminal window.
+
+  Maintenance and the admin route settle aged bound reservations in pages when a run has a terminal snapshot or a fenced workflow run has no snapshot. The admin response reports the bound settlement count as `settledBound`. The reservation schema stays compatible with older runners, which report abandoned keys as settled.
+
+- b759673: `POST /runs/:workflowId/:runId/terminate` can cancel a run during its first leg, including before the first stored row. The same ownership policy applies to reserved and committed runs. An authorized retry can finish recording and cleaning up a run that Mastra already canceled. A run that finishes before cancellation applies returns `409` with reason code `RUN_TERMINAL_CONFLICT`. A terminate replay returns `404` immediately while the start leg is executing. Custom `ResourceOwnershipStore` implementations may add `reservedOwner` to enable first-leg terminate.
+- cb6e2d4: Add `classifyLegacyDrainRow`, a pure classifier for rows of a Flowsafe 0.31.0 `/admin/inventory` response. It can mark expired `pending` and `dispatched` remote steps and expired workflow steps with retained results as `expired-unprogressable` when their runs are no longer live. It also handles remote steps already settled as `deadline-expired` or `terminal-not-success` and old `started` reservations without a live run. Supply the live run IDs from every deployment sharing the database. Take categories and classes from the deployed runner's index and classify every `work` sweep, including the re-sweep after `migration-locked`.
+
+  After promotion, settlement requires every prefix sharing the database to run this version's maintenance with the remote-step expiry tick and reservation purge configured. Classified rows still reported as `work` in this version's inventory continue to block its drain until their maintenance pass settles them.
+
+- a994bf8: Add `RemoteStepJournal.settleExpiredInvocation` and `settleExpiredInvocations`, with an opt-in `remoteStepExpiry` maintenance duty. Configure it with `remoteStepExpiryTick`, `maintenance.remoteStepExpiryIntervalMs`, and `createRemoteStepExpirySweep`. The journal settles open invocations without a retained result as `failed` / `deadline-expired`. Workflow invocations become eligible at their own deadline, when the journal also refuses new results and resume claims. An expired agent invocation becomes eligible when the run is terminal, gone, or past its own deadline. A live agent run with a future or unset run deadline can still use a late result. `recordResult` and `consumePermit` refuse a settled invocation before calling the host verifier.
+
+  The drain inventory adds the `informational` class and the `expired-remote-steps` category. Eligible unconsumed invocations and eligible settled records appear there. An expired invocation whose permit was consumed remains drain work until settlement. Code that switches over `InventoryCategoryClass` or `InventoryCategory` must handle the new members.
+
+- 0dbfba3: Terminating a run or timing it out settles its open remote-step invocations, including when the Durable Object finishes the transition during recovery. Workflow invocations with a retained result settle as `terminal-not-success` and keep the result for audit. Invocations without a result settle as `deadline-expired` once their deadline elapses and as `terminal-not-success` before it. The optional `settleClosedRunInvocations` reader hook handles run close, and the `remoteStepExpiry` duty handles missed settlements.
+
 ## 0.31.0
 
 ### Minor Changes
