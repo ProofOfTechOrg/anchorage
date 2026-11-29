@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+export const APPROVAL_ANSWERS_RESUME_KEY = 'flowsafe.approvalAnswers';
 export const SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY = 'flowsafe.answersSchema';
 
 export type {

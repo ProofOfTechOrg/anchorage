@@ -86,14 +86,14 @@ The bridge validates the descriptor before creating the approval. If validation 
 | --- | --- | --- |
 | `choice` | Nonempty `options` with an `id` and `label` per option, plus a boolean `multiple`. Option IDs must be unique within the field. For multiple choice, `minSelected` and `maxSelected` bound the number of selections. | One option ID, or an array of distinct IDs when `multiple` is true |
 | `text` | Optional `minLength` and `maxLength`. | String |
-| `number` | Optional `min`, `max`, and boolean `integer`. | Finite number |
+| `number` | Optional `min`, `max`, and boolean `integer`. The range for a required integer must include an integer. | Finite number |
 | `boolean` | Common field keys. | Boolean |
 
 Version 1 accepts up to 32 fields and 64 options per choice field. Both the descriptor and the submitted answers have a 16,384-byte limit when serialized as UTF-8 JSON. Text has a 4,000-character limit, counted in Unicode code points. Use `answerSchemaToJsonSchema(schema)` from `@proofoftech/flowsafe/approval-api` to render the stored descriptor to JSON Schema for your form.
 
-Send `answers` as an object keyed by field ID with either an approve or reject decision. A missing required answer, an unknown field, or an invalid value returns HTTP 400 with `reason.code` set to `ANSWERS_INVALID`. The response includes `reason.fieldIds` for field-level failures. Supplying answers for an approval without a schema returns HTTP 400 with `ANSWERS_NOT_ACCEPTED`. Either refusal leaves the decision open.
+Send `answers` as an object keyed by field ID with either an approve or reject decision. A missing required answer, an unknown field, or an invalid value returns HTTP 400 with `reason.code` set to `ANSWERS_INVALID`. The response reports invalid or missing schema fields in `reason.fieldIds` and counts any unknown fields in `reason.unknownFieldCount`. Supplying answers for an approval without a schema returns HTTP 400 with `ANSWERS_NOT_ACCEPTED`. Either refusal leaves the decision open.
 
-Flowsafe stores the validated values in the same database update as the decision. The default resume body includes them under `answers` when supplied. Include that field in the step's resume schema. Approval decision audit events include the submitted field IDs.
+Flowsafe stores the validated values in the same database update as the decision. Include `flowsafe.approvalAnswers` in the step’s resume schema and read the values from `resumeData['flowsafe.approvalAnswers']`. The default approval resume sets this key when the reviewer supplies answers, and the public raw resume route refuses it. Treat `resumeData.answers` as caller input. Approval decision audit events include the submitted field IDs.
 
 ## Derive grants from stored decisions
 

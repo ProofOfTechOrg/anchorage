@@ -615,7 +615,11 @@ export interface BatchDecideItem {
     | 'invalid'
     | 'unavailable'
     | 'error';
-  reason?: { readonly code: string; readonly fieldIds?: string[] };
+  reason?: {
+    readonly code: string;
+    readonly fieldIds?: string[];
+    readonly unknownFieldCount?: number;
+  };
 }
 
 /**

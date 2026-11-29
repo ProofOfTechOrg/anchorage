@@ -73,6 +73,15 @@ describe('validateAnswerSchema', () => {
       { version: 1, fields: [{ ...number, min: 2, max: 1 }] },
     ],
     [
+      'a required integer range without an integer',
+      {
+        version: 1,
+        fields: [
+          { ...number, required: true, integer: true, min: 0.1, max: 0.9 },
+        ],
+      },
+    ],
+    [
       'a text minimum above the maximum',
       { version: 1, fields: [{ ...text, minLength: 3, maxLength: 2 }] },
     ],
@@ -157,7 +166,6 @@ describe('validateAnswers', () => {
   });
 
   it.each([
-    ['an unknown field id', { channels: ['email'], extra: true }, ['extra']],
     ['duplicate choices', { channels: ['email', 'email'] }, ['channels']],
     ['a non-array multiple choice', { channels: 'email' }, ['channels']],
     ['an unknown option id', { channels: ['unknown'] }, ['channels']],
@@ -183,6 +191,20 @@ describe('validateAnswers', () => {
   ])('refuses %s with field ids', (_case, answers, fieldIds) => {
     expect(() => validateAnswers(schema, answers)).toThrow(
       expect.objectContaining({ name: 'AnswersInvalidError', fieldIds }),
+    );
+  });
+
+  it('reports unknown fields by count and keeps known invalid field IDs', () => {
+    expect(() =>
+      validateAnswers(schema, { extra: true, ['x'.repeat(20_000)]: true }),
+    ).toThrow(
+      expect.objectContaining({
+        reason: {
+          code: 'ANSWERS_INVALID',
+          fieldIds: ['channels'],
+          unknownFieldCount: 2,
+        },
+      }),
     );
   });
 

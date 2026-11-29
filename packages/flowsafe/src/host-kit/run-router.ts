@@ -11,6 +11,7 @@ import {
   type ExecutionPrincipalKind,
   RUN_START_ROLES,
 } from '../approval-api/index.js';
+import { APPROVAL_ANSWERS_RESUME_KEY } from '../do-runner/constants.js';
 import {
   refusalReason,
   refusalStatus,
@@ -706,14 +707,26 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
         runId
       ) {
         const body = (await readJson(request)) ?? {};
-        // The refusal names no other key: a caller's key can be as long as
-        // the body.
-        if (typeof body === 'object')
-          for (const [field, value] of Object.entries(body))
+        if (typeof body === 'object') {
+          for (const [field, value] of Object.entries(body)) {
+            if (
+              field === 'resumeData' &&
+              value !== null &&
+              typeof value === 'object' &&
+              Object.hasOwn(value, APPROVAL_ANSWERS_RESUME_KEY)
+            ) {
+              throw new RunRouteError(
+                400,
+                `resume data must not carry the reserved '${APPROVAL_ANSWERS_RESUME_KEY}' key`,
+              );
+            }
+            // A caller's key can be as long as the body.
             assertRunInputDepth(
               field === 'resumeData' ? field : 'a resume body field',
               value,
             );
+          }
+        }
         await options.beforeResume?.(context, workflowId, runId, body);
         return json(
           await options.resume(

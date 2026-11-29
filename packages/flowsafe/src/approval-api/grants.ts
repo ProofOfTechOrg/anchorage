@@ -52,6 +52,7 @@
 // a suspension nothing was decided for) therefore finds no grant — fail
 // closed.
 
+import { APPROVAL_ANSWERS_RESUME_KEY } from '../do-runner/constants.js';
 import type {
   RequestContextProvider,
   ResumeRunOptions,
@@ -248,7 +249,8 @@ export function defaultResumeData(
   const data: Record<string, unknown> = { approved: decision === 'approve' };
   if (record.comment !== undefined) data.comment = record.comment;
   if (record.decidedBy !== undefined) data.decidedBy = record.decidedBy;
-  if (record.answers !== undefined) data.answers = record.answers;
+  if (record.answers !== undefined)
+    data[APPROVAL_ANSWERS_RESUME_KEY] = record.answers;
   return data;
 }
 

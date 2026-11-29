@@ -3164,6 +3164,7 @@ describe('createThreadAgentHost', () => {
         threadId: 'acme_thread',
         resourceId: RESOURCE_ID,
       }),
+      undefined,
     );
     expect(approvalScopes).toHaveLength(1);
   });

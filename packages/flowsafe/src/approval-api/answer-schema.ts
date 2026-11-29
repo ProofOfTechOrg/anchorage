@@ -24,12 +24,20 @@ export class AnswersInvalidError extends DoStatusError {
   readonly reason: {
     readonly code: 'ANSWERS_INVALID';
     readonly fieldIds: string[];
+    readonly unknownFieldCount?: number;
   };
 
-  constructor(readonly fieldIds: string[]) {
+  constructor(
+    readonly fieldIds: string[],
+    unknownFieldCount = 0,
+  ) {
     super('answers do not match the approval schema');
     this.name = 'AnswersInvalidError';
-    this.reason = { code: 'ANSWERS_INVALID', fieldIds };
+    this.reason = {
+      code: 'ANSWERS_INVALID',
+      fieldIds,
+      ...(unknownFieldCount > 0 ? { unknownFieldCount } : {}),
+    };
   }
 }
 
@@ -177,8 +185,12 @@ function answerField(value: unknown): AnswerField {
       const min = optionalNumber(field.min);
       const max = optionalNumber(field.max);
       const { integer } = field;
+      const lowerBound =
+        required && integer === true && min !== undefined
+          ? Math.ceil(min)
+          : min;
       if (
-        (min !== undefined && max !== undefined && min > max) ||
+        (lowerBound !== undefined && max !== undefined && lowerBound > max) ||
         (integer !== undefined && typeof integer !== 'boolean')
       ) {
         throw new InvalidAnswerSchemaError();
@@ -280,9 +292,15 @@ export function validateAnswers(
   const fields = new Map(schema.fields.map((field) => [field.id, field]));
   const invalid = new Set<string>();
   const entries = new Map<string, AnswerValues[string]>();
-  for (const [id, value] of Object.entries(object)) {
+  let unknownFieldCount = 0;
+  for (const id of Object.keys(object)) {
     const field = fields.get(id);
-    if (!field || !matchesField(field, value)) {
+    if (!field) {
+      unknownFieldCount += 1;
+      continue;
+    }
+    const value = object[id];
+    if (!matchesField(field, value)) {
       invalid.add(id);
     } else {
       entries.set(id, Array.isArray(value) ? [...value] : value);
@@ -291,7 +309,9 @@ export function validateAnswers(
   for (const field of schema.fields) {
     if (field.required && !entries.has(field.id)) invalid.add(field.id);
   }
-  if (invalid.size > 0) throw new AnswersInvalidError([...invalid]);
+  if (invalid.size > 0 || unknownFieldCount > 0) {
+    throw new AnswersInvalidError([...invalid], unknownFieldCount);
+  }
 
   const canonical = Object.fromEntries(entries);
   if (!withinJsonLimit(canonical)) throw new AnswersInvalidError([]);

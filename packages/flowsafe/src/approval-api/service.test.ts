@@ -908,7 +908,7 @@ describe('ApprovalService decision answers', () => {
         resumeData: {
           approved: true,
           decidedBy: REVIEWER.id,
-          answers: { note: 'ready to proceed' },
+          'flowsafe.approvalAnswers': { note: 'ready to proceed' },
         },
       }),
     );
@@ -960,7 +960,7 @@ describe('ApprovalService decision answers', () => {
         resumeData: {
           approved: false,
           decidedBy: REVIEWER.id,
-          answers: { note: 'requires revision' },
+          'flowsafe.approvalAnswers': { note: 'requires revision' },
         },
       }),
     );

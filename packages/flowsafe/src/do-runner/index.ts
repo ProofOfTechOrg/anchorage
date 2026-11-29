@@ -11,7 +11,10 @@ export type {
   HubDurableObjectState,
   WebSocketLike,
 } from './cf-types.js';
-export { SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY } from './constants.js';
+export {
+  APPROVAL_ANSWERS_RESUME_KEY,
+  SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY,
+} from './constants.js';
 export type {
   D1StorageOptions,
   PurgeExpiredBackgroundTasksOptions,
