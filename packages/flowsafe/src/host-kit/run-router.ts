@@ -158,6 +158,11 @@ export interface RunRouterOptions {
       body: { answers: unknown; idempotencyKey: string },
     ): Promise<EarlyQuestionAnswer | QuestionRecord>;
   };
+  /**
+   * Authorize submissions at the answer route. When the runner rechecks the
+   * policy with `context.storedSubmission`, resolve the submitter's current
+   * role from their identity before deciding.
+   */
   authorizeAnswer?: AuthorizeAnswer;
   /** Optional for compatibility; when supplied, mounts POST .../terminate. */
   terminate?: (

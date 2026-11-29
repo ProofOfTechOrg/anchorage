@@ -21,7 +21,9 @@ import {
   isQuestionAnswerResumeData,
   QUESTION_ANSWER_RESUME_KEY,
   questionSuspendPayload,
+  readEarlyAnswer,
 } from './questions.js';
+import { QUESTION_EARLY_ANSWERS_TABLE } from './run-storage-tables.js';
 import { MIN_SUSPENSION_DEADLINE_MS } from './suspension-deadline.js';
 
 const schema: AnswerSchema = {
@@ -53,12 +55,14 @@ async function questionHarness({
   reask = false,
   deadlineMs,
   beforeAsk,
+  rejectResume = false,
   authorizeAnswer = () => true,
   audit,
 }: {
   reask?: boolean;
   deadlineMs?: number;
   beforeAsk?: () => Promise<void>;
+  rejectResume?: boolean;
   authorizeAnswer?: DurableObjectRunLifecycleHooks['authorizeAnswer'];
   audit?: DurableObjectRunLifecycleHooks['audit'];
 } = {}) {
@@ -83,7 +87,9 @@ async function questionHarness({
         inputSchema,
         outputSchema,
         suspendSchema: z.record(z.string(), z.unknown()),
-        resumeSchema: z.record(z.string(), z.unknown()),
+        resumeSchema: z
+          .record(z.string(), z.unknown())
+          .refine(() => !rejectResume),
         execute: async ({ resumeData, suspend, requestContext }) => {
           if (!resumeData) {
             await beforeAsk?.();
@@ -111,7 +117,7 @@ async function questionHarness({
     .commit();
 
   const journal = durableKeyValueStorageFixture();
-  const runner = new (class extends DurableObjectRunner<{
+  class QuestionRunner extends DurableObjectRunner<{
     DB: typeof db;
     DEPLOYMENT_TENANT: string;
     DEPLOYMENT_IDENTITY_SECRET: string;
@@ -132,11 +138,17 @@ async function questionHarness({
         abandonApprovals: async () => undefined,
       };
     }
-  })(journal.state, {
+  }
+  const env = {
     DB: db,
     DEPLOYMENT_TENANT: deployment,
     DEPLOYMENT_IDENTITY_SECRET: TEST_DEPLOYMENT_IDENTITY_SECRET,
-  });
+  };
+  let runner = new QuestionRunner(journal.state, env);
+  const restartRunner = () => {
+    runner = new QuestionRunner(journal.state, env);
+    return runner;
+  };
   const topology = createDoRunTopology(
     {
       idFromName: (name) => name,
@@ -164,6 +176,7 @@ async function questionHarness({
     db,
     earlyAnswer,
     journal,
+    restartRunner,
     resumed,
     runtime,
     runner,
@@ -294,26 +307,83 @@ it('replays and conflicts on the answered suspension after the question is re-as
 
 it('resumes an answered suspension on a status read after a resume failure', async () => {
   const { answer, resumed, runtime, topology } = await fixture();
+  const firstAttemptAt = Date.now();
+  const now = vi.spyOn(Date, 'now').mockReturnValue(firstAttemptAt);
   vi.spyOn(runtime, 'resume').mockRejectedValueOnce(new Error('resume failed'));
 
-  await expect(answer(validAnswers)).rejects.toMatchObject({ status: 500 });
-  await expect(
-    topology.questions.get('workflow', 'run', 'priority'),
-  ).resolves.toMatchObject({ state: 'answered', answers: validAnswers });
-  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
-    status: 'success',
-    result: { priority: 'normal' },
-  });
+  try {
+    await expect(answer(validAnswers)).rejects.toMatchObject({ status: 500 });
+    await expect(
+      topology.questions.get('workflow', 'run', 'priority'),
+    ).resolves.toMatchObject({ state: 'answered', answers: validAnswers });
+    now.mockReturnValue(firstAttemptAt + 60_000);
+    await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+      status: 'success',
+      result: { priority: 'normal' },
+    });
 
-  await expect(answer(validAnswers)).resolves.toMatchObject({
-    state: 'answered',
-    answers: validAnswers,
-  });
-  expect(resumed).toHaveBeenCalledOnce();
-  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
-    status: 'success',
-    result: { priority: 'normal' },
-  });
+    await expect(answer(validAnswers)).resolves.toMatchObject({
+      state: 'answered',
+      answers: validAnswers,
+    });
+    expect(resumed).toHaveBeenCalledOnce();
+    await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+      status: 'success',
+      result: { priority: 'normal' },
+    });
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it.each([
+  'answered',
+  'expired',
+] as const)('fails the run after five attempts when resumeSchema rejects the %s envelope', async (state) => {
+  const { answer, journal, restartRunner, resumed, runner, runtime, topology } =
+    await fixture({
+      rejectResume: true,
+      deadlineMs: state === 'expired' ? MIN_SUSPENSION_DEADLINE_MS : undefined,
+    });
+  const resume = vi.spyOn(runtime, 'resume');
+  const dueAt = await journal.storage.getAlarm?.();
+  if (state === 'expired' && dueAt == null)
+    throw new Error('question deadline was not armed');
+  let time = dueAt ?? Date.now();
+  const now = vi.spyOn(Date, 'now').mockReturnValue(time);
+  try {
+    if (state === 'answered') {
+      await expect(answer(validAnswers)).rejects.toMatchObject({
+        status: 400,
+      });
+    } else {
+      await runner.alarm();
+    }
+    await expect(
+      topology.questions.get('workflow', 'run', 'priority'),
+    ).resolves.toMatchObject({ state });
+    const restarted = restartRunner();
+    const retryDelays = [60_000, 120_000, 240_000, 480_000];
+    for (const [index, delay] of retryDelays.entries()) {
+      await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+        status: 'suspended',
+      });
+      expect(resume).toHaveBeenCalledTimes(index + 1);
+      time += delay;
+      now.mockReturnValue(time);
+      await restarted.alarm();
+    }
+    await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+      status: 'failed',
+      errorEnvelope: { code: 'QUESTION_RESUME_FAILED' },
+    });
+    expect(resume).toHaveBeenCalledTimes(5);
+    expect(resumed).not.toHaveBeenCalled();
+    await expect(journal.storage.getAlarm?.()).resolves.toBeNull();
+  } finally {
+    now.mockRestore();
+    resume.mockRestore();
+  }
 });
 
 it('leaves human notification inventory empty when a question opens without a drain', async () => {
@@ -379,6 +449,7 @@ it('retains an early answer and authorizes it against the first suspension befor
       resumeCount: 0,
     }),
     principal,
+    { storedSubmission: true },
   );
   expect(resumed).toHaveBeenCalledOnce();
   await expect(earlyAnswer(validAnswers)).rejects.toMatchObject({
@@ -417,6 +488,111 @@ it.each([
     detail: { fieldIds },
   });
   expect(resumed).not.toHaveBeenCalled();
+});
+
+it('discards a retained answer when authorization throws and accepts a live answer', async () => {
+  const audit = vi.fn();
+  const { db, earlyAnswer, journal, release, started, topology } =
+    await beforeQuestion({
+      audit,
+      authorizeAnswer: () => {
+        throw new Error('directory lookup failed');
+      },
+    });
+  try {
+    await earlyAnswer(validAnswers);
+  } finally {
+    release();
+    await started;
+  }
+  expect(journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'suspended',
+  });
+  const question = await topology.questions.get('workflow', 'run', 'priority');
+  if (!question) throw new Error('question record is missing');
+  await expect(readEarlyAnswer(db, question)).resolves.toBeNull();
+  await expect(
+    topology.questions.answer(question, principal, {
+      answers: { priority: 'urgent' },
+      idempotencyKey: 'live-1',
+    }),
+  ).resolves.toMatchObject({
+    state: 'answered',
+    answers: { priority: 'urgent' },
+  });
+  expect(audit).toHaveBeenCalledExactlyOnceWith({
+    action: 'question.early-answer',
+    actor: { id: 'operator', role: 'operator' },
+    resource: 'question:workflow:run:priority',
+    decision: 'error',
+    reason: 'authorization failed',
+    detail: { fieldIds: [] },
+  });
+});
+
+it('discards a retained answer with an unreadable principal and expires the question', async () => {
+  const audit = vi.fn();
+  const { db, earlyAnswer, journal, release, runner, started, topology } =
+    await beforeQuestion({ audit, deadlineMs: MIN_SUSPENSION_DEADLINE_MS });
+  try {
+    await earlyAnswer(validAnswers);
+    await db
+      .prepare(
+        `UPDATE ${QUESTION_EARLY_ANSWERS_TABLE} SET answered_by_context = ?`,
+      )
+      .bind('{')
+      .run();
+  } finally {
+    release();
+    await started;
+  }
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'suspended',
+  });
+  const dueAt = await journal.storage.getAlarm?.();
+  if (dueAt == null) throw new Error('question deadline was not armed');
+  const now = vi.spyOn(Date, 'now').mockReturnValue(dueAt);
+  try {
+    await runner.alarm();
+    await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+      status: 'success',
+      result: { priority: 'expired' },
+    });
+    expect(audit).toHaveBeenCalledExactlyOnceWith({
+      action: 'question.early-answer',
+      actor: null,
+      resource: 'question:workflow:run:priority',
+      decision: 'error',
+      reason: 'invalid stored submission',
+      detail: { fieldIds: [] },
+    });
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it('lets the host deny a retained answer using the submitter’s current role', async () => {
+  const roles = new Map([['operator', 'operator']]);
+  const { earlyAnswer, release, started, topology } = await beforeQuestion({
+    authorizeAnswer: (_question, submitter, context) =>
+      submitter.kind === 'human' &&
+      (context?.storedSubmission ? roles.get(submitter.id) : submitter.role) ===
+        'operator',
+  });
+  try {
+    await earlyAnswer(validAnswers);
+    roles.set('operator', 'viewer');
+  } finally {
+    release();
+    await started;
+  }
+  await expect(topology.status('workflow', 'run')).resolves.toMatchObject({
+    status: 'suspended',
+  });
+  await expect(
+    topology.questions.get('workflow', 'run', 'priority'),
+  ).resolves.toMatchObject({ state: 'open' });
 });
 
 it('caps pending early answers at 32 per run', async () => {
@@ -467,6 +643,7 @@ it('delivers the stored answer when it wins before a due deadline can resume', a
     );
     const submission = answer(validAnswers);
     await expect(submission).rejects.toMatchObject({ status: 500 });
+    now.mockReturnValue(dueAt + 60_000);
     await runner.alarm();
     await expect(
       topology.questions.get('workflow', 'run', 'priority'),

@@ -10597,8 +10597,11 @@ function holdingRuntime(
  * Run a wake with the clock past the six minutes a run row must stay untouched
  * before the run object settles a stopped leg's run.
  */
-async function afterLegSilence<T>(wake: () => Promise<T>): Promise<T> {
-  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 360_001);
+async function afterLegSilence<T>(
+  wake: () => Promise<T>,
+  since = Date.now(),
+): Promise<T> {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(since + 360_001);
   try {
     return await wake();
   } finally {
@@ -10672,7 +10675,7 @@ describe('DurableObjectRunner cooperative pause', () => {
         },
       );
       const schema = z.object({});
-      const workflow = app
+      app
         .createWorkflow({
           id: workflowId,
           inputSchema: schema,
@@ -10732,7 +10735,7 @@ describe('DurableObjectRunner cooperative pause', () => {
         )
         .commit();
       const runner = new TestRunner(state, { ...env, runtime: app.runtime });
-      return { runner, runtime: app.runtime, workflow };
+      return { runner, runtime: app.runtime };
     };
     const initial = build();
     const start = (deadlineMs?: number) =>
@@ -10793,7 +10796,7 @@ describe('DurableObjectRunner cooperative pause', () => {
     { isolate: 'same', skipCanceled: false },
     { isolate: 'fresh', skipCanceled: false },
     { isolate: 'same', skipCanceled: true },
-  ] as const)('finishes the current entry and restarts at the next entry on the $isolate runtime (skip canceled snapshot: $skipCanceled)', async ({
+  ] as const)('finishes the current entry, pauses, and restarts at the next entry on the $isolate runtime (skip canceled snapshot: $skipCanceled)', async ({
     isolate,
     skipCanceled,
   }) => {
@@ -10834,6 +10837,15 @@ describe('DurableObjectRunner cooperative pause', () => {
       context: { hold: { status: 'success' } },
     });
     expect(paused.requestContext?.[LEG_OUTCOME_CONTEXT_KEY]).toBeUndefined();
+
+    const persistedPause = lifecycleFromRequestContext(
+      paused.requestContext,
+    )?.pause;
+    expect(persistedPause).toMatchObject({
+      requestedAt: expect.any(Number),
+      pausedAt: expect.any(Number),
+      generation: 3,
+    });
 
     const runner = isolate === 'same' ? h.runner : h.build().runner;
     const topology = createDoRunTopology(
@@ -11249,7 +11261,7 @@ describe('DurableObjectRunner cooperative pause', () => {
       post(`${path}/resume`, {
         step: 'hold',
         resumeData: { approved: true },
-        expectedSuspension: expectedSuspensionFor(record),
+        ...expectedSuspensionFor(record),
       }),
     );
     expect(replay.status).toBe(409);
@@ -12249,9 +12261,8 @@ describe('DurableObjectRunner interrupted legs', () => {
         inputData: {},
       }),
     );
-    const due = vi
-      .spyOn(Date, 'now')
-      .mockReturnValue(Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000);
+    const deadlineWakeAt = Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000;
+    const due = vi.spyOn(Date, 'now').mockReturnValue(deadlineWakeAt);
     try {
       void live.alarm();
       await entered.promise;
@@ -12265,7 +12276,7 @@ describe('DurableObjectRunner interrupted legs', () => {
     });
 
     // #when
-    await afterLegSilence(() => evicted.alarm());
+    await afterLegSilence(() => evicted.alarm(), deadlineWakeAt);
 
     // #then
     expect(

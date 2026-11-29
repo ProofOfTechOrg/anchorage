@@ -42,9 +42,14 @@ import { SUSPENSION_QUESTION_PAYLOAD_KEY } from './suspension-kinds.js';
 export type { QuestionRecord };
 export { QUESTION_ANSWER_RESUME_KEY };
 
+/**
+ * For a stored submission, resolve the submitter's current role before
+ * authorizing. The principal's recorded role reflects submission time.
+ */
 export type AuthorizeAnswer = (
   question: QuestionRecord | EarlyQuestionAnswer,
   principal: ExecutionPrincipal,
+  context?: { storedSubmission: true },
 ) => boolean | Promise<boolean>;
 
 export interface QuestionAnswerResumeData {
@@ -534,11 +539,16 @@ export async function retainEarlyAnswer(
 export async function readEarlyAnswer(
   db: ApprovalDatabase,
   question: QuestionAddress & QuestionFingerprint,
-): Promise<{
-  answers: unknown;
-  principal: ExecutionPrincipal;
-  idempotencyKey: string;
-} | null> {
+): Promise<
+  | {
+      state: 'ready';
+      answers: unknown;
+      principal: ExecutionPrincipal;
+      idempotencyKey: string;
+    }
+  | { state: 'invalid'; principal?: ExecutionPrincipal }
+  | null
+> {
   let row: EarlyAnswerRow | null;
   try {
     row = await db
@@ -552,20 +562,26 @@ export async function readEarlyAnswer(
     throw error;
   }
   if (!row) return null;
-  const principal = decodeExecutionPrincipal(
-    JSON.stringify({
-      ...record(JSON.parse(row.answered_by_context)),
-      kind: row.answered_by_kind,
-      id: row.answered_by_id,
-    }),
-  );
-  if (!principal)
-    throw new Error('retained question answer has an invalid principal');
-  return {
-    answers: JSON.parse(row.answers) as unknown,
-    principal,
-    idempotencyKey: row.idempotency_key,
-  };
+  let principal: ExecutionPrincipal | undefined;
+  try {
+    principal = decodeExecutionPrincipal(
+      JSON.stringify({
+        ...record(JSON.parse(row.answered_by_context)),
+        kind: row.answered_by_kind,
+        id: row.answered_by_id,
+      }),
+    );
+    if (!principal) return { state: 'invalid' };
+    const answers: unknown = JSON.parse(row.answers);
+    return {
+      state: 'ready',
+      answers,
+      principal,
+      idempotencyKey: row.idempotency_key,
+    };
+  } catch {
+    return { state: 'invalid', principal };
+  }
 }
 
 export async function deleteEarlyAnswer(
