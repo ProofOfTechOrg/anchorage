@@ -1076,6 +1076,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     entry: ChildRunLedgerEntry,
     selected: AuthoritativeStartState,
   ): Promise<void> {
+    if (
+      selected.kind !== 'result' ||
+      !isTerminalRunStatus(selected.summary.status)
+    )
+      throw new RunStateUnreadableError(
+        entry.childWorkflowId,
+        entry.childRunId,
+      );
     const lineage = parseRunLineage(
       selected.snapshot.requestContext?.[RUN_LINEAGE_CONTEXT_KEY],
     );
