@@ -604,6 +604,7 @@ async function patchLifecycleRow(
         ELSE json_extract(snapshot, '$.status') = ?6
           AND ${lifecycleSql('snapshot', 'revision')} IS ?7
           AND ${STORED_UNSETTLED_SQL}
+          AND ${lifecycleSql('snapshot', 'transitionIntent.childCascadeStarted')} IS NULL
           AND NOT ${disputedSql('snapshot')}
           AND (?8 IS NULL OR (snapshot -> ${lifecyclePath()}) IS json(?8))
         END
@@ -728,6 +729,7 @@ function decisionSql(rule: string): string {
 function settledRowGuardSql(stored: string, incoming: string): string {
   return `CASE
     WHEN NOT json_valid(${stored}) THEN 0
+    WHEN ${lifecycleSql(stored, 'transitionIntent.childCascadeStarted')} IS NOT NULL THEN 0
     WHEN NOT json_valid(${incoming}) THEN ${unsettledSql(stored)}
     ELSE ${sameStartSql(stored, incoming)}
       AND ((${unsettledSql(stored)})
@@ -891,7 +893,8 @@ async function persistPausedSnapshot(
  * JSON SQLite cannot read, which touchRunRow decides on the row's lifecycle.
  */
 function storedLiveSql(stored: string): string {
-  return `CASE WHEN json_valid(${stored}) THEN (${unsettledSql(stored)}) END`;
+  return `CASE WHEN json_valid(${stored}) THEN (${unsettledSql(stored)})
+    AND ${lifecycleSql(stored, 'transitionIntent.childCascadeStarted')} IS NULL END`;
 }
 
 const STORED_LIVE_SQL = storedLiveSql('snapshot');

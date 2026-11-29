@@ -183,7 +183,7 @@ interface PendingStart {
  * DurableAgentDefaults.AGENTIC_LOOP). Exposed so hosts and tests can reference
  * the registered id without a magic string.
  */
-export const DURABLE_AGENTIC_LOOP_WORKFLOW_ID = 'durable-agentic-loop';
+export { DURABLE_AGENTIC_LOOP_WORKFLOW_ID } from '../durable-agent-workflow-id.js';
 
 const UNOWNED_INPUT_PERSIST_TIMEOUT_MS = 5_000;
 const UNREGISTERED_RUN_REFUSAL_PREFIX =

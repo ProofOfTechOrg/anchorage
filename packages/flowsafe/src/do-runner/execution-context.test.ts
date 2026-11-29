@@ -21,6 +21,7 @@ const EXPECTED_RESERVED_EXECUTION_CONTEXT_KEYS = [
   'flowsafe.questionAnswer',
   'flowsafe.runProvenance',
   'flowsafe.runLifecycle',
+  'flowsafe.runLineage',
   'flowsafe.legOutcome',
   'startReservation',
   'runId',

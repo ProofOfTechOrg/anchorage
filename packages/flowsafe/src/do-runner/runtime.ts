@@ -19,6 +19,7 @@
 // cross-instance serialization comes from routing one DO instance per run
 // (see durable-object.ts).
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Agent, ToolsInput } from '@mastra/core/agent';
 import type { IMastraLogger } from '@mastra/core/logger';
 import { Mastra } from '@mastra/core/mastra';
@@ -85,6 +86,10 @@ import { mastraRegistryEntries } from './mastra-registry.js';
 import { isPathSafeId } from './path-safe-id.js';
 import type { HostPubSub } from './pubsub.js';
 import {
+  RUN_NOT_SUSPENDED,
+  SUSPENSION_CHANGED,
+} from './resume-refusal-codes.js';
+import {
   exceedsRunInputDepth,
   runInputDepthMessage,
 } from './run-input-depth.js';
@@ -120,6 +125,12 @@ import {
   terminalCleanupFor,
   terminalLegAbortReason,
 } from './run-lifecycle.js';
+import {
+  parseRunLineage,
+  projectRunLineage,
+  RUN_LINEAGE_CONTEXT_KEY,
+  type RunLineage,
+} from './run-lineage.js';
 import {
   decodeProgressRunProvenance,
   decodeResumeCounts,
@@ -189,7 +200,7 @@ export class UnknownRunError extends Error {
  */
 export class RunNotSuspendedError extends DoStatusError {
   readonly status = 409;
-  readonly reason = { code: 'RUN_NOT_SUSPENDED' } as const;
+  readonly reason = { code: RUN_NOT_SUSPENDED } as const;
 
   constructor(workflowId: string, runId: string, runStatus: RunStatus) {
     super(
@@ -205,7 +216,7 @@ export class RunNotSuspendedError extends DoStatusError {
  */
 export class SuspensionChangedError extends DoStatusError {
   readonly status = 409;
-  readonly reason = { code: 'SUSPENSION_CHANGED' } as const;
+  readonly reason = { code: SUSPENSION_CHANGED } as const;
 
   constructor(workflowId: string, runId: string, step: string) {
     super(
@@ -298,6 +309,9 @@ export class InvalidRunRequestError extends Error {
     this.name = 'InvalidRunRequestError';
   }
 }
+
+/** @internal The step's resume schema rejected the internally built envelope. */
+export class ChildAwaitResumeSchemaError extends InvalidRunRequestError {}
 
 export class PauseConflictError extends DoStatusError {
   readonly status = 409;
@@ -440,6 +454,11 @@ function asClientError(error: unknown): InvalidRunRequestError | undefined {
 export interface RunSummary {
   runId: string;
   status: RunStatus;
+  parentWorkflowId?: string;
+  parentRunId?: string;
+  rootWorkflowId?: string;
+  rootRunId?: string;
+  depth?: number;
   pauseRequestedAt?: number;
   pausedAt?: number;
   pausedBy?: RunLifecyclePrincipal;
@@ -612,8 +631,10 @@ function runProvenance(
 type ErasedRuntimeAgent = Agent<string, ToolsInput, unknown>;
 
 function summarize(
+  workflowId: string,
   runId: string,
   result: CoreRunResult,
+  lineage: RunLineage | undefined,
   counts?: ReadonlyMap<string, number>,
   requestedBy?: string,
   requestedByKind?: ExecutionPrincipalKind,
@@ -667,7 +688,7 @@ function summarize(
     summary.requestedByKind = requestedByKind;
   }
   if (deadlineAt !== undefined) summary.deadlineAt = deadlineAt;
-  return summary;
+  return { ...summary, ...projectRunLineage(workflowId, runId, lineage) };
 }
 
 // Storage may hand timestamps back as Date or as a serialized string
@@ -776,10 +797,17 @@ function byStep<T>(
 // detail.
 type SummaryState = Pick<
   WorkflowState,
-  'status' | 'result' | 'error' | 'steps' | 'requestContext' | 'suspendedPaths'
+  | 'status'
+  | 'result'
+  | 'error'
+  | 'steps'
+  | 'requestContext'
+  | 'suspendedPaths'
+  | 'isFromInMemory'
 > & { createdAt: Date | string; updatedAt: Date | string };
 
 function summarizeState(
+  workflowId: string,
   runId: string,
   state: SummaryState,
   provenance?: RunProvenance,
@@ -788,6 +816,13 @@ function summarizeState(
   const summary: RunSummary = {
     runId,
     status: lifecycle?.terminal?.status ?? state.status,
+    ...(state.isFromInMemory
+      ? {}
+      : projectRunLineage(
+          workflowId,
+          runId,
+          parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
+        )),
     createdAt: toIso(state.createdAt),
     updatedAt: toIso(state.updatedAt),
   };
@@ -843,6 +878,7 @@ function summarizeState(
 }
 
 function summaryFromSelectedSnapshot(
+  workflowId: string,
   runId: string,
   snapshot: WorkflowRunState,
   timestamps: { createdAt: string; updatedAt: string },
@@ -854,6 +890,7 @@ function summaryFromSelectedSnapshot(
       .map(([key, value]) => [key, cleanStepResult(value)]),
   ) as WorkflowState['steps'];
   return summarizeState(
+    workflowId,
     runId,
     {
       status: snapshot.status,
@@ -899,8 +936,22 @@ function summaryWithRequester(
  * tie-breaker: the runtime increments it on every resume, so no-payload
  * resumes cannot erase the first-vs-re-suspension distinction.
  */
+export interface ChildRunParent {
+  readonly workflowId: string;
+  readonly runId: string;
+  readonly rootRunId: string;
+  readonly depth: number;
+  readonly key: string;
+  readonly runRequester?: RunRequester;
+}
+
+export interface ChildRunLimits {
+  readonly maxDepth?: number;
+  readonly maxChildrenPerRun?: number;
+}
+
 export type RunLeg =
-  | { kind: 'start' }
+  | { kind: 'start'; parent?: ChildRunParent }
   | {
       kind: 'resume';
       step?: string[];
@@ -956,6 +1007,7 @@ function orderedRequestContext(
       key === BREAKWATER_CONNECTOR_EXECUTION_KEY ||
       key === RUN_PROVENANCE_CONTEXT_KEY ||
       key === RUN_LIFECYCLE_CONTEXT_KEY ||
+      key === RUN_LINEAGE_CONTEXT_KEY ||
       key === 'runId'
     ) {
       continue;
@@ -980,6 +1032,7 @@ function orderedRequestContext(
 export interface RunnerRuntimeOptions {
   storage: MastraCompositeStore;
   logger?: IMastraLogger | false;
+  childRuns?: ChildRunLimits;
   /** Consulted on every start, resume and restart. See RequestContextProvider. */
   requestContextForRun?: RequestContextProvider;
   /**
@@ -1077,12 +1130,19 @@ export type StartRunOptions = {
   readonly mutationEpoch?: number;
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly startIdentity?: StartIdentity;
+  /** @internal Derived by the child object's admission from its parent and ledger. */
+  readonly child?: {
+    readonly lineage: RunLineage;
+    readonly parentDeadlineAt?: number;
+  };
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly agentStart?: { readonly threaded: boolean };
   /** @internal Captured infrastructure authority; never request-context data. */
   readonly onPreparedStartIdentity?: (
     execution: RunExecutionIdentity,
   ) => void | Promise<void>;
+  /** @internal Runs after durable admission, before entering the engine. */
+  readonly onAdmittedStartIdentity?: StartRunOptions['onPreparedStartIdentity'];
   /** @internal Terminal request received before the runtime registered the leg. */
   readonly pendingTerminal?: () => PendingStartTerminal | undefined;
   /** @internal Captured infrastructure authority; never request-context data. */
@@ -1276,8 +1336,10 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     runRequester: rawRequester,
     mutationEpoch: rawEpoch,
     startIdentity: rawIdentity,
+    child: rawChild,
     agentStart: rawAgentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard: rawGuard,
     startReservation: rawReservation,
@@ -1304,6 +1366,19 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   const mutationEpoch = normalizeMutationEpoch(rawEpoch);
   const startIdentity =
     rawIdentity === undefined ? undefined : normalizeStartIdentity(rawIdentity);
+  let child: StartRunOptions['child'];
+  if (rawChild !== undefined) {
+    const lineage = parseRunLineage(rawChild.lineage);
+    const { parentDeadlineAt } = rawChild;
+    if (
+      !lineage ||
+      (parentDeadlineAt !== undefined &&
+        (!Number.isSafeInteger(parentDeadlineAt) || parentDeadlineAt < 0))
+    ) {
+      throw new InvalidRunRequestError('child start authority is malformed');
+    }
+    child = Object.freeze({ lineage, parentDeadlineAt });
+  }
   const startReservation =
     rawReservation === undefined
       ? undefined
@@ -1345,6 +1420,11 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
   ) {
     throw new InvalidRunRequestError('onPreparedStartIdentity is malformed');
   }
+  if (
+    onAdmittedStartIdentity !== undefined &&
+    typeof onAdmittedStartIdentity !== 'function'
+  )
+    throw new InvalidRunRequestError('onAdmittedStartIdentity is malformed');
   if (pendingTerminal !== undefined && typeof pendingTerminal !== 'function')
     throw new InvalidRunRequestError('pendingTerminal is malformed');
   let runOwnerGuard: StartRunOptions['runOwnerGuard'];
@@ -1431,8 +1511,10 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     idempotencyKey,
     mutationEpoch,
     startIdentity,
+    child,
     agentStart,
     onPreparedStartIdentity,
+    onAdmittedStartIdentity,
     pendingTerminal,
     runOwnerGuard,
     startReservation,
@@ -1448,7 +1530,12 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
 function lifecycleForStart(
   options: StartRunOptions,
 ): RunLifecycleState | undefined {
-  const deadlineAt = relativeDeadline(options.deadlineMs);
+  const requestedDeadlineAt = relativeDeadline(options.deadlineMs);
+  const parentDeadlineAt = options.child?.parentDeadlineAt;
+  const deadlineAt =
+    requestedDeadlineAt === undefined || parentDeadlineAt === undefined
+      ? (requestedDeadlineAt ?? parentDeadlineAt)
+      : Math.min(requestedDeadlineAt, parentDeadlineAt);
   const economicOperations = canonicalEconomicOperations(
     options.economicOperations,
   );
@@ -1475,6 +1562,7 @@ function effectiveLifecycle(
 ): RunLifecycleState | undefined {
   if (!persisted) return active;
   if (!active) return persisted;
+  if (persisted.transitionIntent?.childCascadeStarted) return persisted;
   // As lifecycleMergeSql decides: a stored intent never joins a lifecycle it
   // was not checked against.
   if (persisted.transitionIntent && hasDisputedSettlement(active))
@@ -1579,16 +1667,53 @@ type ActiveRun = {
   pendingTerminal?: PendingStartTerminal | null;
 };
 
+const activeWorkflowLeg = new AsyncLocalStorage<{
+  workflowId: string;
+  runId: string;
+  signal?: AbortSignal;
+  isActive(): boolean;
+}>();
+
+/** @internal The engine leg whose step is executing in this async context. */
+export function currentWorkflowLeg() {
+  return activeWorkflowLeg.getStore();
+}
+
 type TerminalTransitionOptions = {
   cas?: RunLifecycleCas;
   replayPrincipals?: readonly RunLifecyclePrincipal[];
   replayingPrincipal?: RunLifecyclePrincipal;
+  fallbackReplayPrincipal?: RunLifecyclePrincipal;
+  recordedIntentOnly?: boolean;
+  beforeCommit?: (
+    status: RunTerminalStatus,
+    commitIntent: () => Promise<void>,
+  ) => Promise<void>;
 };
 
 type TransitionRead = {
   state: WorkflowRunState;
   row?: RawWorkflowSnapshot;
 };
+
+function matchesSuspension(
+  step: string,
+  suspendedAt: number,
+  resumeCount: number,
+) {
+  return ({ state }: TransitionRead, provenance: RunProvenance | undefined) => {
+    const result = state.context?.[step];
+    const attempt: unknown = Array.isArray(result) ? result.at(-1) : result;
+    return (
+      Object.hasOwn(state.suspendedPaths ?? {}, step) &&
+      attempt !== null &&
+      typeof attempt === 'object' &&
+      'suspendedAt' in attempt &&
+      attempt.suspendedAt === suspendedAt &&
+      (new Map(provenance?.resumeCounts).get(step) ?? 0) === resumeCount
+    );
+  };
+}
 
 /** @internal An owning recovery's selected durable outcome. */
 export type RecoveredStart =
@@ -1656,6 +1781,7 @@ function assertClaimIdentity(
 }
 
 export class RunnerRuntime {
+  readonly #childRunLimits: Readonly<Required<ChildRunLimits>>;
   readonly #storage: MastraCompositeStore;
   readonly #logger: IMastraLogger | false;
   readonly #requestContextForRun?: RequestContextProvider;
@@ -1674,12 +1800,27 @@ export class RunnerRuntime {
   #mastra?: Mastra;
 
   constructor(options: RunnerRuntimeOptions) {
+    const { maxDepth = 4, maxChildrenPerRun = 16 } = options.childRuns ?? {};
+    if (
+      !Number.isSafeInteger(maxDepth) ||
+      maxDepth < 0 ||
+      !Number.isSafeInteger(maxChildrenPerRun) ||
+      maxChildrenPerRun < 0
+    ) {
+      throw new Error('child run limits must be nonnegative safe integers');
+    }
+    this.#childRunLimits = Object.freeze({ maxDepth, maxChildrenPerRun });
     this.#storage = options.storage;
     this.#logger = options.logger ?? false;
     this.#requestContextForRun = options.requestContextForRun;
     this.#pubsub = options.pubsub;
     this.#executionFence = options.executionFence;
     this.#startIdempotency = options.startIdempotency;
+  }
+
+  /** @internal Limits used by the run object when reserving children. */
+  get childRunLimits(): Readonly<Required<ChildRunLimits>> {
+    return this.#childRunLimits;
   }
 
   /**
@@ -2030,13 +2171,29 @@ export class RunnerRuntime {
           const lifecycle = lifecycleForStart(options);
           active.lifecycle = lifecycle;
           preflight = false;
+          const lineage = options.child?.lineage;
           const requestContext = await this.#requestContextFor(
             workflowId,
             runId,
-            { kind: 'start' },
+            lineage === undefined
+              ? { kind: 'start' }
+              : {
+                  kind: 'start',
+                  parent: Object.freeze({
+                    workflowId: lineage.parentWorkflowId,
+                    runId: lineage.parentRunId,
+                    rootRunId: lineage.rootRunId,
+                    depth: lineage.depth - 1,
+                    key: lineage.childKey,
+                    ...(options.runRequester === undefined
+                      ? {}
+                      : { runRequester: options.runRequester }),
+                  }),
+                },
             provenance,
             options.storedRequestContext,
             lifecycle,
+            lineage,
           );
           active.requestContext = requestContext;
           this.#enablePauseBoundary(active);
@@ -2147,14 +2304,23 @@ export class RunnerRuntime {
                   active.lifecycle = intent;
                   requestContext.set(RUN_LIFECYCLE_CONTEXT_KEY, intent);
                 }
+                if (initial && options.onAdmittedStartIdentity)
+                  await Reflect.apply(
+                    options.onAdmittedStartIdentity,
+                    undefined,
+                    [capturedExecution],
+                  );
                 active.run = run;
                 engineEntered = true;
                 // Mastra's WorkflowResult omits the engine's 'canceled' status.
-                const startPromise: Promise<CoreRunResult> = run.start({
-                  inputData: options.inputData,
-                  initialState: options.initialState,
-                  requestContext,
-                });
+                const startPromise: Promise<CoreRunResult> =
+                  this.#inWorkflowLeg(workflowId, runId, active, () =>
+                    run.start({
+                      inputData: options.inputData,
+                      initialState: options.initialState,
+                      requestContext,
+                    }),
+                  );
                 if (pending && !hasDisputedSettlement(active.lifecycle)) {
                   this.#terminalAbortIntents.set(activeKey, pending.status);
                   // Run.cancel reads storage before aborting, while start
@@ -2248,6 +2414,16 @@ export class RunnerRuntime {
     return this.#resume(workflowId, runId, options);
   }
 
+  /** @internal Resume from persisted child outcomes under a suspension fingerprint. */
+  resumeChildAwait(
+    workflowId: string,
+    runId: string,
+    options: ResumeRunOptions &
+      Required<Pick<ResumeRunOptions, 'expectedSuspension'>>,
+  ): Promise<RunSummary> {
+    return this.#resume(workflowId, runId, options, { kind: 'child-await' });
+  }
+
   async resumePaused(
     workflowId: string,
     runId: string,
@@ -2328,6 +2504,7 @@ export class RunnerRuntime {
           row,
         );
         return summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           {
             ...state,
@@ -2359,7 +2536,11 @@ export class RunnerRuntime {
         requestedByKind: principal.kind,
         legAbort: options.legAbort,
       },
-      { generation: options.expectedGeneration, onRestartState },
+      {
+        kind: 'restart',
+        generation: options.expectedGeneration,
+        onRestartState,
+      },
     );
   }
 
@@ -2367,14 +2548,19 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     options: ResumeRunOptions,
-    restart?: {
-      generation: number;
-      onRestartState?: (summary: RunSummary) => void;
-    },
+    mode?:
+      | { kind: 'child-await' }
+      | {
+          kind: 'restart';
+          generation: number;
+          onRestartState?: (summary: RunSummary) => void;
+        },
   ): Promise<RunSummary> {
+    const restart = mode?.kind === 'restart' ? mode : undefined;
     const { legAbort } = options;
     assertLegAbort(legAbort);
-    assertRunInputDepth('resumeData', options.resumeData);
+    if (mode?.kind !== 'child-await')
+      assertRunInputDepth('resumeData', options.resumeData);
     const expectedSuspension = captureExpectedSuspension(
       options.expectedSuspension,
     );
@@ -2536,14 +2722,19 @@ export class RunnerRuntime {
               }
               active.run = run;
               engineEntered = true;
-              const legPromise: Promise<CoreRunResult> =
-                restart === undefined
-                  ? run.resume({
-                      step: options.step,
-                      resumeData: options.resumeData,
-                      requestContext,
-                    })
-                  : run.restart({ requestContext });
+              const legPromise: Promise<CoreRunResult> = this.#inWorkflowLeg(
+                workflowId,
+                runId,
+                active,
+                () =>
+                  restart === undefined
+                    ? run.resume({
+                        step: options.step,
+                        resumeData: options.resumeData,
+                        requestContext,
+                      })
+                    : run.restart({ requestContext }),
+              );
               return { executionPromise: legPromise };
             },
           );
@@ -2596,8 +2787,10 @@ export class RunnerRuntime {
           if (summary.pauseGeneration !== undefined) return summary;
         }
         return summarize(
+          workflowId,
           runId,
           result,
+          parseRunLineage(state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY]),
           nextCounts,
           provenance.requestedBy,
           provenance.requestedByKind,
@@ -2642,6 +2835,12 @@ export class RunnerRuntime {
           );
           if (recovered) return recovered;
         }
+        if (
+          mode?.kind === 'child-await' &&
+          error instanceof Error &&
+          isSchemaViolation(error)
+        )
+          throw new ChildAwaitResumeSchemaError(error.message);
         throw asClientError(error) ?? error;
       } finally {
         restorePersistenceOverride?.();
@@ -2697,6 +2896,7 @@ export class RunnerRuntime {
       );
       onRestartState?.(
         summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           running,
           { ...row, updatedAt: new Date(now).toISOString() },
@@ -2735,6 +2935,7 @@ export class RunnerRuntime {
       row,
     );
     return summaryFromSelectedSnapshot(
+      row.workflowId,
       row.runId,
       paused,
       { ...row, updatedAt: new Date(now).toISOString() },
@@ -2804,7 +3005,13 @@ export class RunnerRuntime {
             pause.requestedBy.id !== requestedBy.id
           )
             throw new PauseConflictError();
-          return summaryFromSelectedSnapshot(runId, state, row, provenance);
+          return summaryFromSelectedSnapshot(
+            workflowId,
+            runId,
+            state,
+            row,
+            provenance,
+          );
         }
         if (state.status === 'paused')
           throw new PauseUnsupportedError(
@@ -2829,6 +3036,7 @@ export class RunnerRuntime {
           row,
         );
         return summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           {
             ...state,
@@ -2890,10 +3098,10 @@ export class RunnerRuntime {
           )
             throw read;
         }
-        const cancelTarget = () => {
+        const cancelTarget = (status = intendedStatus) => {
           if (!active?.run) return undefined;
-          this.#terminalAbortIntents.set(key, intendedStatus);
-          return { run: active.run, legAbort: active.legAbort, key };
+          this.#terminalAbortIntents.set(key, status);
+          return { run: active.run, legAbort: active.legAbort, key, status };
         };
         const lifecycle = effectiveLifecycle(
           read instanceof UnknownRunError
@@ -2920,6 +3128,16 @@ export class RunnerRuntime {
         }
         const { state, row } = read;
         const existingIntent = lifecycle?.transitionIntent;
+        if (existingIntent?.childCascadeStarted) {
+          if (
+            cas &&
+            (existingIntent.status !== intendedStatus ||
+              existingIntent.expectedRevision !== cas.expectedRevision ||
+              existingIntent.expectedDeadlineAt !== cas.expectedDeadlineAt)
+          )
+            return undefined;
+          return cancelTarget(existingIntent.status);
+        }
         if (
           existingIntent?.status === intendedStatus &&
           (cas === undefined ||
@@ -3000,7 +3218,7 @@ export class RunnerRuntime {
     }
     // After `run.cancel()` has aborted the engine run, so the engine's
     // cancellation precedes any abort error from a call in flight.
-    prepared.legAbort?.abort(terminalLegAbortReason(intendedStatus));
+    prepared.legAbort?.abort(terminalLegAbortReason(prepared.status));
     return true;
   }
 
@@ -3011,16 +3229,16 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
-    return this.#transitionTerminal(
-      workflowId,
-      runId,
-      'cancelled',
-      now,
-      undefined,
-      [principal, owner],
-      principal,
-    );
+    return this.#transitionTerminal(workflowId, runId, 'cancelled', now, {
+      replayPrincipals: [principal, owner],
+      replayingPrincipal: principal,
+      beforeCommit,
+    });
   }
 
   /** CAS-guarded deadline transition driven through the owner Durable Object. */
@@ -3041,7 +3259,9 @@ export class RunnerRuntime {
     ) {
       throw new InvalidRunRequestError('deadline transition CAS is malformed');
     }
-    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, cas);
+    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, {
+      cas,
+    });
   }
 
   /** Trusted host deadline transition with retry principals persisted atomically. */
@@ -3052,16 +3272,36 @@ export class RunnerRuntime {
     principal: RunLifecyclePrincipal,
     owner: RunLifecyclePrincipal,
     now = Date.now(),
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<RunLifecycleTransitionResult> {
-    return this.#transitionTerminal(
-      workflowId,
-      runId,
-      'timed_out',
-      now,
+    return this.#transitionTerminal(workflowId, runId, 'timed_out', now, {
       cas,
-      [principal, owner],
-      principal,
-    );
+      replayPrincipals: [principal, owner],
+      replayingPrincipal: principal,
+      beforeCommit,
+    });
+  }
+
+  /** @internal A verified parent cascade can end a child before its own deadline. */
+  cascadeTerminateAsPrincipal(
+    workflowId: string,
+    runId: string,
+    status: RunTerminalStatus,
+    owner: RunLifecyclePrincipal,
+    beforeCommit: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
+    { recordedIntentOnly = false }: { recordedIntentOnly?: boolean } = {},
+  ): Promise<RunLifecycleTransitionResult> {
+    return this.#transitionTerminal(workflowId, runId, status, Date.now(), {
+      beforeCommit,
+      fallbackReplayPrincipal: owner,
+      recordedIntentOnly,
+    });
   }
 
   async #transitionTerminal(
@@ -3069,22 +3309,22 @@ export class RunnerRuntime {
     runId: string,
     status: RunTerminalStatus,
     now: number,
-    cas?: RunLifecycleCas,
-    replayPrincipals?: readonly RunLifecyclePrincipal[],
-    replayingPrincipal?: RunLifecyclePrincipal,
+    options: TerminalTransitionOptions = {},
   ): Promise<RunLifecycleTransitionResult> {
     this.#getWorkflow(workflowId);
     return this.#withRunLock(workflowId, runId, async () => {
       const source = await this.#captureWorkflowStorage(workflowId);
-      return this.#retryOnRowChange(workflowId, runId, async () =>
-        this.#transitionTerminalLocked(
-          workflowId,
-          runId,
-          status,
-          now,
-          { cas, replayPrincipals, replayingPrincipal },
-          source,
-          await this.#readForTransition(source, workflowId, runId),
+      return this.#withLifecycleLock(workflowId, runId, () =>
+        this.#retryOnRowChange(workflowId, runId, async () =>
+          this.#transitionTerminalLocked(
+            workflowId,
+            runId,
+            status,
+            now,
+            options,
+            source,
+            await this.#readForTransition(source, workflowId, runId),
+          ),
         ),
       );
     });
@@ -3100,11 +3340,19 @@ export class RunnerRuntime {
     runId: string,
     status: RunTerminalStatus,
     now: number,
-    { cas, replayPrincipals, replayingPrincipal }: TerminalTransitionOptions,
+    {
+      cas,
+      replayPrincipals,
+      replayingPrincipal,
+      fallbackReplayPrincipal,
+      recordedIntentOnly,
+      beforeCommit,
+    }: TerminalTransitionOptions,
     source: CapturedWorkflowStorage,
-    { state, row }: TransitionRead,
+    read: TransitionRead,
   ): Promise<RunLifecycleTransitionResult> {
-    const lifecycle = lifecycleFromRequestContext(state.requestContext);
+    let { state, row } = read;
+    let lifecycle = lifecycleFromRequestContext(state.requestContext);
     if (lifecycle?.terminal) {
       if (
         replayingPrincipal &&
@@ -3132,6 +3380,19 @@ export class RunnerRuntime {
       };
     }
     const transitionIntent = lifecycle?.transitionIntent;
+    if (
+      recordedIntentOnly &&
+      (!transitionIntent?.childCascadeStarted ||
+        transitionIntent.status !== status)
+    ) {
+      throw new RunTerminalConflictError(
+        workflowId,
+        runId,
+        state.status as RunStatus,
+      );
+    }
+    if (transitionIntent?.childCascadeStarted && cas === undefined)
+      status = transitionIntent.status;
     const intentMatchesTransition =
       transitionIntent?.status === status &&
       (cas === undefined ||
@@ -3172,6 +3433,8 @@ export class RunnerRuntime {
           'run termination is blocked while an economic operation is disputed',
       });
     }
+    if (transitionIntent?.childCascadeStarted && !beforeCommit)
+      throw new RunStateUnreadableError(workflowId, runId);
     const currentStatus = state.status as RunStatus;
     const abortIntent = this.#terminalAbortIntents.get(
       this.#runKey(workflowId, runId),
@@ -3191,16 +3454,60 @@ export class RunnerRuntime {
     }
     const provenance = runProvenance(state);
     const fallbackPrincipal: RunLifecyclePrincipal =
-      provenance?.requestedBy && provenance.requestedByKind
+      fallbackReplayPrincipal ??
+      (provenance?.requestedBy && provenance.requestedByKind
         ? {
             kind: provenance.requestedByKind,
             id: provenance.requestedBy,
           }
-        : { kind: 'system', id: 'flowsafe-system' };
+        : { kind: 'system', id: 'flowsafe-system' });
     const principals = canonicalReplayPrincipals(
-      replayPrincipals ??
-        transitionIntent?.replayPrincipals ?? [fallbackPrincipal],
+      (transitionIntent?.childCascadeStarted
+        ? transitionIntent.replayPrincipals
+        : (replayPrincipals ?? transitionIntent?.replayPrincipals)) ?? [
+        fallbackPrincipal,
+      ],
     );
+    if (beforeCommit) {
+      await beforeCommit(status, async () => {
+        if (!row) throw new RunStateUnreadableError(workflowId, runId);
+        if (lifecycle?.transitionIntent?.childCascadeStarted) return;
+        // The exact-row write decides whether the intent may fence the leg.
+        // No child receives cancellation until that write succeeds.
+        const existing = intentMatchesTransition ? transitionIntent : undefined;
+        const intent = advanceLifecycle(lifecycle, {
+          transitionIntent: {
+            ...existing,
+            status,
+            requestedAt: existing?.requestedAt ?? now,
+            replayPrincipals: principals,
+            ...(cas
+              ? {
+                  expectedRevision: cas.expectedRevision,
+                  expectedDeadlineAt: cas.expectedDeadlineAt,
+                }
+              : {}),
+            childCascadeStarted: true,
+          },
+        });
+        state = await this.#persistLifecycle(
+          workflowId,
+          runId,
+          state,
+          intent,
+          now,
+          source,
+          row,
+        );
+        row = {
+          ...row,
+          snapshot: JSON.stringify(state),
+          updatedAt: new Date(now).toISOString(),
+        };
+        lifecycle = intent;
+      });
+      now = Date.now();
+    }
     const next = projectTerminalLifecycle(lifecycle, status, now, principals);
     await this.#persistLifecycle(
       workflowId,
@@ -3293,7 +3600,7 @@ export class RunnerRuntime {
   async status(workflowId: string, runId: string): Promise<RunSummary | null> {
     const state = await this.#workflowState(workflowId, runId);
     if (!state) return null;
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
   /**
@@ -3318,7 +3625,7 @@ export class RunnerRuntime {
     if (state.isFromInMemory === true) {
       throw new RunStateUnreadableError(workflowId, runId);
     }
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
   /** @internal Include ordinary v1 and unversioned data from the selected row. */
@@ -3594,6 +3901,7 @@ export class RunnerRuntime {
         }),
         snapshot,
         summary: summaryFromSelectedSnapshot(
+          workflowId,
           runId,
           snapshot,
           { createdAt: toIso(createdAt), updatedAt: toIso(updatedAt) },
@@ -3612,6 +3920,7 @@ export class RunnerRuntime {
             snapshot,
             provenance,
             summary: summaryFromSelectedSnapshot(
+              workflowId,
               runId,
               snapshot,
               { createdAt: toIso(createdAt), updatedAt: toIso(updatedAt) },
@@ -3762,13 +4071,15 @@ export class RunnerRuntime {
           }
           let selected = state;
           let transitioned = false;
-          let cleanup = terminalCleanupFor(
-            lifecycleFromRequestContext(state.snapshot.requestContext),
+          const lifecycle = lifecycleFromRequestContext(
+            state.snapshot.requestContext,
           );
+          let cleanup = terminalCleanupFor(lifecycle);
           if (state.kind === 'initial') {
             if (
               !this.#executionFence ||
               state.storage !== 'd1' ||
+              lifecycle?.transitionIntent?.childCascadeStarted ||
               state.provenance.initialAdmission !== true ||
               state.provenance.attemptToken !== attemptToken ||
               state.provenance.resumeCounts.length !== 0
@@ -4041,6 +4352,28 @@ export class RunnerRuntime {
       : operation();
   }
 
+  #inWorkflowLeg<T>(
+    workflowId: string,
+    runId: string,
+    active: ActiveRun,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const key = this.#runKey(workflowId, runId);
+    return activeWorkflowLeg.run(
+      {
+        workflowId,
+        runId,
+        signal: active.run?.abortController.signal,
+        isActive: () =>
+          this.#activeRuns.get(key) === active &&
+          !this.#terminalAbortIntents.has(key) &&
+          !active.pendingTerminal &&
+          active.run?.abortController.signal.aborted === false,
+      },
+      operation,
+    );
+  }
+
   /**
    * @internal Settle a run whose execution leg ended without a durable outcome.
    *
@@ -4063,6 +4396,10 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
     now = Date.now(),
+    beforeCommit?: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
   ): Promise<InterruptedRunSettlement> {
     this.#getWorkflow(workflowId);
     // Checked before queueing: a live leg holds the run lock for its whole
@@ -4098,32 +4435,33 @@ export class RunnerRuntime {
         // The write replaces the silent row, so it is built from that row; one
         // that moved since the decision above waits for the next wake.
         const current = snapshotOfRow(silent);
+        const currentLifecycle = lifecycleFromRequestContext(
+          current.requestContext,
+        );
         try {
-          if (recorded)
+          if (
+            current.status !== state.status ||
+            currentLifecycle?.revision !== lifecycle?.revision
+          )
+            return { kind: 'live' };
+          const currentRecorded =
+            currentLifecycle?.terminal ?? currentLifecycle?.transitionIntent;
+          if (recorded && !currentRecorded) return { kind: 'live' };
+          if (currentRecorded)
             return {
               kind: 'transition',
-              replayPrincipal: recorded
+              replayPrincipal: currentRecorded
                 .replayPrincipals[0] as RunLifecyclePrincipal,
               transition: await this.#transitionTerminalLocked(
                 workflowId,
                 runId,
-                recorded.status,
+                currentRecorded.status,
                 now,
-                {},
+                { beforeCommit },
                 source,
                 { state: current, row: silent },
               ),
             };
-          const currentLifecycle = lifecycleFromRequestContext(
-            current.requestContext,
-          );
-          if (
-            current.status !== state.status ||
-            currentLifecycle?.revision !== lifecycle?.revision ||
-            currentLifecycle?.terminal ||
-            currentLifecycle?.transitionIntent
-          )
-            return { kind: 'live' };
           const restartAttempt = currentLifecycle?.pause?.restartAttemptToken;
           if (restartAttempt !== undefined) {
             const summary = await this.#restorePausedRestart(
@@ -4172,7 +4510,7 @@ export class RunnerRuntime {
   }
 
   /** @internal Fail a question resume after exhausting its retry budget. */
-  async failQuestionResume(
+  failQuestionResume(
     workflowId: string,
     runId: string,
     {
@@ -4181,16 +4519,77 @@ export class RunnerRuntime {
       resumeCount,
     }: Pick<QuestionRecord, 'stepKey' | 'suspendedAt' | 'resumeCount'>,
   ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'questionResumeFailedAt',
+      matchesSuspension(stepKey, suspendedAt, resumeCount),
+    );
+  }
+
+  /** @internal Fail a child resume that could not advance its suspension. */
+  failChildAwaitResume(
+    workflowId: string,
+    runId: string,
+    {
+      step,
+      suspendedAt,
+      resumeCount,
+    }: {
+      step: string;
+      suspendedAt: number;
+      resumeCount: number;
+    },
+  ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'childAwaitResumeFailedAt',
+      matchesSuspension(step, suspendedAt, resumeCount),
+    );
+  }
+
+  /** @internal Fail an undeliverable child suspension at the leg boundary. */
+  failInvalidChildAwait(
+    workflowId: string,
+    runId: string,
+    invalid: (summary: RunSummary) => boolean,
+  ): Promise<RunSummary | undefined> {
+    return this.#failSuspendedRun(
+      workflowId,
+      runId,
+      'invalidChildAwaitAt',
+      ({ state, row }, provenance) => {
+        const timestamp = new Date(state.timestamp).toISOString();
+        return invalid(
+          summaryFromSelectedSnapshot(
+            workflowId,
+            runId,
+            state,
+            row ?? { createdAt: timestamp, updatedAt: timestamp },
+            provenance,
+          ),
+        );
+      },
+    );
+  }
+
+  async #failSuspendedRun(
+    workflowId: string,
+    runId: string,
+    marker: keyof typeof RUN_FAILURE_MARKERS,
+    matches: (
+      read: TransitionRead,
+      provenance: RunProvenance | undefined,
+    ) => boolean,
+  ): Promise<RunSummary | undefined> {
     const proof = await this.#assertResumeFence(workflowId, runId);
     return this.#withRunLock(workflowId, runId, () =>
       this.#withLifecycleLock(workflowId, runId, () =>
         this.#retryOnRowChange(workflowId, runId, async () => {
           const source = await this.#captureWorkflowStorage(workflowId);
-          const { state, row } = await this.#readForTransition(
-            source,
-            workflowId,
-            runId,
-          );
+          const read = await this.#readForTransition(source, workflowId, runId);
+          const { state, row } = read;
           const provenance = runProvenance(state);
           if (
             proof &&
@@ -4200,29 +4599,22 @@ export class RunnerRuntime {
           )
             throw new RunStateUnreadableError(workflowId, runId);
           const lifecycle = lifecycleFromRequestContext(state.requestContext);
-          const result = state.context?.[stepKey];
-          const attempt: unknown = Array.isArray(result)
-            ? result.at(-1)
-            : result;
-          const counts = new Map(provenance?.resumeCounts);
           if (
             state.status !== 'suspended' ||
             lifecycle?.terminal ||
             lifecycle?.transitionIntent ||
-            !Object.hasOwn(state.suspendedPaths ?? {}, stepKey) ||
-            attempt === null ||
-            typeof attempt !== 'object' ||
-            !('suspendedAt' in attempt) ||
-            attempt.suspendedAt !== suspendedAt ||
-            (counts.get(stepKey) ?? 0) !== resumeCount
+            !matches(read, provenance)
           )
             return undefined;
           const now = Date.now();
+          const patch: Partial<
+            Record<keyof typeof RUN_FAILURE_MARKERS, number>
+          > = { [marker]: now };
           await this.#persistLifecycle(
             workflowId,
             runId,
-            { ...state, ...failedByMarker('questionResumeFailedAt', now) },
-            advanceLifecycle(lifecycle, { questionResumeFailedAt: now }),
+            { ...state, ...failedByMarker(marker, now) },
+            advanceLifecycle(lifecycle, patch),
             now,
             source,
             row,
@@ -4355,6 +4747,7 @@ export class RunnerRuntime {
     provenance?: RunProvenance,
     storedRequestContext?: Record<string, unknown>,
     lifecycle?: RunLifecycleState,
+    lineage?: RunLineage,
   ): Promise<RequestContext> {
     const base: Record<string, unknown> = {
       [BREAKWATER_WORKFLOW_SCOPE_KEY]: workflowId,
@@ -4365,6 +4758,9 @@ export class RunnerRuntime {
     }
     if (lifecycle !== undefined) {
       base[RUN_LIFECYCLE_CONTEXT_KEY] = lifecycle;
+    }
+    if (lineage !== undefined) {
+      base[RUN_LINEAGE_CONTEXT_KEY] = lineage;
     }
     if (leg.kind === 'restart') {
       // Mastra fills missing keys from the prior snapshot.
@@ -4502,7 +4898,27 @@ export class RunnerRuntime {
       resumeCounts: [...nextCounts],
     };
     const storedLifecycle = lifecycleFromRequestContext(state.requestContext);
-    const replacementDeadline = relativeDeadline(deadlineMs);
+    const lineage = parseRunLineage(
+      state.requestContext?.[RUN_LINEAGE_CONTEXT_KEY],
+    );
+    let replacementDeadline = relativeDeadline(deadlineMs);
+    if (replacementDeadline !== undefined && lineage) {
+      const parent = await this.authoritativeStartState(
+        lineage.parentWorkflowId,
+        lineage.parentRunId,
+        { includeLegacy: true },
+      );
+      if (!parent)
+        throw new UnknownRunError(
+          lineage.parentWorkflowId,
+          lineage.parentRunId,
+        );
+      const parentDeadline = lifecycleFromRequestContext(
+        parent.snapshot.requestContext,
+      )?.deadlineAt;
+      if (parentDeadline !== undefined)
+        replacementDeadline = Math.min(replacementDeadline, parentDeadline);
+    }
     const replacementOperations =
       canonicalEconomicOperations(economicOperations);
     const lifecycle: RunLifecycleState | undefined =
@@ -4523,6 +4939,7 @@ export class RunnerRuntime {
       provenance,
       undefined,
       lifecycle,
+      lineage,
     );
     return {
       nextCounts,
@@ -4654,14 +5071,18 @@ export class RunnerRuntime {
     }
     const state = await this.#workflowState(workflowId, runId);
     if (!state) throw new UnknownRunError(workflowId, runId);
-    return this.#summaryFromState(runId, state);
+    return this.#summaryFromState(workflowId, runId, state);
   }
 
-  #summaryFromState(runId: string, state: WorkflowState): RunSummary {
+  #summaryFromState(
+    workflowId: string,
+    runId: string,
+    state: WorkflowState,
+  ): RunSummary {
     const provenance = runProvenance(state);
     if (state.status === 'pending' && provenance?.version === 2)
       throw new RunStartPendingError();
-    return summarizeState(runId, state, provenance);
+    return summarizeState(workflowId, runId, state, provenance);
   }
 
   async #summaryForAttempt(
@@ -4701,7 +5122,7 @@ export class RunnerRuntime {
         provenance.attemptToken !== expected.attemptToken
       )
         return undefined;
-      return summarizeState(runId, persisted, provenance);
+      return summarizeState(workflowId, runId, persisted, provenance);
     } catch {
       return undefined;
     }

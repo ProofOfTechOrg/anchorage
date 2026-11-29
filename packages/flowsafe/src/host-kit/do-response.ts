@@ -21,11 +21,16 @@ import {
 } from '../do-runner/execution-admission.js';
 import type { RunSummary } from '../do-runner/index.js';
 import { ownDataCopy } from '../do-runner/own-data-copy.js';
+import { isPathSafeId } from '../do-runner/path-safe-id.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import {
   isPauseReason,
   isRunTerminalErrorCode,
 } from '../do-runner/run-lifecycle.js';
+import {
+  isChildRunDepth,
+  RUN_LINEAGE_CONTEXT_KEY,
+} from '../do-runner/run-lineage.js';
 import { isRunRequester } from '../do-runner/run-requester.js';
 import { isRunStatus } from '../do-runner/run-terminal-state.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
@@ -181,6 +186,7 @@ const EXECUTION_AUTHORITY_FIELDS = new Set([
   'raw',
   'flowsafe.runProvenance',
   'flowsafe.runLifecycle',
+  RUN_LINEAGE_CONTEXT_KEY,
 ]);
 
 /** @internal Strict private transport objects never invoke accessors. */
@@ -229,6 +235,11 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
   const summary = publicStartFields(value, [
     'runId',
     'status',
+    'parentWorkflowId',
+    'parentRunId',
+    'rootWorkflowId',
+    'rootRunId',
+    'depth',
     'requestedBy',
     'requestedByKind',
     'runRequester',
@@ -258,6 +269,23 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     summary.runId !== runId ||
     !isRunStatus(summary.status) ||
     summary.status === 'pending'
+  )
+    invalid();
+  const { depth, parentWorkflowId, parentRunId, rootWorkflowId, rootRunId } =
+    summary;
+  if (
+    [depth, parentWorkflowId, parentRunId, rootWorkflowId, rootRunId].some(
+      (field) => field !== undefined,
+    ) &&
+    (!isPathSafeId(rootWorkflowId) ||
+      !isPathSafeId(rootRunId) ||
+      (depth === 0
+        ? rootRunId !== runId ||
+          parentWorkflowId !== undefined ||
+          parentRunId !== undefined
+        : !isChildRunDepth(depth) ||
+          !isPathSafeId(parentWorkflowId) ||
+          !isPathSafeId(parentRunId)))
   )
     invalid();
   if (

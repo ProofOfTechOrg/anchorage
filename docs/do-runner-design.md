@@ -123,15 +123,20 @@ Terminate:
 1. The Worker applies the run ownership policy to committed and reserved owners, then sends the trusted principal to the owner object. Custom ownership stores can implement `reservedOwner` to support first-leg termination.
 2. The object checks lifecycle state and refuses cancellation during a disputed settlement.
 3. When a snapshot exists, the runtime persists a terminal intent before cancelling a live Mastra run. A cancellation received before the first snapshot is held in memory. A fenced start records that intent on the admitted row before entering and aborting the engine.
-4. The runtime replaces Mastra's `canceled` precursor with `cancelled` and a `CANCELLED` envelope. An authorized terminate retry can complete that transition from the stored `canceled` state without a stored intent.
-5. Cleanup abandons open approvals, settles an executing agent-schedule receipt as discarded, and releases run ownership.
-6. The runtime records cleanup completion after the preceding steps succeed.
+4. If the run has unfinished children, the object verifies that the child topology can cascade. It commits the intent with a compare-and-set before stamping the child rows and calling their run objects in parallel. Fenced D1 storage refuses subsequent leg writes over that intent. Each child verifies its parent and cascades to its own children. Each call has a 25-second timeout. The timeouts overlap across levels, so the root waits up to about 25 seconds on child calls. A child that fails to settle within the bound is recorded as `indeterminate` before the parent commits.
+5. The runtime replaces Mastra's `canceled` precursor with `cancelled` and a `CANCELLED` envelope. An authorized terminate retry can complete that transition from the stored `canceled` state without a stored intent.
+6. Cleanup abandons open approvals, settles an executing agent-schedule receipt as discarded, and releases run ownership.
+7. The runtime records cleanup completion after the preceding steps succeed.
 
-On `FencedWorkflowsStorageD1` storage the object writes the two records without overwriting a leg's progress. The intent of step 3 goes through the capability's `patchRunLifecycle`, which changes only the run's lifecycle and timestamp and lands only while the run's status and run lifecycle are exactly the ones the object read, the run is not settled and its lifecycle records no disputed economic operation. A leg's step progress therefore does not make it miss, and a leg in the object that writes at every step still takes the cancellation. When the patch does not land, the object tries `replaceSnapshot`, a compare-and-set against the exact run row it read, which also covers a snapshot that an earlier version stored and SQLite cannot parse as JSON. The terminal record of step 4 is written with `replaceSnapshot` the same way, and a run-deadline timeout from the maintenance sweep writes both records the same way. A write that misses makes the object read the run again and decide from that row, so a run that finished before the intent landed keeps its result and the request answers `409`. A run that finishes after the intent landed is recorded as cancelled, or as timed out on the deadline route, wherever its leg runs: a leg's write that does not carry the intent keeps it. A write the intent was not checked against removes it instead: one whose lifecycle records a disputed economic operation, after which a terminate answers `409` with `DISPUTED_SETTLEMENT` as it does when the dispute is stored first, and a run-deadline timeout either finds its check stale and returns the run's summary or, when the write restored the revision its check names, answers that same `409`, and one of the same revision that moved the deadline a run-deadline intent was recorded for, after which the sweep decides on the new deadline. The intent does not stop a leg on another instance, so such a run may have run every step, with its effects, the terminal record clears its `result`, and cleanup still settles an executing agent-schedule receipt as discarded. A leg run by an earlier flowsafe version, during a deploy or a rollback, still removes the intent, or leaves it beside a disputed economic operation or a moved deadline; at a lower revision than the stored lifecycle it drops its own resume's dispute and extended deadline, so the run can be recorded `cancelled` or `timed_out` with its `result` cleared and no dispute stored. A terminate or a run-deadline timeout run by an earlier version can still record its intent over a lifecycle it did not read. After repeated misses in a row, which over a snapshot SQLite can parse only a leg on another instance writing continuously causes, the request answers `503` because the run's row kept changing. The intent stays recorded: the leg keeps running, an approval resume of the run answers `409`, and a retry of the request completes the transition. Over a snapshot that an earlier version stored and SQLite cannot parse, the intent itself is written with `replaceSnapshot`, so a leg writing continuously, in the object or on another instance, makes every attempt miss: the request answers `503` with no intent recorded, the leg keeps running, and a retry lands once the leg stops writing. Storage whose capability has `replaceSnapshot` but not `patchRunLifecycle` writes the intent with `replaceSnapshot` as well, so a leg in the object that writes continuously can also keep it from landing: the request answers `503` and the leg keeps running. Storage without the capability writes both records unconditionally.
+On `FencedWorkflowsStorageD1` storage the object writes the two records without overwriting a leg's progress. The intent of step 3 goes through the capability's `patchRunLifecycle`, which changes only the run's lifecycle and timestamp and lands only while the run's status and run lifecycle are exactly the ones the object read, the run is not settled and its lifecycle records no disputed economic operation. A leg's step progress therefore does not make it miss, and a leg in the object that writes at every step still takes the cancellation. When the patch does not land, the object tries `replaceSnapshot`, a compare-and-set against the exact run row it read, which also covers a snapshot that an earlier version stored and SQLite cannot parse as JSON. The cascade intent of step 4 and the terminal record of step 5 use `replaceSnapshot`. A run-deadline timeout uses the same write sequence. A write that misses makes the object read the run again and decide from that row, so a run that finished before the intent landed keeps its result and the request answers `409`. A run that finishes after the intent landed is recorded as cancelled, or as timed out on the deadline route, wherever its leg runs: a leg's write that does not carry the intent keeps it. Until step 4 commits the cascade intent, a write the intent was not checked against removes it instead: one whose lifecycle records a disputed economic operation, after which a terminate answers `409` with `DISPUTED_SETTLEMENT` as it does when the dispute is stored first, and a run-deadline timeout either finds its check stale and returns the run's summary or, when the write restored the revision its check names, answers that same `409`, and one of the same revision that moved the deadline a run-deadline intent was recorded for, after which the sweep decides on the new deadline. The intent does not stop a leg on another instance, so such a run may have run every step, with its effects, the terminal record clears its `result`, and cleanup still settles an executing agent-schedule receipt as discarded. A leg run by an earlier flowsafe version, during a deploy or a rollback, still removes the intent, or leaves it beside a disputed economic operation or a moved deadline; at a lower revision than the stored lifecycle it drops its own resume's dispute and extended deadline, so the run can be recorded `cancelled` or `timed_out` with its `result` cleared and no dispute stored. A terminate or a run-deadline timeout run by an earlier version can still record its intent over a lifecycle it did not read. After repeated misses in a row, which over a snapshot SQLite can parse only a leg on another instance writing continuously causes, the request answers `503` because the run's row kept changing. The intent stays recorded: the leg keeps running, an approval resume of the run answers `409`, and a retry of the request completes the transition. Over a snapshot that an earlier version stored and SQLite cannot parse, the intent itself is written with `replaceSnapshot`, so a leg writing continuously, in the object or on another instance, makes every attempt miss: the request answers `503` with no intent recorded, the leg keeps running, and a retry lands once the leg stops writing. Storage whose capability has `replaceSnapshot` but not `patchRunLifecycle` writes the intent with `replaceSnapshot` as well, so a leg in the object that writes continuously can also keep it from landing: the request answers `503` and the leg keeps running. For runs without children, storage without the capability writes the intent and terminal record unconditionally.
 
 A run that ends before cancellation applies keeps its result and the request returns `409` with `reason.code` set to `RUN_TERMINAL_CONFLICT`. After ownership release, the public router delegates replay authorization to the run object. A recorded replay principal receives the same terminal summary. A replay returns `404` immediately while the start leg is executing.
 
 Terminate is also the operator primitive for a run that no leg drives: it transitions a `running` run, reading the run's snapshot as step 2 describes.
+
+A run-level deadline uses the same intent and cascades `timed_out` once the sweep's revision and deadline match. The sweep dispatches up to eight transitions at a time and advances its cursors in scan order. The child-call budget for a pass is 6 minutes 15 seconds at the default limit of 100 runs, including up to 10 legacy candidates. The budget excludes storage, parent leg shutdown, and cleanup.
+
+A run that ends on its own or through interrupted-leg settlement cascades `cancelled` after its terminal state is recorded. A descendant that already finished keeps its outcome. The parent's alarm can complete a committed intent and retries indeterminate children with backoff for 24 hours after they become indeterminate. Before retrying, it reads the parent and checks that the terminal state or committed intent still authorizes the cascade. After abandonment, those rows remain visible as `child-runs` work in drain inventory.
 
 ### Interrupted legs
 
@@ -235,6 +240,56 @@ Pass `{ signal }` as the sixth argument to `beginIdempotentStart` to cancel rese
 An unbound reservation expires five minutes after its last update. Maintenance marks expired unbound reservations `terminal` in `open` and `draining`. The reservation reading exposes that shape as `abandoned`. A later claim must match the current reservation timestamp, so an expired caller cannot bind a claim that another caller reclaimed.
 
 The reservation remains valid for its retention horizon. Once a spent reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
+
+### Child runs
+
+A workflow step can use `childRuns().start()` from `@proofoftech/flowsafe/do-runner` to start another workflow in the same deployment. Use a stable key of up to 128 UTF-8 bytes within the parent run. A retry with the same key and input returns the original child, including when Mastra runs the step again after a resume. Changing the input, workflow, or version for that key returns `CHILD_KEY_CONFLICT`. Include the iteration identifier in the key when a loop or `foreach` needs a separate child for each iteration.
+
+```typescript
+const children = childRuns();
+const { runId } = await children.start({
+  workflowId: 'verify-order',
+  version: 'v1',
+  key: `verify-${orderId}`,
+  inputData: { orderId },
+});
+const { status, result } = await children.result(`verify-${orderId}`);
+```
+
+`start()` returns the child run ID and whether the key already had a reservation. The child runs its first leg on its own object after acknowledging admission. If the acknowledgement takes more than 25 seconds, the parent receives a start-pending error and keeps the reservation for resolution. `result(key)` reads the child's current run summary, including its full persisted result when available.
+
+Pass your Worker's workflow catalog and `beforeStart` policy to `createFlowsafeRunnerLifecycle()`. It applies the public start gates to the parent's registered owner using the role in its verified start receipt. A parent without a matching receipt cannot start children. Use `beforeStartChild`, which receives the parent run identity and owner principal, to return `false` for starts the host disallows. The receiving object checks any supplied version pin against `workflowVersion` and refuses an unavailable version. Omitting the pin uses the registered workflow.
+
+`createFlowsafeRunnerLifecycle()` uses the Durable Object topology for the configured runner namespace. A custom runner can supply its own `childRunTopology(env)` and child start authorization. `ChildRunTopology` requires `cascadeTerminate` to forward a parent's cancellation or timeout to the child's run object. If a run has unfinished children and the capability is unavailable, terminate and deadline requests return `409 CHILD_CASCADE_UNAVAILABLE`.
+
+Configure the default limits of four levels below the root and sixteen children per parent through `init()`'s `childRuns` option. If you supply a custom ownership store, implement `reservedOwner` so a parent can start children while its first leg still holds an ownership reservation.
+
+The child inherits the parent's registered owner and the root's stored `runRequester`, if present. The host's `requestContextForRun` builds the child context for its own run ID and receives the parent in the start leg's `parent` field. You can pass application values in `requestContext`. Flowsafe refuses reserved keys and keeps the parent's context out of the child. A child inherits the parent's deadline at start unless it requests a shorter one. When a child resume supplies `deadlineMs`, Flowsafe caps the replacement at the parent's current deadline. A resume that omits `deadlineMs` keeps the child's stored deadline.
+
+#### Await child outcomes
+
+Pass the payload from `awaitChildren()` to a top-level step's `suspend()` function. Use the same keys you passed to `start()`. The wait accepts 1 to 16 keys and follows the [suspension deadline limits](#per-suspension-deadlines). Flowsafe fails the run with `INVALID_CHILD_AWAIT` if the step submits a malformed descriptor or an await that cannot arm a deadline, including inside a nested workflow.
+
+```typescript
+if (!resumeData) {
+  return suspend(childRuns().awaitChildren(['verify', 'price'], {
+    mode: 'all',
+    timeoutMs: 30_000,
+  }));
+}
+```
+
+Use `all` to wait for every named child to finish, or `any` to wait for the next undelivered outcome. Both modes require at least one undelivered outcome for an early resume. A failed child counts as terminal. A child that finished before the step suspended can satisfy the wait immediately if Flowsafe has yet to deliver its outcome.
+
+The resumed step receives `flowsafe.children` with `mode` and a cumulative `outcomes` map keyed by child key. To process children as they finish, use `any`, handle keys you have yet to process, and await the same keys again while children remain outstanding. A timeout resume also includes `flowsafe.suspensionTimeout` and carries the outcomes recorded when Flowsafe evaluates the wait.
+
+An outcome whose result exceeds 16 KiB in JSON includes `resultOmitted: 'too-large'`. A result nested more than 256 levels includes `resultOmitted: 'too-deep'`. Both omissions carry the JSON size in `resultBytes`. Flowsafe truncates error messages at a code-point boundary within 4,096 UTF-16 code units. Call `childRuns().result(key)` from the resumed step to read the full result or error.
+
+If the step declares suspend and resume schemas, let them preserve the Flowsafe payload and envelopes. If the resume schema rejects a child resume, Flowsafe fails the run with `CHILD_AWAIT_RESUME_FAILED`. Other resume failures back off within the suspension's attempt budget. A deployment fence that stays closed through the final attempt leaves the run suspended for an authorized resume or termination.
+
+Custom approval bridges must skip steps marked `children` in `RunSummary.suspensionKinds`. As with timer and question waits, an authorized public `/resume` or a decision on an approval filed for the wait can end it without child outcomes.
+
+A custom child topology can implement `notifyChildSettled` to wake the parent as soon as the child finishes. Flowsafe also checks the ledger when the parent suspends and when the await deadline alarm fires. Without a settlement wake, a child that finishes during the wait can go undelivered until that deadline. Before downgrading, let these waits finish or expire, or terminate the waiting runs.
 
 ## Durable state
 
@@ -398,7 +453,7 @@ The optional `flowsafe.runLifecycle` record stores deadlines, trusted economic-s
 
 Economic settlement projections enter through internal `StartRunOptions.economicOperations` or `ResumeRunOptions.economicOperations`. The host fixes them at the execution-leg boundary before the leg becomes cancellable. Public HTTP bodies cannot supply them. The runtime exposes no dynamic mid-leg mutation because an external snapshot update could race Mastra's own snapshot writes and lose a disputed marker.
 
-The run's Durable Object alarm serves three duties: settling a run whose execution leg stopped (see [Interrupted legs](#interrupted-legs)), reconciling an interrupted run-owner reservation, and the per-suspension deadlines described below. It is armed at the earliest due time. Starts and approval resumes still arrive by request; the alarm drives execution only when a suspension deadline expires.
+The run's Durable Object alarm wakes at the earliest pending recovery, suspension deadline or child-run retry. It can resume a suspended run to deliver a deadline, a stored question answer or child outcomes.
 
 ### Per-suspension deadlines
 
@@ -582,7 +637,9 @@ interface RunSummary {
       | 'TIMED_OUT'
       | 'INTERRUPTED'
       | 'RUN_STATE_NOT_STORABLE'
-      | 'QUESTION_RESUME_FAILED';
+      | 'QUESTION_RESUME_FAILED'
+      | 'INVALID_CHILD_AWAIT'
+      | 'CHILD_AWAIT_RESUME_FAILED';
     message: string;
   };
   deadlineAt?: number;
