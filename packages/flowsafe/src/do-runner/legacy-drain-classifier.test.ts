@@ -344,21 +344,21 @@ describe('classifyLegacyDrainRow', () => {
     ).toBe('blocking');
   });
 
-  it.each(['pending', 'result-retained'] as const)(
-    'blocks an expired %s step whose run is live',
-    async (status) => {
-      const h = await fixture();
-      h.step('live-step', { status, consumed: status === 'result-retained' });
-      h.snapshot('live-step', 'suspended');
-      const row = h.legacyRow(REMOTE_STEPS, 'live-step');
-      expect(
-        classifyLegacyDrainRow({
-          ...input(REMOTE_STEPS, row),
-          liveRuns: await h.readLiveRuns(),
-        }).classification,
-      ).toBe('blocking');
-    },
-  );
+  it.each([
+    'pending',
+    'result-retained',
+  ] as const)('blocks an expired %s step whose run is live', async (status) => {
+    const h = await fixture();
+    h.step('live-step', { status, consumed: status === 'result-retained' });
+    h.snapshot('live-step', 'suspended');
+    const row = h.legacyRow(REMOTE_STEPS, 'live-step');
+    expect(
+      classifyLegacyDrainRow({
+        ...input(REMOTE_STEPS, row),
+        liveRuns: await h.readLiveRuns(),
+      }).classification,
+    ).toBe('blocking');
+  });
 
   it('blocks a retained result whose detail identifies an agent step', async () => {
     const h = await fixture();
@@ -438,35 +438,35 @@ describe('classifyLegacyDrainRow', () => {
     ).toBe('blocking');
   });
 
-  it.each(['bound', 'legacy'] as const)(
-    'keeps a %s reservation for a live run in another prefix as work',
-    async (binding) => {
-      const h = await fixture();
-      const key = 'live-reservation';
-      const runId =
-        binding === 'bound'
-          ? await h.reservation(key, OTHER_PREFIX)
-          : 'legacy-live-run';
-      if (binding === 'legacy') h.legacyReservation(key, runId);
-      h.snapshot(runId, 'suspended', OTHER_PREFIX);
-      expect(
-        classifyLegacyDrainRow({
-          ...input(START_RESERVATIONS, h.legacyRow(START_RESERVATIONS, key)),
-          liveRuns: await h.readLiveRuns(),
-        }).classification,
-      ).toBe('blocking');
-      const store = new StartIdempotencyStore(h.db, { now: () => NOW });
-      await store.settleOrphanedBoundReservations({
-        tablePrefix: PREFIX,
-        olderThanMs: MARGIN,
-        fence: h.fence,
-        settleAbsentWorkflowRuns: true,
-      });
-      expect(await h.inventory().read(START_RESERVATIONS)).toMatchObject({
-        entries: [{ key: [key], detail: { state: 'started' } }],
-      });
-    },
-  );
+  it.each([
+    'bound',
+    'legacy',
+  ] as const)('keeps a %s reservation for a live run in another prefix as work', async (binding) => {
+    const h = await fixture();
+    const key = 'live-reservation';
+    const runId =
+      binding === 'bound'
+        ? await h.reservation(key, OTHER_PREFIX)
+        : 'legacy-live-run';
+    if (binding === 'legacy') h.legacyReservation(key, runId);
+    h.snapshot(runId, 'suspended', OTHER_PREFIX);
+    expect(
+      classifyLegacyDrainRow({
+        ...input(START_RESERVATIONS, h.legacyRow(START_RESERVATIONS, key)),
+        liveRuns: await h.readLiveRuns(),
+      }).classification,
+    ).toBe('blocking');
+    const store = new StartIdempotencyStore(h.db, { now: () => NOW });
+    await store.settleOrphanedBoundReservations({
+      tablePrefix: PREFIX,
+      olderThanMs: MARGIN,
+      fence: h.fence,
+      settleAbsentWorkflowRuns: true,
+    });
+    expect(await h.inventory().read(START_RESERVATIONS)).toMatchObject({
+      entries: [{ key: [key], detail: { state: 'started' } }],
+    });
+  });
 
   it.each([
     REMOTE_STEPS,
