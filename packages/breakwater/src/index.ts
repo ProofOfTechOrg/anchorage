@@ -226,6 +226,7 @@ export {
 } from './policy-engine/index.js';
 export type {
   Actor,
+  ActorAuthorizationEvaluator,
   Permission,
   PrincipalKind,
   PrincipalPermissions,
@@ -236,6 +237,7 @@ export {
   ACTOR_CONTEXT_KEY,
   actorFromRequestContext,
   DEFAULT_ALLOWED_PRINCIPAL_KINDS,
+  isNormalizedActorId,
   isPermissionIdentifier,
   isPrincipalPermissions,
   PRINCIPAL_KINDS,

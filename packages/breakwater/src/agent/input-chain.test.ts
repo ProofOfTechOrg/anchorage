@@ -21,7 +21,7 @@ import { createTool } from '@mastra/core/tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
-import { AuditLogger } from '../audit/index.js';
+import { AGENT_AUDIT_CONTEXT_KEY, AuditLogger } from '../audit/index.js';
 import {
   classifierPolicy,
   denyPatterns,
@@ -1942,6 +1942,42 @@ describe('RBACMiddleware actor lookups on both agent loops', () => {
       expect(JSON.stringify(audit.events())).not.toContain('private');
     }
   });
+});
+
+it('denies durable execution and reports failures when audit recording throws', async () => {
+  const prompts: unknown[] = [];
+  const onSinkError = vi.fn();
+  const audit = new AuditLogger({ onSinkError });
+  const recordError = new Error('audit record unavailable');
+  vi.spyOn(audit, 'record').mockImplementation(() => {
+    throw recordError;
+  });
+  const agent = createGuardedAgent({
+    id: 'writer',
+    name: 'Writer',
+    instructions: 'Answer the request.',
+    model: recordingModel(prompts),
+    allowedRoles: ['operator'],
+    authorize: () => false,
+    policies: [],
+    audit,
+    maxSteps: 1,
+    toolChoice: 'auto',
+  });
+  const requestContext = actorContext();
+  requestContext.set(AGENT_AUDIT_CONTEXT_KEY, 'malformed');
+
+  await expect(
+    drive(agent, 'durable', ['hello'], { requestContext }),
+  ).resolves.toMatch(/^AUTHZ_PERMISSION_DENIED:/);
+  expect(prompts).toEqual([]);
+  expect(onSinkError.mock.calls).toEqual([
+    [recordError, expect.objectContaining({ action: 'audit.context' })],
+    [
+      recordError,
+      expect.objectContaining({ decisionCode: 'AUTHZ_PERMISSION_DENIED' }),
+    ],
+  ]);
 });
 
 const THREAD = { thread: 't1', resource: 'r1' } as const;
