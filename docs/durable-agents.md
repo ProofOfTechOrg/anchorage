@@ -439,9 +439,9 @@ signal immediately before an isolate loss but had not yet stored that receipt,
 lease takeover can deliver it again. Scheduled instructions and any tools they
 invoke must therefore use `dispatchId` as their idempotency key.
 
-The cap callbacks are optional library seams. An omitted callback means
-uncapped execution; the reference starter labels that posture explicitly and
-requires a shared durable quota before commercial unattended execution.
+Set `runCap({ schedule, target, dispatchId })` to check a quota before starting a workflow or a threadless agent. The tick calls it after claiming the fire. Return `false` to record a `run-capped` skip. Existing zero-argument callbacks still work. A host that calls a `ScheduleTickRunCap` directly must pass a `ScheduleRunCapInput`.
+
+An omitted cap callback means uncapped execution. The reference starter requires a shared durable quota before commercial unattended execution.
 
 The shared execution-context boundary strips reserved keys from persisted compatibility paths and rejects them at external HTTP boundaries. Reserved keys include every `breakwater.*` key, `mastra:goal`, run/thread/resource ids, and JavaScript prototype meta-keys.
 
@@ -459,8 +459,12 @@ Cron previews use the same Mastra cron implementation as the tick. With the pinn
 
 Set a policy when you create or update a cron schedule.
 
-- Set `jitterMs` to an integer from 0 to 900,000, strictly below the cron's sampled fire interval. The offset depends on the schedule ID and nominal fire time. The planner caps the delay so it ends before the next nominal occurrence.
-- Set `catchUp: { maxMissed, windowMs }` to retain the latest `maxMissed + 1` occurrences newer than the start of the window. Use an integer from 0 to 10 for `maxMissed` and an integer from 60,000 to 86,400,000 for `windowMs`. A tick that uses the planner replays one occurrence per pass, with no added jitter for an overdue replay. With `overlapPolicy: 'skip'`, it can skip a replay while the previous run is still active.
+- Set `jitterMs` to an integer from 0 to 900,000, strictly below the cron's sampled fire interval. The offset depends on the schedule ID and nominal fire time. The planner caps the delay so it ends before the next nominal occurrence. The tick stores the due time with this offset and uses the nominal time as the trigger's `scheduledFireAt`. The trigger records the applied delay as `metadata.jitterOffsetMs` when it fires from a jittered due time.
+- Set `catchUp: { maxMissed, windowMs }` to retain the latest `maxMissed + 1` occurrences newer than the start of the window. Use an integer from 0 to 10 for `maxMissed` and an integer from 60,000 to 86,400,000 for `windowMs`. The tick replays one retained occurrence per pass, with no added jitter for an overdue replay. With `overlapPolicy: 'skip'`, it can skip a replay while the previous run is still active.
+
+The tick groups dropped occurrences into one skipped trigger with reason `catch-up-exceeded`. Its metadata gives the count and nominal time range in `skippedCount`, `firstScheduledFireAt`, and `lastScheduledFireAt`. When the window has expired for the entire backlog, the tick records the skip and arms the next future occurrence. Without a catch-up policy, the tick fires the stored occurrence once and advances past the pass time. It uses the same fallback and logs `schedule-catch-up-enumeration-capped` if catch-up would examine more than 1,500 occurrences.
+
+If you provide a custom tick store, persist the supplied `nominalFireAt` alongside `newNextFireAt` in claims, skips, and holds. Implement `skipScheduleFire` to advance and record dropped occurrences atomically. A store without this operation leaves the group due and audits `catch-up-unsupported`.
 
 ### Control overlapping schedule runs
 
@@ -472,7 +476,7 @@ Use `overlapPolicy` on a workflow or threadless agent cron schedule to control w
 
 The tick uses the run authority’s status. An unresolved dispatch, an unknown or missing status on a returned run, or a failed lookup counts as active. A terminal status or an `undefined` result lets the occurrence proceed. Return `undefined` when your authority confirms the run is absent. The overlap lookup uses `statusTimeoutMs`, which defaults to 5,000 milliseconds and can be shortened by the configured admission pass budget.
 
-The held occurrence keeps its original scheduled time and passes target preflight and admission before it starts. A target preflight refusal records a failed trigger. An admission refusal clears the hold and records a skipped trigger. `pause: true` still pauses the schedule, and `retryAt` has no effect on the held occurrence.
+The held occurrence keeps its original scheduled time regardless of the catch-up window. It passes target preflight and admission before it starts. A target preflight refusal records a failed trigger. An admission refusal clears the hold and records a skipped trigger. `pause: true` still pauses the schedule, and `retryAt` has no effect on the held occurrence.
 
 The D1 schedules store keeps the last published dispatch reference with the schedule so the tick can check the run after trigger history expires. It adds the nullable column on first use. A legacy published trigger without a dispatch reference cannot identify the previous run and lets the occurrence proceed.
 

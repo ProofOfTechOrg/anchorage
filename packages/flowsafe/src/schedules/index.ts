@@ -74,6 +74,7 @@ export {
   type ScheduleAdmissionInput,
   type ScheduleAdmissionTarget,
   type ScheduleFireOutcome,
+  type ScheduleRunCapInput,
   type ScheduleStartSource,
   type ScheduleStartSourceStore,
   type ScheduleStartSourceTarget,

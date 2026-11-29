@@ -34,7 +34,6 @@ import {
 // provider/runtime-derived values rather than trusting a forwarded body copy.
 
 import { ScheduleInputSchema } from '@mastra/core/schedules';
-import { computeNextFireAt } from '@mastra/core/workflows';
 import type {
   ApprovalRole,
   ResourceOwnershipStore,
@@ -60,6 +59,11 @@ import {
   nonnegativeSafeInteger,
   positiveSafeInteger,
 } from '../numeric-config.js';
+import {
+  planScheduleFire,
+  previewScheduleFires,
+  type ScheduleFirePlan,
+} from './fire-plan.js';
 import {
   type FlowsafeSchedule,
   SCHEDULE_ADMISSION_MAX_RETRIES,
@@ -357,13 +361,6 @@ export type ScheduleTickStatus = (
   input: ScheduleTickDispatchRef,
 ) => Promise<ScheduleTickStatusResult | undefined>;
 
-/**
- * The injectable deployment run cap: return false to refuse an
- * unattended start (a capped fire is skipped + audited, the schedule stays
- * healthy). Async so a D1/KV-backed cap fits. Absent ⇒ uncapped.
- */
-export type ScheduleTickRunCap = () => boolean | Promise<boolean>;
-
 export type ScheduleAdmissionTarget =
   | { readonly kind: 'workflow'; readonly workflowId: string }
   | {
@@ -372,10 +369,18 @@ export type ScheduleAdmissionTarget =
       readonly threadId?: string;
     };
 
-export interface ScheduleAdmissionInput {
+export interface ScheduleRunCapInput {
   readonly schedule: ScheduleOrigin;
   readonly target: ScheduleAdmissionTarget;
   readonly dispatchId: string;
+}
+
+/** Return false to skip an unattended workflow or threadless agent start. */
+export type ScheduleTickRunCap = (
+  input: ScheduleRunCapInput,
+) => boolean | Promise<boolean>;
+
+export interface ScheduleAdmissionInput extends ScheduleRunCapInput {
   readonly deploymentTag?: string;
 }
 
@@ -1026,6 +1031,18 @@ type TargetPreflight =
   | { target: AgentScheduleTarget | WorkflowScheduleTarget }
   | { reason: string; error: string };
 
+function scheduleAdmissionTarget(
+  target: AgentScheduleTarget | WorkflowScheduleTarget,
+): ScheduleAdmissionTarget {
+  return target.type === 'agent'
+    ? {
+        kind: 'agent',
+        agentId: target.agentId,
+        ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
+      }
+    : { kind: 'workflow', workflowId: target.workflowId };
+}
+
 interface ScheduleTickPass {
   readonly deadline: number;
   admissionTimedOut: boolean;
@@ -1218,6 +1235,7 @@ export function createScheduleTick(
     target?: ScheduleTickAuditEvent['target'],
   ): Promise<void> => {
     const runId = trigger.runId ?? undefined;
+    const jitterOffsetMs = trigger.metadata?.jitterOffsetMs;
     try {
       await store.recordTrigger({
         ...trigger,
@@ -1225,6 +1243,7 @@ export function createScheduleTick(
         error,
         metadata: triggerMetadata({
           reason: 'invalid-deferred-dispatch',
+          ...(typeof jitterOffsetMs === 'number' ? { jitterOffsetMs } : {}),
           ...recorded,
         }),
       });
@@ -1627,11 +1646,15 @@ export function createScheduleTick(
     schedule: FlowsafeSchedule,
     input: ScheduleAdmissionInput,
     decision: Extract<ScheduleAdmission, { admit: false }> | undefined,
-    successor: number,
+    advance: Pick<
+      ScheduleFireSkip,
+      'expectedNextFireAt' | 'newNextFireAt' | 'nominalFireAt'
+    >,
     at: number,
     result: ScheduleTickResult,
     mutationEpoch: number | undefined,
     heldFireAt: number | undefined,
+    jitterOffsetMs: number | undefined,
   ): Promise<void> => {
     const event = { scheduleId: schedule.id, target: input.target.kind };
     if (!store.skipScheduleFire) {
@@ -1645,7 +1668,10 @@ export function createScheduleTick(
 
     const oneOff = schedule.at !== undefined;
     const unavailable = decision === undefined;
-    const priorRefusals = schedule.admissionRefusals ?? 0;
+    const priorRefusals =
+      advance.expectedNextFireAt === schedule.nextFireAt
+        ? (schedule.admissionRefusals ?? 0)
+        : 0;
     const pauseRequested = decision?.pause === true;
     const requestedRetry = decision?.retryAt;
     const wantsRetry =
@@ -1654,7 +1680,8 @@ export function createScheduleTick(
       requestedRetry !== undefined &&
       requestedRetry > at &&
       requestedRetry <= at + 86_400_000 &&
-      (oneOff || requestedRetry < successor);
+      (oneOff ||
+        requestedRetry < (advance.nominalFireAt ?? advance.newNextFireAt));
     const retryExhausted =
       wantsRetry && priorRefusals >= SCHEDULE_ADMISSION_MAX_RETRIES;
     const retryAt =
@@ -1682,11 +1709,13 @@ export function createScheduleTick(
     const skipped = await store.skipScheduleFire({
       ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
       scheduleId: schedule.id,
-      expectedNextFireAt: schedule.nextFireAt,
+      ...advance,
       ...(heldFireAt === undefined ? {} : { expectedHeldFireAt: heldFireAt }),
-      newNextFireAt: retryAt ?? successor,
-      ...(retryAt !== undefined && !oneOff
-        ? { nominalFireAt: scheduledFireAt }
+      ...(retryAt !== undefined
+        ? {
+            newNextFireAt: retryAt,
+            ...(oneOff ? {} : { nominalFireAt: scheduledFireAt }),
+          }
         : {}),
       ...(paused ? { status: 'paused' } : {}),
       ...(complete ? { completedAt: at } : {}),
@@ -1709,6 +1738,7 @@ export function createScheduleTick(
           ...(retryExhausted ? { retryExhausted: true } : {}),
           ...(unavailable ? { unavailableAttempts: 1 } : {}),
           ...(heldFireAt === undefined ? {} : { heldFrom: heldFireAt }),
+          ...(jitterOffsetMs === undefined ? {} : { jitterOffsetMs }),
           scheduleOrigin: input.schedule,
         }),
       },
@@ -1755,28 +1785,22 @@ export function createScheduleTick(
     const oneOff = schedule.at !== undefined;
     const heldFireAt =
       !oneOff && schedule.nextFireAt > at ? schedule.heldFireAt : undefined;
-    // 1. Compute the next fire time. A corrupt cron cannot be advanced — the
-    // facade validates cron at create, so this is a defense-in-depth edge. We do
-    // NOT CAS-claim it (leaving nextFireAt would hot-loop, but a permanently
-    // corrupt row is an ops data-integrity issue, not a hot-loop the tick should
-    // mask by advancing to an arbitrary time); audit the failure and move on.
-    // The row therefore stays due and every later pass selects it again, holding
-    // a slot of the bounded page until an operator repairs or removes it. The
-    // audit event is the record this branch writes: the trigger receipt belongs
-    // to the CAS claim below, which the branch returns before reaching.
-    let newNextFireAt: number;
+    let plan: ScheduleFirePlan;
+    let nextEligibleFireAt: number;
     try {
-      const successor =
-        schedule.at ??
-        computeNextFireAt(schedule.cron, {
-          ...(schedule.timezone !== undefined
-            ? { timezone: schedule.timezone }
-            : {}),
-          after: at,
-        });
-      newNextFireAt =
-        heldFireAt === undefined ? successor : schedule.nextFireAt;
+      plan = planScheduleFire(
+        heldFireAt === undefined
+          ? schedule
+          : { ...schedule, catchUp: undefined, jitterMs: undefined },
+        at,
+      );
+      nextEligibleFireAt = plan.fire.nominal;
+      if (plan.dropped && nextEligibleFireAt > at && schedule.jitterMs) {
+        const [next] = previewScheduleFires(schedule, { after: at, count: 1 });
+        nextEligibleFireAt = next?.fireAt ?? nextEligibleFireAt;
+      }
     } catch {
+      // A corrupt cron stays due until its timing is repaired.
       result.failed += 1;
       await auditOrLog(
         {
@@ -1788,6 +1812,14 @@ export function createScheduleTick(
         undefined,
       );
       return;
+    }
+    if (plan.catchUpEnumerationCapped) {
+      console.warn(
+        JSON.stringify({
+          type: 'schedule-catch-up-enumeration-capped',
+          scheduleId: schedule.id,
+        }),
+      );
     }
 
     let creatorRole: ApprovalRole | undefined;
@@ -1811,19 +1843,86 @@ export function createScheduleTick(
       ...(schedule.metadata === undefined
         ? {}
         : { metadata: structuredClone(schedule.metadata) }),
-      scheduledFireAt:
-        heldFireAt ??
-        schedule.at ??
-        schedule.nominalFireAt ??
-        schedule.nextFireAt,
+      scheduledFireAt: heldFireAt ?? plan.fire.nominal,
       timing: oneOff ? 'at' : 'cron',
     };
+    const { dropped, successor } = plan;
+    if (dropped) {
+      if (performance.now() >= pass.deadline) return 'budget-spent';
+      const event = { scheduleId: schedule.id, target: targetType };
+      if (!store.skipScheduleFire) {
+        result.skipped += 1;
+        await auditOrLog(
+          { ...event, outcome: 'skipped', reason: 'catch-up-unsupported' },
+          undefined,
+        );
+        return;
+      }
+      const reason = 'catch-up-exceeded';
+      const skipped = await store.skipScheduleFire({
+        ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
+        scheduleId: schedule.id,
+        expectedNextFireAt: schedule.nextFireAt,
+        newNextFireAt: nextEligibleFireAt,
+        nominalFireAt: plan.fire.nominal,
+        admissionRefusals: 0,
+        trigger: {
+          id: mintPathSafeId('scheduleTrigger'),
+          scheduleId: schedule.id,
+          runId: null,
+          scheduledFireAt: dropped.first,
+          actualFireAt: at,
+          outcome: 'skipped',
+          metadata: triggerMetadata({
+            reason,
+            skippedCount: dropped.count,
+            firstScheduledFireAt: dropped.first,
+            lastScheduledFireAt: dropped.last,
+            scheduleOrigin: {
+              ...scheduleOrigin,
+              scheduledFireAt: dropped.first,
+            },
+          }),
+        },
+      });
+      if (!skipped) {
+        await recordLostFire(result, schedule.id, targetType);
+        return;
+      }
+      result.skipped += 1;
+      await auditOrLog({ ...event, outcome: 'skipped', reason }, undefined);
+      if (nextEligibleFireAt > at) return;
+    }
+
+    const advance = {
+      expectedNextFireAt: dropped ? nextEligibleFireAt : schedule.nextFireAt,
+      newNextFireAt:
+        heldFireAt === undefined
+          ? (successor?.fireAt ?? plan.fire.nominal)
+          : schedule.nextFireAt,
+      ...(heldFireAt === undefined && successor !== undefined
+        ? { nominalFireAt: successor.nominal }
+        : {}),
+    };
+    // A hook-chosen retry replaces the due time with its own delay.
+    const armedJitter =
+      schedule.nominalFireAt === plan.fire.nominal
+        ? Math.max(0, schedule.nextFireAt - plan.fire.nominal)
+        : 0;
+    const jitterOffsetMs =
+      !oneOff &&
+      heldFireAt === undefined &&
+      !schedule.admissionRefusals &&
+      (armedJitter > 0 || schedule.jitterMs !== undefined)
+        ? armedJitter
+        : undefined;
     const fireMetadata = (
       extra: Record<string, unknown>,
     ): Record<string, unknown> =>
       triggerMetadata({
         ...extra,
         ...(heldFireAt === undefined ? {} : { heldFrom: heldFireAt }),
+        ...(jitterOffsetMs === undefined ? {} : { jitterOffsetMs }),
         scheduleOrigin,
       });
 
@@ -1866,18 +1965,17 @@ export function createScheduleTick(
       }
       if (active !== false) {
         if (heldFireAt !== undefined) return;
-        const advance = {
+        const overlapAdvance = {
           ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
           scheduleId: schedule.id,
-          expectedNextFireAt: schedule.nextFireAt,
-          newNextFireAt,
+          ...advance,
         };
         if (policy === 'queue_one' && schedule.heldFireAt === undefined) {
           if (!store.holdScheduleFire || !store.listHeldSchedules) {
             await recordOverlapSkip('overlap-unsupported');
           } else {
             const held = await store.holdScheduleFire({
-              ...advance,
+              ...overlapAdvance,
               heldFireAt: scheduleOrigin.scheduledFireAt,
             });
             if (!held) await recordLostFire(result, schedule.id, targetType);
@@ -1886,7 +1984,7 @@ export function createScheduleTick(
           await recordOverlapSkip('overlap-unsupported');
         } else {
           const skipped = await store.skipScheduleFire({
-            ...advance,
+            ...overlapAdvance,
             admissionRefusals: 0,
             trigger: {
               id: dispatchId,
@@ -1907,19 +2005,9 @@ export function createScheduleTick(
     }
 
     if ('target' in preflight && admit) {
-      const { target: preparedTarget } = preflight;
       const input: ScheduleAdmissionInput = {
         schedule: scheduleOrigin,
-        target:
-          preparedTarget.type === 'agent'
-            ? {
-                kind: 'agent',
-                agentId: preparedTarget.agentId,
-                ...(preparedTarget.threadId === undefined
-                  ? {}
-                  : { threadId: preparedTarget.threadId }),
-              }
-            : { kind: 'workflow', workflowId: preparedTarget.workflowId },
+        target: scheduleAdmissionTarget(preflight.target),
         dispatchId,
         ...(options.deploymentTag === undefined
           ? {}
@@ -1950,11 +2038,12 @@ export function createScheduleTick(
           schedule,
           input,
           decision,
-          newNextFireAt,
+          advance,
           at,
           result,
           mutationEpoch,
           heldFireAt,
+          jitterOffsetMs,
         );
         return;
       }
@@ -1991,9 +2080,9 @@ export function createScheduleTick(
     const claimed = await store.claimScheduleFire({
       ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
       scheduleId: schedule.id,
-      expectedNextFireAt: heldFireAt ?? schedule.nextFireAt,
+      ...advance,
+      expectedNextFireAt: heldFireAt ?? advance.expectedNextFireAt,
       ...(expectedLastRunId === undefined ? {} : { expectedLastRunId }),
-      newNextFireAt,
       ...(oneOff ? { complete: true } : {}),
       ...(heldFireAt === undefined ? {} : { held: true }),
       actualFireAt: at,
@@ -2079,6 +2168,14 @@ export function createScheduleTick(
     }
 
     const { target } = preflight;
+    const consultRunCap = () =>
+      options.runCap
+        ? options.runCap({
+            schedule: structuredClone(scheduleOrigin),
+            target: scheduleAdmissionTarget(target),
+            dispatchId,
+          })
+        : true;
     if (target.type === 'agent') {
       const firedRunId = runId;
       const threaded = target.threadId !== undefined;
@@ -2177,8 +2274,7 @@ export function createScheduleTick(
         );
         return;
       }
-      const allowed = options.runCap ? await options.runCap() : true;
-      if (!allowed) {
+      if (!(await consultRunCap())) {
         await recordUndispatched('agent', 'skipped', 'run-capped');
         return;
       }
@@ -2234,8 +2330,7 @@ export function createScheduleTick(
     }
 
     // 5. Workflow target: consult the run cap.
-    const allowed = options.runCap ? await options.runCap() : true;
-    if (!allowed) {
+    if (!(await consultRunCap())) {
       // Capped: the schedule stays healthy (already advanced) and is audited.
       await recordUndispatched('workflow', 'skipped', 'run-capped');
       return;
