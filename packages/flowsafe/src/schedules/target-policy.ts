@@ -41,9 +41,10 @@ export type ScheduleTargetDecision =
   | { allowed: true }
   | {
       allowed: false;
-      status: 403 | 404;
+      status: 400 | 403 | 404;
       reason:
         | 'unknown-target'
+        | 'unknown-target-kind'
         | 'target-role-forbidden'
         | 'automation-forbidden';
     };
@@ -96,6 +97,9 @@ export function createScheduleTargetPolicy(
   const agents = targetCatalog('agent', options.agents);
   return {
     authorize(target, creatorRole) {
+      if (target.type !== 'workflow' && target.type !== 'agent') {
+        return { allowed: false, status: 400, reason: 'unknown-target-kind' };
+      }
       const entry =
         target.type === 'workflow'
           ? workflows.get(target.workflowId)

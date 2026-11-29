@@ -2337,6 +2337,41 @@ describe('connector egress conformance', () => {
     expect(report.cases[0]?.decisionCodes).toContain(undefined);
   });
 
+  it('excludes a content-policy decision from connector conformance evidence', async () => {
+    const subject = (runtime: ConnectorConformanceRuntime) =>
+      factory(
+        async () => {
+          runtime.policies.audit.record({
+            actor: null,
+            action: 'agent.input.policy',
+            resource: 'vendor.read',
+            decision: 'denied',
+            decisionCode: 'POLICY_CONTENT_DENIED',
+            reason: 'policy denied',
+          });
+          return {};
+        },
+        noEgress,
+        (rt) => ({ fetch: rt.policies.fetch }),
+      )(runtime);
+
+    const report = await rejected(
+      assertConnectorConformance(subject, {
+        manifest: noEgress,
+        cases: [quietCase],
+      }),
+    );
+
+    expect(report.cases[0]).toMatchObject({
+      proved: 'no-network',
+      auditEvents: 0,
+      decisionCodes: [],
+    });
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({ code: 'POLICIES_NOT_WIRED', member: 'audit' }),
+    );
+  });
+
   it('preserves the audit witness when the connector mutates the returned event', async () => {
     // #given
     const reports: ConnectorConformanceReport[] = [];

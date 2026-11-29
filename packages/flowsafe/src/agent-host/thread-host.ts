@@ -1377,12 +1377,15 @@ export function createThreadAgentHost(
     );
   }
 
-  const publicAgentState = async (
+  const routeAgentState = async (
     scope: AgentThreadInstanceScope,
     ref: { agentId: string; resourceId: string; runId: string },
+    readOptions?: { readonly includeLegacy: true },
   ): Promise<NormalAgentRunState | null> => {
     try {
-      return await selectedAgentState(scope, ref, { includeLegacy: true });
+      return readOptions
+        ? await selectedAgentState(scope, ref, readOptions)
+        : await selectedAgentState(scope, ref);
     } catch (error) {
       if (error instanceof AgentRunSelectorMismatchError)
         throw new AgentHostRequestError(404, 'run not found');
@@ -1679,7 +1682,7 @@ export function createThreadAgentHost(
     expectedRecord: AgentRunRecord | undefined,
   ): Promise<void> => {
     const selected =
-      state ?? (await selectedAgentState(scope, ref, { includeLegacy: true }));
+      state ?? (await routeAgentState(scope, ref, { includeLegacy: true }));
     if (
       !selected ||
       selected.kind === 'initial' ||
@@ -1857,12 +1860,9 @@ export function createThreadAgentHost(
   const snapshotExecutionFor = async (
     scope: ThreadScope,
     ref: { agentId: string; resourceId: string; runId: string },
-    knownState?: NormalAgentRunState | null,
+    readAgentState: typeof routeAgentState,
   ) => {
-    const state =
-      knownState === undefined
-        ? await selectedAgentState(scope, ref, { includeLegacy: true })
-        : knownState;
+    const state = await readAgentState(scope, ref, { includeLegacy: true });
     if (!state) throw new AgentHostRequestError(404, 'run not found');
     if (state.kind === 'initial') throw new RunStartPendingError();
     return {
@@ -1875,13 +1875,14 @@ export function createThreadAgentHost(
   const readRemoteStepHostAuthority = async (
     scope: ThreadScope,
     invocation: RemoteStepInvocation,
+    readAgentState: typeof routeAgentState,
   ) => {
     const ref = {
       agentId: invocation.agentId,
       resourceId: invocation.resourceId,
       runId: invocation.runId,
     };
-    const selected = await snapshotExecutionFor(scope, ref);
+    const selected = await snapshotExecutionFor(scope, ref, readAgentState);
     const state = selected.state;
     if (
       state.kind !== 'result' ||
@@ -2176,7 +2177,7 @@ export function createThreadAgentHost(
       operation.state === 'prepared'
     )
       return 'unresolved';
-    await readRemoteStepHostAuthority(scope, invocation);
+    await readRemoteStepHostAuthority(scope, invocation, selectedAgentState);
     const retained = await profile.journal.readRetainedResult(invocationId);
     if (!retained || invocation.status !== 'result-retained')
       throw new AgentHostRequestError(409, 'remote step result is unavailable');
@@ -2887,6 +2888,7 @@ export function createThreadAgentHost(
           threadId: scope.threadId,
           resourceId: preflightUrl.searchParams.get('resourceId'),
         });
+        // Start admission treats a replay 404 as proof the snapshot is absent.
         const state = await selectedAgentState(scope, ref);
         if (
           state &&
@@ -2919,13 +2921,7 @@ export function createThreadAgentHost(
         if (storedRun && storedRun.agentId !== ref.agentId) {
           throw new AgentHostRequestError(404, 'run not found');
         }
-        await snapshotExecutionFor(
-          scope,
-          ref,
-          preflightUrl.searchParams.get('replay') === '1'
-            ? undefined
-            : await publicAgentState(scope, ref),
-        );
+        await snapshotExecutionFor(scope, ref, routeAgentState);
         const owner = await options.resourceAccess().owner('run', ref.runId);
         // Cancels outside the dispatch lock, which a running start or resume
         // leg holds; the intent it records refuses a resume queued behind the
@@ -3110,7 +3106,11 @@ export function createThreadAgentHost(
           )
             throw new AgentHostRequestError(404, 'invocation not found');
           const { ref, selected, state, stored } =
-            await readRemoteStepHostAuthority(scope, invocation);
+            await readRemoteStepHostAuthority(
+              scope,
+              invocation,
+              routeAgentState,
+            );
           const key = invocation.stepPath.join('.');
           const summary = state.summary;
           const payload =
@@ -3337,7 +3337,11 @@ export function createThreadAgentHost(
         if (resumeBody) {
           const body = resumeBody;
           const ref = runRef(scope, body);
-          const snapshotExecution = await snapshotExecutionFor(scope, ref);
+          const snapshotExecution = await snapshotExecutionFor(
+            scope,
+            ref,
+            routeAgentState,
+          );
           const { summary: latest } = await statusFor(
             scope,
             ref,
@@ -3483,7 +3487,11 @@ export function createThreadAgentHost(
             return json(await statusFor(scope, ref));
           }
           return json(
-            await statusFor(scope, ref, await publicAgentState(scope, ref)),
+            await statusFor(
+              scope,
+              ref,
+              await routeAgentState(scope, ref, { includeLegacy: true }),
+            ),
           );
         }
 
@@ -3498,11 +3506,7 @@ export function createThreadAgentHost(
           if (storedRun && storedRun.agentId !== ref.agentId) {
             throw new AgentHostRequestError(404, 'run not found');
           }
-          await snapshotExecutionFor(
-            scope,
-            ref,
-            replayOnly ? undefined : await publicAgentState(scope, ref),
-          );
+          await snapshotExecutionFor(scope, ref, routeAgentState);
           const owner = await options.resourceAccess().owner('run', ref.runId);
           if (replayOnly) {
             const existing = await scopedRuntime.status(
@@ -3539,7 +3543,7 @@ export function createThreadAgentHost(
               }),
             );
           }
-          const selected = await selectedAgentState(scope, ref, {
+          const selected = await routeAgentState(scope, ref, {
             includeLegacy: true,
           });
           if (!selected || selected.kind === 'initial')
@@ -3683,7 +3687,7 @@ export function createThreadAgentHost(
           const run = await statusFor(
             scope,
             ref,
-            await publicAgentState(scope, ref),
+            await routeAgentState(scope, ref, { includeLegacy: true }),
           );
           const offset = Number(url.searchParams.get('offset') ?? '0');
           if (!Number.isSafeInteger(offset) || offset < 0) {

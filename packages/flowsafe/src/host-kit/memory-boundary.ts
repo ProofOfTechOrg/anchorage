@@ -72,7 +72,7 @@ export function assertNoClientMemoryIds(body: unknown): void {
     if (seen.has(value)) continue;
     seen.add(value);
     if (Array.isArray(value)) {
-      worklist.push(...value);
+      for (const member of value) worklist.push(member);
       continue;
     }
     for (const field of TCB_ONLY_MEMORY_FIELDS) {
@@ -83,7 +83,7 @@ export function assertNoClientMemoryIds(body: unknown): void {
         );
       }
     }
-    worklist.push(...Object.values(value));
+    for (const member of Object.values(value)) worklist.push(member);
   }
 }
 
