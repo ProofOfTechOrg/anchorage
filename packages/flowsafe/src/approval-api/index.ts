@@ -19,6 +19,14 @@ export {
   createPrincipalActorContext,
   withRegisteredResourceOwner,
 } from './actor-context.js';
+export {
+  AnswersInvalidError,
+  AnswersNotAcceptedError,
+  answerSchemaToJsonSchema,
+  InvalidAnswerSchemaError,
+  validateAnswerSchema,
+  validateAnswers,
+} from './answer-schema.js';
 export type {
   ApprovalActor,
   ApprovalAuditEvent,
@@ -52,6 +60,11 @@ export {
   expectedSuspensionFor,
   resumeViaRuntime,
 } from './grants.js';
+export type {
+  HumanNotificationApproval,
+  HumanNotificationDeliver,
+  HumanNotificationIntent,
+} from './human-notifications.js';
 export type {
   AutomatedExecutionPrincipal,
   AutomatedPrincipalKind,
@@ -142,6 +155,9 @@ export {
   InMemoryApprovalStoreFactory,
 } from './store-factory.js';
 export type {
+  AnswerField,
+  AnswerSchema,
+  AnswerValues,
   ApprovalCursor,
   ApprovalDecision,
   ApprovalGrantScope,
@@ -159,6 +175,7 @@ export type {
   ConnectorApprovalSuspension,
   CreateApprovalInput,
   DecideResult,
+  QuestionRecord,
   ResumeOutcome,
 } from './types.js';
 export {

@@ -1,5 +1,47 @@
 # @proofoftech/flowsafe
 
+## 0.36.0
+
+### Minor Changes
+
+- 727db8d: An approval created with `answersSchema` accepts `answers` on decide. Flowsafe validates them, records them with the decision, and passes them to the resumed step under `flowsafe.approvalAnswers`. Decision audit events represent answers by field ID only. Adds columns `answers_schema` and `answers` to `flowsafe_approvals`.
+
+  An older decide handler records decisions without answers. Deploy the new version to every Worker before any workflow requires approval answers. Before downgrading, decide the open approvals for runs waiting on required answers or terminate those runs.
+
+- d9e22b4: `POST /runs/:workflowId/:runId/pause` records a pause that a running workflow run honors at the next persisted top-level step boundary with another step remaining. The run then reads `paused`, holds no execution, keeps its deadline, and can still be terminated. A suspended run keeps its suspension and approvals and can pause at an eligible boundary after resume. Pause requests are available in every execution-fence state. `paused` now occurs on Flowsafe runs.
+
+  On a pause, a workflow's `onFinish` runs with `status: 'canceled'` and its tracing span ends `canceled`. `isPausedLegFinish(requestContext)` returns true when Flowsafe has persisted the pause before `onFinish`. If `shouldPersistSnapshot` filters out the `canceled` snapshot, Flowsafe can still persist the pause after `onFinish`, so the helper returns false in that callback. A resumed run runs `onFinish` again when it ends.
+
+  Pause is refused for agent runs, storage without the fenced workflow capability, and runs suspended inside `foreach`. An earlier intent stays pending through a `foreach` resume leg. A scheduled run requires `holdsSchedule: true` because its `skip` or `queue_one` overlap policy can skip or hold fires while it is paused.
+
+  Before downgrading, resume or terminate paused runs. Earlier versions cannot resume them.
+
+- f862216: With `humanNotifications.deliver` configured, approval creation and each SLA escalation write a notification intent in the same D1 transaction as the record. Escalation intent keys include a per-approval counter. A maintenance duty calls the host function while the approval still qualifies for the event. The function receives the intent, approval IDs, title, summary, payload, priority, SLA deadline, and an abort signal. Reads show `deliveryState`. The `notify` sink can run alongside durable delivery. Adds table `flowsafe_human_notification_intents` and requires a database binding with `batch`.
+
+  Delivery uses at-least-once semantics with a limit of ten claims per intent, including claims interrupted by a crash. Deduplicate by `intent.id` because a crash after delivery can cause another attempt with the same ID.
+
+- 332a6d4: Flowsafe retains early answers and checks authorization and answer validity when the question opens. An expired question resumes the run with `answered: false`. The runner recovers stored question outcomes after a restart. Adds table `flowsafe_question_early_answers`.
+
+  `QuestionAnswerResumeData` represents answers and expiry. Narrow on `answered` before reading `answers` or `answeredBy`, and accept both branches in the step’s resume schema. A run that exhausts question resume retries fails with `QUESTION_RESUME_FAILED`.
+
+  Deploy every Worker and run object on this release before any workflow suspends on a question. Before downgrading, answer, expire or terminate every question-suspended run. Let pending early answers be processed or purge their runs while this release still manages retention.
+
+- 475b6e5: A step can suspend as a typed question (`questionSuspendPayload`). Flowsafe stores a question record bound to that suspension, validates answers against its schema, lets the host authorize who answers, and resumes the run once with the first valid answer. Adds table `flowsafe_questions`.
+
+  Submit `{ answers, idempotencyKey, suspension: { stepKey, suspendedAt, resumeCount } }` to the question answer route. Copy the suspension fields from the question record and reuse them with the same idempotency key when retrying.
+
+  `HumanNotificationDeliver` now receives an approval projection or a `QuestionRecord`. Update approval-only handlers to narrow the record before reading approval fields. Deploy every Worker and run object on this release before any workflow suspends on a question. Before downgrading, answer, expire or terminate every question-suspended run.
+
+- 7739c72: `POST /runs/:workflowId/:runId/resume-paused` with `expectedGeneration` continues a paused run from its next step or clears a pending pause. A stale generation returns `409 PAUSE_GENERATION_STALE`. `requestContextForRun` providers receive a new leg kind, `restart`. Exhaustive providers must handle the new kind.
+
+  Restart legs can use run-scoped connector grants. Suspension-bound grants still require their matching suspension. A restart that stops before Mastra's first snapshot write restores the pause with the same generation. Restarting at or after the run deadline returns `409 RUN_TERMINAL_CONFLICT` and leaves settlement to deadline maintenance.
+
+  The `beforeResume` host hook receives a final `action` argument. `/resume` passes `resume` and `/resume-paused` passes `restart`.
+
+- f848b79: `RunSummary.suspensionKinds` names the suspended steps the run object resumes itself (`timer`, `question`, `children`). The approval bridges file no approval for them. A host with its own approval bridge must skip these kinds as it skips `suspensionTimers`.
+
+  Deploy a release with question support to every Worker and run object before any workflow suspends on a question. Earlier versions can file an approval for that suspension and resume it with approval data. Before downgrading, answer, expire, or terminate every question-suspended run. Once child waits are in use, let each wait finish or expire, or terminate its run before downgrading.
+
 ## 0.35.0
 
 ### Minor Changes

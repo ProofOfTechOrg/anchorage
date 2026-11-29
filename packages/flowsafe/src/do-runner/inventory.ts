@@ -46,7 +46,11 @@ import {
   DEPLOYMENT_SENTINEL_TABLE,
   EXECUTION_FENCE_TABLE,
 } from '#deployment-identity-protocol';
-import { APPROVALS_TABLE, OPEN_STATUSES } from '../approval-api/types.js';
+import {
+  APPROVALS_TABLE,
+  HUMAN_NOTIFICATION_INTENTS_TABLE,
+  OPEN_STATUSES,
+} from '../approval-api/types.js';
 import { missingTableReadsEmpty } from './cause-chain.js';
 import {
   BACKGROUND_TASK_TERMINAL_STATUSES,
@@ -68,6 +72,10 @@ import {
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
 } from './remote-step-journal.js';
+import {
+  QUESTION_EARLY_ANSWERS_TABLE,
+  QUESTIONS_TABLE,
+} from './run-storage-tables.js';
 import {
   ABANDONABLE_RESERVATION_SQL,
   START_IDEMPOTENCY_TABLE,
@@ -126,11 +134,13 @@ export const INVENTORY_CATEGORIES = [
   'approvals-waiting',
   'schedule-deferred-dispatches',
   'pending-notifications',
+  'pending-human-notifications',
   'background-tasks',
   'resource-owners',
   'start-reservations',
   'schedules',
   'signal-subscriptions',
+  'open-questions',
   'expired-remote-steps',
   'abandoned-start-reservations',
 ] as const;
@@ -320,6 +330,21 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     table: APPROVALS_TABLE,
     purpose: 'the durable approval queue — one record per suspended decision',
     accounting: { category: 'approvals-waiting' },
+  },
+  {
+    table: HUMAN_NOTIFICATION_INTENTS_TABLE,
+    purpose: 'durable notification intents for human decisions',
+    accounting: { category: 'pending-human-notifications' },
+  },
+  {
+    table: QUESTIONS_TABLE,
+    purpose: 'typed questions bound to workflow suspensions',
+    accounting: { category: 'open-questions' },
+  },
+  {
+    table: QUESTION_EARLY_ANSWERS_TABLE,
+    purpose: 'answers received before their questions open',
+    accounting: { excluded: 'retained inputs for a workflow run' },
   },
   {
     table: DEPLOYMENT_SENTINEL_TABLE,
@@ -553,6 +578,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       holds: 'a pending agent-inbox notification, due or not yet due',
     },
     {
+      category: 'pending-human-notifications',
+      class: 'work',
+      table: HUMAN_NOTIFICATION_INTENTS_TABLE,
+      holds: 'a human notification that is pending delivery',
+    },
+    {
       category: 'background-tasks',
       class: 'work',
       table: BACKGROUND_TASKS_TABLE,
@@ -586,6 +617,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: SIGNAL_SUBSCRIPTIONS_INVENTORY_TABLE,
       holds:
         'an armed provider subscription routing an external resource to a thread — carried, not drained',
+    },
+    {
+      category: 'open-questions',
+      class: 'standing',
+      table: QUESTIONS_TABLE,
+      holds: 'an open question bound to a workflow run suspension',
     },
     {
       category: 'expired-remote-steps',
@@ -1244,6 +1281,32 @@ export class DeploymentInventory {
           totalsBinds: [now, now],
         };
       }
+      case 'pending-human-notifications':
+        return {
+          key: ['id'],
+          detail: [
+            'record_kind',
+            'record_id',
+            'event',
+            'attempts',
+            'next_attempt_at',
+          ],
+          where: "state = 'pending'",
+          binds: [],
+        };
+      case 'open-questions':
+        return {
+          key: [
+            'workflow_id',
+            'run_id',
+            'question_id',
+            'suspended_at',
+            'resume_count',
+          ],
+          detail: ['step_key'],
+          where: "state = 'open'",
+          binds: [],
+        };
       case 'background-tasks':
         // Nonterminal is the complement of what the background-task TTL reaps,
         // so a task this reports as outstanding is exactly a task retention

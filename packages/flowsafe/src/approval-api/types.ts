@@ -9,6 +9,20 @@ import {
   type ExecutionPrincipalKind,
 } from './principal.js';
 
+/** The structural approval store binding for D1 and compatible adapters. */
+export interface ApprovalDatabase {
+  prepare(query: string): ApprovalPreparedStatement;
+  /** The outbox requires a transactional batch with D1 result envelopes. */
+  batch?(statements: ApprovalPreparedStatement[]): Promise<unknown[]>;
+}
+
+export interface ApprovalPreparedStatement {
+  bind(...values: unknown[]): ApprovalPreparedStatement;
+  first<T = unknown>(): Promise<T | null>;
+  run(): Promise<unknown>;
+  all<T = unknown>(): Promise<{ results: T[] }>;
+}
+
 export type ApprovalStatus =
   | 'pending'
   | 'claimed'
@@ -17,6 +31,56 @@ export type ApprovalStatus =
   | 'escalated';
 
 export type ApprovalDecision = 'approve' | 'reject';
+
+export type AnswerSchema = { version: 1; fields: AnswerField[] };
+
+export interface QuestionRecord {
+  workflowId: string;
+  runId: string;
+  questionId: string;
+  stepKey: string;
+  suspendedAt: number;
+  resumeCount: number;
+  schema: AnswerSchema;
+  state: 'open' | 'answered' | 'expired' | 'superseded';
+  answers?: AnswerValues;
+  answeredBy?: { kind: ExecutionPrincipalKind; id: string };
+  deliveryState?: 'pending' | 'delivered' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AnswerField =
+  | {
+      kind: 'choice';
+      id: string;
+      label: string;
+      required: boolean;
+      multiple: boolean;
+      options: { id: string; label: string }[];
+      minSelected?: number;
+      maxSelected?: number;
+    }
+  | {
+      kind: 'text';
+      id: string;
+      label: string;
+      required: boolean;
+      minLength?: number;
+      maxLength?: number;
+    }
+  | {
+      kind: 'number';
+      id: string;
+      label: string;
+      required: boolean;
+      min?: number;
+      max?: number;
+      integer?: boolean;
+    }
+  | { kind: 'boolean'; id: string; label: string; required: boolean };
+
+export type AnswerValues = Record<string, string | string[] | number | boolean>;
 
 export type ApprovalPriority = 'low' | 'normal' | 'high' | 'critical';
 
@@ -68,6 +132,8 @@ export type ConnectorApprovalGrant =
  * there — and a restated table name is one a rename silently leaves behind.
  */
 export const APPROVALS_TABLE = 'flowsafe_approvals';
+export const HUMAN_NOTIFICATION_INTENTS_TABLE =
+  'flowsafe_human_notification_intents';
 
 /**
  * Statuses that still await a decision. 'escalated' stays decidable —
@@ -209,6 +275,8 @@ export interface ApprovalRecord {
   toolCallId?: string;
   priority: ApprovalPriority;
   status: ApprovalStatus;
+  /** Delivery state of the latest retained notification intent. */
+  deliveryState?: 'pending' | 'delivered' | 'failed';
   requestedBy?: string;
   /**
    * Principal kind paired with `requestedBy`. Missing only on legacy rows and
@@ -223,6 +291,8 @@ export interface ApprovalRecord {
   /** The rejection closes a stale record without a reviewer decision. */
   readonly superseded?: true;
   comment?: string;
+  answersSchema?: AnswerSchema;
+  answers?: AnswerValues;
   /** Latest delegation target (also reflected in claimedBy). */
   delegatedTo?: string;
   createdAt: string;
@@ -273,6 +343,7 @@ export interface CreateApprovalInput {
   title: string;
   summary?: string;
   payload?: unknown;
+  answersSchema?: AnswerSchema;
   connectors?: string[];
   /**
    * Mastra tool-call identity captured from a durable-agent suspension.
@@ -584,11 +655,11 @@ export interface BatchDecideItem {
     | 'invalid'
     | 'unavailable'
     | 'error';
-  /**
-   * The fence's `reason` when `code` is `unavailable`, as the single-record
-   * route renders it.
-   */
-  reason?: { readonly code: string };
+  reason?: {
+    readonly code: string;
+    readonly fieldIds?: string[];
+    readonly unknownFieldCount?: number;
+  };
 }
 
 /**

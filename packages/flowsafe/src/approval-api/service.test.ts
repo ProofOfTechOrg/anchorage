@@ -9,6 +9,7 @@ import {
   type ExecutionFenceState,
   ExecutionFenceStore,
   RunNotSuspendedError,
+  type RunnerRuntime,
 } from '../do-runner/index.js';
 import { RunRouteError } from '../host-kit/run-route-error.js';
 import type {
@@ -20,6 +21,7 @@ import type {
   ApprovalStreamSink,
 } from './contract.js';
 import type { ApprovalDatabase } from './d1-store.js';
+import { resumeViaRuntime } from './grants.js';
 import {
   type AutomatedExecutionPrincipal,
   trustAutomationPrincipal,
@@ -39,6 +41,7 @@ import {
   InMemoryApprovalStoreFactory,
 } from './store-factory.js';
 import {
+  type AnswerSchema,
   type ApprovalRecord,
   type CreateApprovalInput,
   MAX_APPROVAL_BATCH_DECIDE,
@@ -866,6 +869,212 @@ describe('ApprovalService.decide', () => {
         decision: 'allowed',
       }),
     );
+  });
+});
+
+describe('ApprovalService decision answers', () => {
+  const answersSchema: AnswerSchema = {
+    version: 1,
+    fields: [
+      { kind: 'text', id: 'note', label: 'Reviewer note', required: true },
+    ],
+  };
+
+  it('stores approved answers before sending them to the runtime resume', async () => {
+    const resume = vi.fn<RunnerRuntime['resume']>();
+    const harness = makeHarness({
+      resumeRun: resumeViaRuntime({ resume } as unknown as RunnerRuntime),
+    });
+    const record = await seedPending(harness, {
+      stepPath: ['gate'],
+      answersSchema,
+    });
+    resume.mockImplementation(async () => {
+      expect(await harness.store.get(record.id)).toMatchObject({
+        status: 'approved',
+        answers: { note: 'ready to proceed' },
+      });
+      return { runId: record.runId, status: 'success' };
+    });
+
+    const result = await harness.service.decide(
+      record.id,
+      { decision: 'approve', answers: { note: 'ready to proceed' } },
+      REVIEWER,
+    );
+
+    expect(result.resume).toMatchObject({ attempted: true, ok: true });
+    expect(resume).toHaveBeenCalledWith(
+      record.workflowId,
+      record.runId,
+      expect.objectContaining({
+        resumeData: {
+          approved: true,
+          decidedBy: REVIEWER.id,
+          'flowsafe.approvalAnswers': { note: 'ready to proceed' },
+        },
+      }),
+    );
+  });
+
+  it('leaves the approval undecided and does not resume when answers are invalid', async () => {
+    const resumeRun = vi.fn();
+    const harness = makeHarness({ resumeRun });
+    const record = await seedPending(harness, {
+      stepPath: ['gate'],
+      answersSchema,
+    });
+
+    await expect(
+      harness.service.decide(record.id, { decision: 'approve' }, REVIEWER),
+    ).rejects.toMatchObject({
+      status: 400,
+      reason: { code: 'ANSWERS_INVALID', fieldIds: ['note'] },
+    });
+    expect(await harness.store.get(record.id)).toEqual(record);
+    expect(resumeRun).not.toHaveBeenCalled();
+  });
+
+  it('stores answers and resumes with them on rejection', async () => {
+    const resume = vi.fn<RunnerRuntime['resume']>();
+    const harness = makeHarness({
+      resumeRun: resumeViaRuntime({ resume } as unknown as RunnerRuntime),
+    });
+    const record = await seedPending(harness, {
+      stepPath: ['gate'],
+      answersSchema,
+    });
+    resume.mockResolvedValue({ runId: record.runId, status: 'success' });
+
+    const result = await harness.service.decide(
+      record.id,
+      { decision: 'reject', answers: { note: 'requires revision' } },
+      REVIEWER,
+    );
+
+    expect(result.record).toMatchObject({
+      status: 'rejected',
+      answers: { note: 'requires revision' },
+    });
+    expect(resume).toHaveBeenCalledWith(
+      record.workflowId,
+      record.runId,
+      expect.objectContaining({
+        resumeData: {
+          approved: false,
+          decidedBy: REVIEWER.id,
+          'flowsafe.approvalAnswers': { note: 'requires revision' },
+        },
+      }),
+    );
+  });
+
+  it('conflicts on replay without replacing the answers or resuming again', async () => {
+    const resumeRun = vi.fn();
+    const harness = makeHarness({ resumeRun });
+    const record = await seedPending(harness, {
+      stepPath: ['gate'],
+      answersSchema,
+    });
+    await harness.service.decide(
+      record.id,
+      { decision: 'approve', answers: { note: 'original response' } },
+      REVIEWER,
+    );
+
+    await expect(
+      harness.service.decide(
+        record.id,
+        { decision: 'approve', answers: { note: 'replacement response' } },
+        REVIEWER,
+      ),
+    ).rejects.toBeInstanceOf(ApprovalConflictError);
+    expect(await harness.store.get(record.id)).toMatchObject({
+      status: 'approved',
+      answers: { note: 'original response' },
+    });
+    expect(resumeRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('commits the winning status and answers together when decisions race', async () => {
+    const resumeRun = vi.fn();
+    const harness = makeHarness({ resumeRun });
+    const record = await seedPending(harness, {
+      stepPath: ['gate'],
+      answersSchema,
+    });
+
+    const [approval, rejection] = await Promise.allSettled([
+      harness.service.decide(
+        record.id,
+        { decision: 'approve', answers: { note: 'ready' } },
+        REVIEWER,
+      ),
+      harness.service.decide(
+        record.id,
+        { decision: 'reject', answers: { note: 'revise' } },
+        ADMIN,
+      ),
+    ]);
+
+    if (approval.status === 'fulfilled') {
+      expect(rejection).toMatchObject({
+        status: 'rejected',
+        reason: expect.any(ApprovalConflictError),
+      });
+      expect(await harness.store.get(record.id)).toMatchObject({
+        status: 'approved',
+        answers: { note: 'ready' },
+      });
+    } else {
+      expect(approval.reason).toBeInstanceOf(ApprovalConflictError);
+      expect(rejection.status).toBe('fulfilled');
+      expect(await harness.store.get(record.id)).toMatchObject({
+        status: 'rejected',
+        answers: { note: 'revise' },
+      });
+    }
+    expect(resumeRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('audits answered field ids without answer values', async () => {
+    const harness = makeHarness();
+    const record = await seedPending(harness, { answersSchema });
+    const note = 'private review response';
+
+    await harness.service.decide(
+      record.id,
+      { decision: 'approve', answers: { note } },
+      REVIEWER,
+    );
+
+    const events = harness.events.filter(
+      (event) => event.action === 'approval.decide',
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        decision: 'allowed',
+        detail: expect.objectContaining({ answerFieldIds: ['note'] }),
+      }),
+    );
+    expect(JSON.stringify(events)).not.toContain(note);
+  });
+
+  it('refuses even an empty answers object for an approval without a schema', async () => {
+    const harness = makeHarness();
+    const record = await seedPending(harness);
+
+    await expect(
+      harness.service.decide(
+        record.id,
+        { decision: 'approve', answers: {} },
+        REVIEWER,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      reason: { code: 'ANSWERS_NOT_ACCEPTED' },
+    });
+    expect(await harness.store.get(record.id)).toEqual(record);
   });
 });
 

@@ -7,10 +7,17 @@
 // concurrent Workers.
 
 import { d1Changes } from '../do-runner/d1-storage.js';
+import { validateAnswerSchema, validateAnswers } from './answer-schema.js';
+import {
+  ensureHumanNotificationSchema,
+  prepareApprovalNotification,
+  requireHumanNotificationBatch,
+} from './human-notifications.js';
 import {
   isExecutionPrincipalId,
   isExecutionPrincipalKind,
 } from './principal.js';
+import { preparePurgeExpiredApprovalNotifications } from './retention.js';
 import {
   type ApprovalPatch,
   type ApprovalStore,
@@ -20,13 +27,16 @@ import {
 } from './store.js';
 import {
   APPROVALS_TABLE,
+  type ApprovalDatabase,
   type ApprovalListFilter,
   type ApprovalMetrics,
+  type ApprovalPreparedStatement,
   type ApprovalRecord,
   type ApprovalStatus,
   approvalListOrder,
   canonicalApprovalResumeTarget,
   clampApprovalLimit,
+  HUMAN_NOTIFICATION_INTENTS_TABLE,
   MAX_APPROVAL_LIST_LIMIT,
   OPEN_STATUSES,
   parseApprovalCursor,
@@ -34,20 +44,7 @@ import {
   TERMINAL_APPROVAL_STATUSES,
 } from './types.js';
 
-/**
- * The subset of D1Database this store uses, held structurally so tests can
- * back it with real SQLite (node:sqlite) and Workers pass env.DB directly.
- */
-export interface ApprovalDatabase {
-  prepare(query: string): ApprovalPreparedStatement;
-}
-
-export interface ApprovalPreparedStatement {
-  bind(...values: unknown[]): ApprovalPreparedStatement;
-  first<T = unknown>(): Promise<T | null>;
-  run(): Promise<unknown>;
-  all<T = unknown>(): Promise<{ results: T[] }>;
-}
+export type { ApprovalDatabase, ApprovalPreparedStatement } from './types.js';
 
 // The name itself lives on the types leaf, which is the only approval-api file
 // the drain inventory is allowed to reach. This is the local shorthand every
@@ -90,12 +87,15 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     decision TEXT,
     superseded INTEGER,
     comment TEXT,
+    answers_schema TEXT,
+    answers TEXT,
     delegated_to TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     claimed_at TEXT,
     decided_at TEXT,
     escalated_at TEXT,
+    notification_escalation_count INTEGER,
     sla_deadline_at TEXT
   )`,
   `DROP INDEX IF EXISTS ${TABLE}_open_step`,
@@ -152,6 +152,8 @@ interface ApprovalRow {
   decision: string | null;
   superseded: number | null;
   comment: string | null;
+  answers_schema: string | null;
+  answers: string | null;
   delegated_to: string | null;
   created_at: string;
   updated_at: string;
@@ -159,6 +161,7 @@ interface ApprovalRow {
   decided_at: string | null;
   escalated_at: string | null;
   sla_deadline_at: string | null;
+  delivery_state?: ApprovalRecord['deliveryState'] | null;
 }
 
 const PATCH_COLUMNS: Record<keyof ApprovalPatch, string> = {
@@ -168,6 +171,7 @@ const PATCH_COLUMNS: Record<keyof ApprovalPatch, string> = {
   decision: 'decision',
   superseded: 'superseded',
   comment: 'comment',
+  answers: 'answers',
   delegatedTo: 'delegated_to',
   updatedAt: 'updated_at',
   claimedAt: 'claimed_at',
@@ -327,7 +331,9 @@ function buildPatchSets(patch: ApprovalPatch): {
     const value = patch[field];
     if (value !== undefined) {
       sets.push(`${column} = ?`);
-      values.push(field === 'superseded' ? Number(value) : value);
+      if (field === 'answers') values.push(JSON.stringify(value));
+      else if (field === 'superseded') values.push(Number(value));
+      else values.push(value);
     }
   }
   return { sets, values };
@@ -436,11 +442,32 @@ function rowToRecord(row: ApprovalRow): ApprovalRecord {
   if (row.decision !== null)
     record.decision = row.decision as ApprovalRecord['decision'];
   if (row.comment !== null) record.comment = row.comment;
+  try {
+    if (row.answers_schema !== null && row.answers_schema !== undefined) {
+      record.answersSchema = validateAnswerSchema(
+        JSON.parse(row.answers_schema),
+      );
+    }
+    if (row.answers !== null && row.answers !== undefined) {
+      if (record.answersSchema === undefined) {
+        throw new Error('answers without an answers schema');
+      }
+      record.answers = validateAnswers(
+        record.answersSchema,
+        JSON.parse(row.answers),
+      );
+    }
+  } catch {
+    throw new Error(
+      `approval '${row.id}' has invalid stored answers or schema`,
+    );
+  }
   if (row.delegated_to !== null) record.delegatedTo = row.delegated_to;
   if (row.claimed_at !== null) record.claimedAt = row.claimed_at;
   if (row.decided_at !== null) record.decidedAt = row.decided_at;
   if (row.escalated_at !== null) record.escalatedAt = row.escalated_at;
   if (row.sla_deadline_at !== null) record.slaDeadlineAt = row.sla_deadline_at;
+  if (row.delivery_state != null) record.deliveryState = row.delivery_state;
   return record;
 }
 
@@ -485,6 +512,7 @@ export interface D1ApprovalStoreOptions {
   ready?: () => Promise<void>;
   /** Existing Mastra snapshot table used to fence human decisions. */
   workflowSnapshotTable?: string;
+  humanNotifications?: boolean;
 }
 
 /**
@@ -517,6 +545,7 @@ export async function createApprovalSchema(
     'resume_count',
     'run_scoped',
     'superseded',
+    'notification_escalation_count',
   ]) {
     try {
       await db
@@ -531,6 +560,8 @@ export async function createApprovalSchema(
     'tool_call_id',
     'requested_by_kind',
     'on_behalf_of',
+    'answers_schema',
+    'answers',
   ]) {
     try {
       await db.prepare(`ALTER TABLE ${TABLE} ADD COLUMN ${column} TEXT`).run();
@@ -561,6 +592,7 @@ export class D1ApprovalStore implements ApprovalStore {
   readonly #db: ApprovalDatabase;
   readonly #sharedReady?: () => Promise<void>;
   readonly #workflowSnapshotTable?: string;
+  readonly #notificationBatch?: NonNullable<ApprovalDatabase['batch']>;
   #schemaReady?: Promise<void>;
 
   constructor(db: ApprovalDatabase, options: D1ApprovalStoreOptions = {}) {
@@ -573,6 +605,9 @@ export class D1ApprovalStore implements ApprovalStore {
       throw new Error('workflowSnapshotTable must be a safe SQL identifier');
     }
     this.#workflowSnapshotTable = options.workflowSnapshotTable;
+    if (options.humanNotifications) {
+      this.#notificationBatch = requireHumanNotificationBatch(db);
+    }
   }
 
   async create(record: ApprovalRecord): Promise<CreateResult> {
@@ -618,6 +653,10 @@ export class D1ApprovalStore implements ApprovalStore {
       snapshot.decidedAt ?? null,
       snapshot.escalatedAt ?? null,
       snapshot.slaDeadlineAt ?? null,
+      snapshot.answersSchema === undefined
+        ? null
+        : JSON.stringify(snapshot.answersSchema),
+      snapshot.answers === undefined ? null : JSON.stringify(snapshot.answers),
     ];
     const insertInto = `INSERT INTO ${TABLE} (
       id, workflow_id, run_id, step_key, step_path,
@@ -625,10 +664,25 @@ export class D1ApprovalStore implements ApprovalStore {
       resume_target, payload, connectors, grant_scope, tool_call_id,
       priority, status, requested_by, requested_by_kind, on_behalf_of, claimed_by,
       decided_by, decision, superseded, comment, delegated_to, created_at, updated_at,
-      claimed_at, decided_at, escalated_at, sla_deadline_at
+      claimed_at, decided_at, escalated_at, sla_deadline_at, answers_schema, answers
     )`;
     const placeholders = values.map(() => '?').join(', ');
     const unfencedInsert = `${insertInto} VALUES (${placeholders})`;
+    const write = async (
+      statement: ApprovalPreparedStatement,
+    ): Promise<unknown> => {
+      if (!this.#notificationBatch) return statement.run();
+      const [result] = await this.#notificationBatch([
+        statement,
+        prepareApprovalNotification(
+          this.#db,
+          snapshot.id,
+          'created',
+          snapshot.createdAt,
+        ),
+      ]);
+      return result;
+    };
     const insert = async (): Promise<unknown> => {
       const statement = this.#db
         .prepare(
@@ -645,7 +699,7 @@ export class D1ApprovalStore implements ApprovalStore {
         );
       let outcome: unknown;
       try {
-        outcome = await statement.run();
+        outcome = await write(statement);
       } catch (error) {
         if (
           !this.#workflowSnapshotTable ||
@@ -653,10 +707,7 @@ export class D1ApprovalStore implements ApprovalStore {
         ) {
           throw error;
         }
-        outcome = await this.#db
-          .prepare(unfencedInsert)
-          .bind(...values)
-          .run();
+        outcome = await write(this.#db.prepare(unfencedInsert).bind(...values));
       }
       if (d1Changes(outcome) === 0) {
         throw new Error(
@@ -710,7 +761,7 @@ export class D1ApprovalStore implements ApprovalStore {
   async get(id: string): Promise<ApprovalRecord | null> {
     await this.#ready();
     const row = await this.#db
-      .prepare(`SELECT * FROM ${TABLE} WHERE id = ?`)
+      .prepare(`SELECT ${this.#readColumns()} FROM ${TABLE} WHERE id = ?`)
       .bind(id)
       .first<ApprovalRow>();
     return row ? rowToRecord(row) : null;
@@ -726,10 +777,21 @@ export class D1ApprovalStore implements ApprovalStore {
     // back to an unbounded SELECT.
     const limit = clampApprovalLimit(filter.limit) ?? MAX_APPROVAL_LIST_LIMIT;
     const { results } = await this.#db
-      .prepare(`SELECT * FROM ${TABLE}${clause} ${listOrderBy(filter)} LIMIT ?`)
+      .prepare(
+        `SELECT ${this.#readColumns()} FROM ${TABLE}${clause} ${listOrderBy(filter)} LIMIT ?`,
+      )
       .bind(...values, limit)
       .all<ApprovalRow>();
     return results.map(rowToRecord);
+  }
+
+  #readColumns(): string {
+    if (!this.#notificationBatch) return '*';
+    return `*, (SELECT state FROM ${HUMAN_NOTIFICATION_INTENTS_TABLE}
+      WHERE record_kind = 'approval' AND record_id = ${TABLE}.id
+      ORDER BY event DESC, CAST(SUBSTR(
+        operation_key, LENGTH('approval:' || record_id || ':escalated:') + 1
+      ) AS INTEGER) DESC LIMIT 1) AS delivery_state`;
   }
 
   async metrics(nowMs: number): Promise<ApprovalMetrics> {
@@ -750,6 +812,11 @@ export class D1ApprovalStore implements ApprovalStore {
     if (from.length === 0) return null;
     await this.#ready();
     const { sets, values } = buildPatchSets(patch);
+    if (this.#notificationBatch && options.humanNotification) {
+      sets.push(
+        'notification_escalation_count = COALESCE(notification_escalation_count, 0) + 1',
+      );
+    }
     const decisionFence =
       options.requireRunDecidable && this.#workflowSnapshotTable
         ? `
@@ -759,15 +826,28 @@ export class D1ApprovalStore implements ApprovalStore {
              `${TABLE}.run_id`,
            )}`
         : '';
-    const transition = (fence: string) =>
-      this.#db
+    const transition = async (fence: string): Promise<ApprovalRow | null> => {
+      const statement = this.#db
         .prepare(
           `UPDATE ${TABLE} SET ${sets.join(', ')}
            WHERE id = ? AND status IN (${from.map(() => '?').join(', ')})${fence}
            RETURNING *`,
         )
-        .bind(...values, id, ...from)
-        .first<ApprovalRow>();
+        .bind(...values, id, ...from);
+      if (!this.#notificationBatch || !options.humanNotification) {
+        return statement.first<ApprovalRow>();
+      }
+      const [result] = await this.#notificationBatch([
+        statement,
+        prepareApprovalNotification(
+          this.#db,
+          id,
+          options.humanNotification,
+          patch.updatedAt,
+        ),
+      ]);
+      return (result as { results: ApprovalRow[] }).results[0] ?? null;
+    };
     let row: ApprovalRow | null;
     try {
       row = await transition(decisionFence);
@@ -830,33 +910,56 @@ export class D1ApprovalStore implements ApprovalStore {
   // next call retries instead of pinning the store to a dead promise. When
   // the factory injected a shared gate, defer to it (one DDL pass per
   // isolate, not per request-scoped store).
-  #ready(): Promise<void> {
-    if (this.#sharedReady) return this.#sharedReady();
-    this.#schemaReady ??= createApprovalSchema(this.#db).catch(
-      (error: unknown) => {
-        this.#schemaReady = undefined;
-        throw error;
-      },
-    );
-    return this.#schemaReady;
+  async #ready(): Promise<void> {
+    if (this.#sharedReady) {
+      await this.#sharedReady();
+    } else {
+      this.#schemaReady ??= createApprovalSchema(this.#db).catch(
+        (error: unknown) => {
+          this.#schemaReady = undefined;
+          throw error;
+        },
+      );
+      await this.#schemaReady;
+    }
+    if (this.#notificationBatch) await ensureHumanNotificationSchema(this.#db);
   }
 
   async purgeExpired(cutoffIso: string, limit: number): Promise<number> {
     await this.#ready();
     const placeholders = TERMINAL_APPROVAL_STATUSES.map(() => '?').join(', ');
-    const result = await this.#db
-      .prepare(
-        `DELETE FROM ${TABLE}
-         WHERE id IN (
-           SELECT id FROM ${TABLE}
-           WHERE status IN (${placeholders})
-             AND COALESCE(decided_at, updated_at) < ?
-           LIMIT ?
-         )`,
-      )
-      .bind(...TERMINAL_APPROVAL_STATUSES, cutoffIso, limit)
-      .run();
-    return d1Changes(result);
+    const expiredApprovals = `SELECT id FROM ${TABLE}
+      WHERE status IN (${placeholders}) AND COALESCE(decided_at, updated_at) < ?
+      ORDER BY id LIMIT ?`;
+    const bindings = [...TERMINAL_APPROVAL_STATUSES, cutoffIso, limit];
+    const purge = this.#db
+      .prepare(`DELETE FROM ${TABLE} WHERE id IN (${expiredApprovals})`)
+      .bind(...bindings);
+    const dbBatch = this.#db.batch;
+    const batch =
+      this.#notificationBatch ??
+      (typeof dbBatch === 'function' ? dbBatch.bind(this.#db) : undefined);
+    if (batch) {
+      try {
+        const [paired, expired] = preparePurgeExpiredApprovalNotifications(
+          this.#db,
+          expiredApprovals,
+          bindings,
+          cutoffIso,
+          limit,
+        );
+        const [, result] = await batch([paired, purge, expired]);
+        return d1Changes(result);
+      } catch (error) {
+        if (
+          this.#notificationBatch ||
+          !isMissingTable(error, HUMAN_NOTIFICATION_INTENTS_TABLE)
+        ) {
+          throw error;
+        }
+      }
+    }
+    return d1Changes(await purge.run());
   }
 }
 

@@ -63,6 +63,8 @@ use it, and the body cannot set connector grants, step binding, requester
 attribution, or resume topology. The resulting record is decision-only and
 never resumes a run.
 
+For a record with `answersSchema`, include `answers` alongside `decision` and the optional `comment`. Batch decide submits the same answers object to each record and reports validation failures in that record's result. See [Collect answers with a decision](../../../../docs/approval-system.md#collect-answers-with-a-decision) for the descriptor, limits, and resume shape.
+
 ## Understand the design choices
 
 - **Inject notifications instead of choosing a transport**:

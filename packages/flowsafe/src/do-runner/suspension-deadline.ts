@@ -23,6 +23,7 @@
 
 import { isPathSafeId } from './path-safe-id.js';
 import type { RunSummary } from './runtime.js';
+import { SUSPENSION_QUESTION_PAYLOAD_KEY } from './suspension-kinds.js';
 
 /** Reserved key a step sets in its `suspend()` payload to arm a deadline. */
 export const SUSPENSION_DEADLINE_PAYLOAD_KEY = 'flowsafe.deadlineMs';
@@ -320,7 +321,9 @@ export function suspensionDeadlinesOf(summary: RunSummary): {
     const armed = payload ?? nestedPayload;
     // No payload, or no reserved key in it: an ordinary suspension, silently.
     if (!armed) continue;
-    const deadlineMs = armed[SUSPENSION_DEADLINE_PAYLOAD_KEY];
+    const deadlineMs =
+      record(armed[SUSPENSION_QUESTION_PAYLOAD_KEY])?.deadlineMs ??
+      armed[SUSPENSION_DEADLINE_PAYLOAD_KEY];
     if (deadlineMs === undefined) continue;
     // "Exclusively" is checked before "owns" so the log names the sharper
     // reason, and after the silent exits above so a run that asked for nothing
@@ -542,14 +545,16 @@ export function suspensionTimerSteps(
 ): string[] {
   const payloads = record(summary.suspendPayload);
   return suspensionDeadlinesOf(summary)
-    .entries.filter(
-      (entry) =>
-        record(payloads?.[entry.step])?.[SUSPENSION_TIMER_PAYLOAD_KEY] ===
-          true &&
+    .entries.filter((entry) => {
+      const payload = record(payloads?.[entry.step]);
+      return (
+        payload?.[SUSPENSION_TIMER_PAYLOAD_KEY] === true &&
+        !Object.hasOwn(payload, SUSPENSION_QUESTION_PAYLOAD_KEY) &&
         !own?.entries.some(
           (held) => abandoned(held) && sameSuspension(held, entry),
-        ),
-    )
+        )
+      );
+    })
     .map((entry) => entry.step);
 }
 

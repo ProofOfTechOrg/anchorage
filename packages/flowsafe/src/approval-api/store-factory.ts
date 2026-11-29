@@ -24,6 +24,8 @@ export interface ApprovalStoreFactory {
 export interface D1ApprovalStoreFactoryOptions {
   /** Existing Mastra snapshot table used to atomically fence human decisions. */
   workflowSnapshotTable?: string;
+  /** Write durable notification intents for this deployment's approvals. */
+  humanNotifications?: boolean;
 }
 
 export class D1ApprovalStoreFactory implements ApprovalStoreFactory {

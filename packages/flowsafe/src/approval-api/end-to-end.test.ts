@@ -37,11 +37,13 @@ import {
 } from '../do-runner/breakwater-keys.js';
 import { init } from '../do-runner/init.js';
 import {
+  type ResumeRunOptions,
   type RunLeg,
   type RunnerRuntime,
   type RunSummary,
   UnknownRunError,
 } from '../do-runner/runtime.js';
+import { createRunRouter } from '../host-kit/run-router.js';
 import { createActorResolver } from './actor-context.js';
 import type { ApprovalActor, ApprovalAuditSink } from './contract.js';
 import {
@@ -785,6 +787,121 @@ describe('fail closed: the HTTP create route cannot mint a run-scoped standing g
 });
 
 describe('approval queue end to end', () => {
+  it('reserves step approval answers for a reviewer decision', async () => {
+    const { createStep, createWorkflow, runtime } = init(
+      { storage: new InMemoryStore() },
+      { startIdempotency: 'none', executionFence: 'none' },
+    );
+    const workflowId = 'review-note';
+    const inputSchema = z.object({});
+    const outputSchema = z.object({ note: z.string().nullable() });
+    const answers = z.object({ note: z.string() }).optional();
+    const gate = createStep({
+      id: 'gate',
+      inputSchema,
+      outputSchema,
+      suspendSchema: z.object({ reason: z.string() }),
+      resumeSchema: z.object({
+        answers,
+        'flowsafe.approvalAnswers': answers,
+      }),
+      execute: async ({ resumeData, suspend }) => {
+        if (!resumeData) return suspend({ reason: 'review required' });
+        return { note: resumeData['flowsafe.approvalAnswers']?.note ?? null };
+      },
+    });
+    createWorkflow({ id: workflowId, inputSchema, outputSchema })
+      .then(gate)
+      .commit();
+
+    const store = new InMemoryApprovalStore();
+    const resources = new InMemoryResourceOwnershipStore();
+    const service = new ApprovalService({
+      store,
+      executionFence: 'none',
+      resumeRun: resumeViaRuntime(runtime),
+    });
+    const handle = createRunRouter({
+      workflows: [
+        {
+          id: workflowId,
+          title: 'Review note',
+          description: '',
+          sampleInput: {},
+        },
+      ],
+      resolve: createActorResolver({
+        authenticate: () => OPERATOR,
+        storeFactory: { store: () => store, resources: () => resources },
+        buildService: () => service,
+      }),
+      startIdempotency: 'none',
+      start: (input) => runtime.start(input.workflowId, input),
+      status: async (id, runId) =>
+        (await runtime.status(id, runId)) ?? undefined,
+      resume: (id, runId, body) =>
+        runtime.resume(id, runId, body as ResumeRunOptions),
+    });
+    const raw = await runtime.start(workflowId, {
+      runId: `acme_${crypto.randomUUID()}`,
+      inputData: {},
+    });
+    await resources.claim('run', raw.runId, {
+      kind: 'human',
+      id: OPERATOR.id,
+    });
+    const rawResume = (resumeData: unknown) =>
+      handle(
+        new Request(`http://host.test/runs/${workflowId}/${raw.runId}/resume`, {
+          method: 'POST',
+          body: JSON.stringify({ step: ['gate'], resumeData }),
+        }),
+      );
+
+    const reserved = await rawResume({
+      'flowsafe.approvalAnswers': { note: 'caller input' },
+    });
+    expect(reserved?.status).toBe(400);
+    expect(await runtime.status(workflowId, raw.runId)).toMatchObject({
+      status: 'suspended',
+    });
+
+    const plain = await rawResume({ answers: { note: 'caller input' } });
+    expect(plain?.status).toBe(200);
+    expect(await plain?.json()).toMatchObject({
+      status: 'success',
+      result: { note: null },
+    });
+
+    const pending = await runtime.start(workflowId, {
+      runId: `acme_${crypto.randomUUID()}`,
+      inputData: {},
+    });
+    const { record } = await service.create(
+      {
+        workflowId,
+        runId: pending.runId,
+        title: 'Review note',
+        stepPath: ['gate'],
+        suspendedAt: suspendedAtFor(pending, ['gate']),
+        answersSchema: {
+          version: 1,
+          fields: [{ kind: 'text', id: 'note', label: 'Note', required: true }],
+        },
+      },
+      OPERATOR,
+    );
+    const decided = await service.decide(
+      record.id,
+      { decision: 'approve', answers: { note: 'reviewer input' } },
+      REVIEWER,
+    );
+    expect(decided.resume.summary).toMatchObject({
+      status: 'success',
+      result: { note: 'reviewer input' },
+    });
+  });
+
   it('fails closed: a resume that bypasses decide() finds no grant and the connector denies', async () => {
     // #given — a suspended run, nothing approved in the store
     const harness = buildHarness();

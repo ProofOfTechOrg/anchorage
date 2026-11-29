@@ -50,6 +50,7 @@ export interface ApprovalPatch {
   decision?: ApprovalRecord['decision'];
   superseded?: ApprovalRecord['superseded'];
   comment?: string;
+  answers?: ApprovalRecord['answers'];
   delegatedTo?: string;
   updatedAt: string;
   claimedAt?: string;
@@ -60,6 +61,8 @@ export interface ApprovalPatch {
 export interface ApprovalTransitionOptions {
   /** Human decisions must lose their CAS once the run has a terminal fence. */
   requireRunDecidable?: boolean;
+  /** Queue an escalation notification with the transition when enabled. */
+  humanNotification?: 'escalated';
 }
 
 export interface ApprovalStore {
@@ -384,7 +387,8 @@ export class InMemoryApprovalStore implements ApprovalStore {
     const updated: ApprovalRecord = { ...current };
     for (const [field, value] of Object.entries(patch)) {
       if (field !== 'onBehalfOf' && value !== undefined) {
-        (updated as unknown as Record<string, unknown>)[field] = value;
+        (updated as unknown as Record<string, unknown>)[field] =
+          field === 'answers' ? structuredClone(value) : value;
       }
     }
     this.#records.set(id, updated);

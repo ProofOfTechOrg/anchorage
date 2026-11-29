@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DurableObjectState } from '@cloudflare/workers-types';
+import type { RequestContext } from '@mastra/core/request-context';
 import type { MastraCompositeStore } from '@mastra/core/storage';
 import type {
   DefaultEngineType,
   ExecuteFunction,
+  WorkflowFinishCallbackResult,
   WorkflowRunState,
 } from '@mastra/core/workflows';
+import {
+  CONNECTOR_GRANTS_CONTEXT_KEY,
+  type ConnectorApprovalGrant,
+  createConnector,
+  invokeConnector,
+} from '@proofoftech/breakwater';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { nestedArray } from '../../test-support/deep-json.js';
@@ -16,21 +24,25 @@ import {
 } from '../../test-support/deployment-identity.js';
 import { durableKeyValueStorageFixture } from '../../test-support/durable-key-value-storage.js';
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
+import { drainHumanNotifications } from '../approval-api/human-notifications.js';
 import {
   ApprovalAuthzError,
   type ApprovalRecord,
   type ApprovalRole,
   ApprovalService,
+  approvalGrantProvider,
   createActorResolver,
   D1ResourceOwnershipStore,
   type ExecutionPrincipal,
   encodeExecutionPrincipal,
+  expectedSuspensionFor,
   InMemoryApprovalStore,
   InMemoryResourceOwnershipStore,
   OPEN_STATUSES,
   RESOURCE_OWNERSHIP_TABLE,
   type ResourceOwnershipDatabase,
 } from '../approval-api/index.js';
+import type { ApprovalDatabase } from '../approval-api/types.js';
 import {
   reconcileApprovalsForSummary,
   reconcileApprovalsForSummaryAndEndedSuspension,
@@ -57,6 +69,10 @@ import {
   RUN_OWNER_RECOVERY_DELAY_MS,
 } from './durable-object.js';
 import { MUTATION_EPOCH_HEADER } from './execution-admission.js';
+import {
+  isPausedLegFinish,
+  LEG_OUTCOME_CONTEXT_KEY,
+} from './execution-context.js';
 import type { ExecutionFenceDatabase } from './execution-fence.js';
 import { ExecutionFenceStore } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
@@ -68,13 +84,20 @@ import type { FencedWorkflowsStorageD1 } from './fenced-workflows-d1.js';
 import { init } from './init.js';
 import { DeploymentInventory } from './inventory.js';
 import {
+  ensureQuestionSchema,
+  getQuestionForNotification,
+  isQuestionAnswerResumeData,
+  QUESTION_ANSWER_RESUME_KEY,
+  questionSuspendPayload,
+} from './questions.js';
+import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
   WORKFLOW_REMOTE_STEP_MARKER,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
 } from './remote-step-journal.js';
 import { lifecycleFromRequestContext } from './run-lifecycle.js';
-import { RUN_REQUESTER_HEADER } from './run-requester.js';
+import { encodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
   type RequestContextProvider,
   type RunnerRuntime,
@@ -924,6 +947,8 @@ function post(
   };
   if (
     path === '/runs' ||
+    path.endsWith('/pause') ||
+    path.endsWith('/resume-paused') ||
     path.endsWith('/terminate') ||
     path.endsWith('/terminate-replay') ||
     path.endsWith('/deadline') ||
@@ -10533,8 +10558,11 @@ function holdingRuntime(
  * Run a wake with the clock past the six minutes a run row must stay untouched
  * before the run object settles a stopped leg's run.
  */
-async function afterLegSilence<T>(wake: () => Promise<T>): Promise<T> {
-  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 360_001);
+async function afterLegSilence<T>(
+  wake: () => Promise<T>,
+  since = Date.now(),
+): Promise<T> {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(since + 360_001);
   try {
     return await wake();
   } finally {
@@ -10558,7 +10586,1368 @@ async function storedSnapshot(
   return row && JSON.parse(row.snapshot);
 }
 
+describe('DurableObjectRunner cooperative pause', () => {
+  const workflowId = 'cooperative-pause';
+  const runId = 'pause-run';
+  const path = `/runs/${workflowId}/${runId}`;
+  const reason = 'operator requested a hold';
+
+  function fixture(
+    options: {
+      suspends?: boolean;
+      suspendsAfter?: boolean;
+      skipCanceled?: boolean;
+      persistRunning?: () => boolean;
+      requestContextForRun?: RequestContextProvider;
+      executeAfter?: (requestContext: RequestContext) => Promise<void>;
+    } = {},
+  ) {
+    const storage = testStorage();
+    const env = makeProductionEnv(storage);
+    const journal = durableKeyValueStorageFixture();
+    const frames: RunSummary[] = [];
+    const state = {
+      ...journal.state,
+      getWebSockets: () => [
+        {
+          send: (data: string) => frames.push(JSON.parse(data).summary),
+        },
+      ],
+    } as unknown as DurableObjectState;
+    const enter = deferredSignal();
+    const release = deferredSignal();
+    const signals: AbortSignal[] = [];
+    const before = vi.fn(async () => ({}));
+    const after = vi.fn(async (_leg: unknown) => ({}));
+    const onFinish = vi.fn((result: WorkflowFinishCallbackResult) => ({
+      status: result.status,
+      paused: isPausedLegFinish(result.requestContext),
+    }));
+    const build = () => {
+      const app = init(
+        { storage },
+        {
+          executionFence: newTestExecutionFence(storage),
+          startIdempotency: newTestStartIdempotency(storage),
+          requestContextForRun: async (flowId, instanceId, leg) => ({
+            ...(await options.requestContextForRun?.(flowId, instanceId, leg)),
+            'test.leg': leg.kind,
+          }),
+        },
+      );
+      const schema = z.object({});
+      app
+        .createWorkflow({
+          id: workflowId,
+          inputSchema: schema,
+          outputSchema: schema,
+          options: {
+            onFinish: (result) => {
+              onFinish(result);
+            },
+            ...(options.skipCanceled || options.persistRunning
+              ? {
+                  shouldPersistSnapshot: ({ workflowStatus }) =>
+                    !(options.skipCanceled && workflowStatus === 'canceled') &&
+                    (workflowStatus !== 'running' ||
+                      (options.persistRunning?.() ?? true)),
+                }
+              : {}),
+          },
+        })
+        .then(
+          app.createStep({
+            id: 'before',
+            inputSchema: schema,
+            outputSchema: schema,
+            execute: before,
+          }),
+        )
+        .then(
+          app.createStep({
+            id: 'hold',
+            inputSchema: schema,
+            outputSchema: schema,
+            suspendSchema: z.object({ reason: z.string() }),
+            resumeSchema: z.object({ approved: z.boolean() }),
+            execute: async ({ abortSignal, resumeData, suspend }) => {
+              if (options.suspends && !resumeData)
+                return suspend({ reason: 'review required' });
+              signals.push(abortSignal);
+              enter.resolve();
+              await release.promise;
+              return {};
+            },
+          }),
+        )
+        .then(
+          app.createStep({
+            id: 'after',
+            inputSchema: schema,
+            outputSchema: schema,
+            suspendSchema: z.object({ reason: z.string() }),
+            execute: async ({ requestContext, suspend }) => {
+              if (options.suspendsAfter)
+                return suspend({ reason: 'review required' });
+              await options.executeAfter?.(requestContext);
+              return after(requestContext.get('test.leg'));
+            },
+          }),
+        )
+        .commit();
+      const runner = new TestRunner(state, { ...env, runtime: app.runtime });
+      return { runner, runtime: app.runtime };
+    };
+    const initial = build();
+    const start = (deadlineMs?: number) =>
+      initial.runner.fetch(
+        post('/runs', {
+          workflowId,
+          runId,
+          inputData: {},
+          deadlineMs,
+        }),
+      );
+    const pause = (runner = initial.runner) =>
+      runner.fetch(post(`${path}/pause`, { reason }));
+    const domain = async () => {
+      const workflows = await storage.getStore('workflows');
+      if (!workflows) throw new Error('missing workflow domain');
+      return workflows as FencedWorkflowsStorageD1;
+    };
+    const snapshot = async () => {
+      const value = await (await domain()).loadWorkflowSnapshot({
+        workflowName: workflowId,
+        runId,
+      });
+      if (!value) throw new Error('missing workflow snapshot');
+      return value;
+    };
+    const pauseActive = async (deadlineMs?: number) => {
+      const leg = start(deadlineMs);
+      await enter.promise;
+      try {
+        return await pause();
+      } finally {
+        release.resolve();
+        await leg;
+      }
+    };
+    return {
+      ...initial,
+      build,
+      env,
+      journal,
+      frames,
+      enter,
+      release,
+      before,
+      after,
+      signals,
+      onFinish,
+      start,
+      pause,
+      domain,
+      snapshot,
+      pauseActive,
+    };
+  }
+
+  it.each([
+    { isolate: 'same', skipCanceled: false },
+    { isolate: 'fresh', skipCanceled: false },
+    { isolate: 'same', skipCanceled: true },
+  ] as const)('finishes the current entry, pauses, and restarts at the next entry on the $isolate runtime (skip canceled snapshot: $skipCanceled)', async ({
+    isolate,
+    skipCanceled,
+  }) => {
+    const h = fixture({ skipCanceled });
+    const pauseFinish = { status: 'canceled', paused: !skipCanceled };
+    const leg = h.start();
+    await h.enter.promise;
+    try {
+      const pending = await h.pause();
+      expect(pending.status).toBe(200);
+      await expect(pending.json()).resolves.toMatchObject({
+        status: 'running',
+        pauseGeneration: 1,
+      });
+      expect(h.signals[0]?.aborted).toBe(false);
+    } finally {
+      h.release.resolve();
+    }
+    const summary = (await (await leg).json()) as RunSummary;
+    expect(summary).toMatchObject({
+      status: 'paused',
+      pausedAt: expect.any(Number),
+      pauseGeneration: 3,
+    });
+    expect(h.signals).toHaveLength(1);
+    expect(h.before).toHaveBeenCalledTimes(1);
+    expect(h.after).not.toHaveBeenCalled();
+    expect(h.runtime.isRunActive(workflowId, runId)).toBe(false);
+    expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      pauseFinish,
+    ]);
+    const paused = await h.snapshot();
+    expect(paused).toMatchObject({
+      status: 'paused',
+      activePaths: [1],
+      activeStepsPath: {},
+      context: { hold: { status: 'success' } },
+    });
+    expect(paused.requestContext?.[LEG_OUTCOME_CONTEXT_KEY]).toBeUndefined();
+
+    const persistedPause = lifecycleFromRequestContext(
+      paused.requestContext,
+    )?.pause;
+    expect(persistedPause).toMatchObject({
+      requestedAt: expect.any(Number),
+      pausedAt: expect.any(Number),
+      generation: 3,
+    });
+
+    const runner = isolate === 'same' ? h.runner : h.build().runner;
+    const topology = createDoRunTopology(
+      {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: (input, options) => runner.fetch(new Request(input, options)),
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    const result = await topology.resumePaused(
+      workflowId,
+      runId,
+      OWNER_PRINCIPAL,
+      {
+        expectedGeneration: 3,
+      },
+    );
+    expect(result).toMatchObject({ status: 'success' });
+    expect(result).not.toHaveProperty('pauseGeneration');
+    expect(h.before).toHaveBeenCalledTimes(1);
+    expect(h.signals).toHaveLength(1);
+    expect(h.after).toHaveBeenCalledTimes(1);
+    expect(h.after).toHaveBeenCalledWith('restart');
+    expect(h.frames.at(-1)).toMatchObject({ status: 'success' });
+    expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      pauseFinish,
+      { status: 'success', paused: false },
+    ]);
+  });
+
+  it('clears a pending pause while the active entry is still running', async () => {
+    const h = fixture();
+    const leg = h.start();
+    try {
+      await h.enter.promise;
+      const pending = (await (await h.pause()).json()) as RunSummary;
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: pending.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(200);
+      const cleared = await response.json();
+      expect(cleared).toMatchObject({ status: 'running' });
+      expect(cleared).not.toHaveProperty('pauseGeneration');
+      expect(h.frames.at(-1)).toMatchObject({ status: 'running' });
+      expect(h.frames.at(-1)).not.toHaveProperty('pauseRequestedAt');
+    } finally {
+      h.release.resolve();
+      await leg;
+    }
+    await expect((await leg).json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(h.after).toHaveBeenCalledWith('start');
+  });
+
+  it('files a restart approval for the operator on behalf of the stored run requester', async () => {
+    const h = fixture({ suspendsAfter: true });
+    const runRequester = { kind: 'human', id: 'human-1' } as const;
+    const request = post('/runs', { workflowId, runId, inputData: {} });
+    request.headers.set(RUN_REQUESTER_HEADER, encodeRunRequester(runRequester));
+    const started = h.runner.fetch(request);
+    await h.enter.promise;
+    try {
+      await h.pause();
+    } finally {
+      h.release.resolve();
+    }
+    const paused = (await (await started).json()) as RunSummary;
+    const beforeRestart = await h.runtime.authoritativeStartState(
+      workflowId,
+      runId,
+    );
+    if (!beforeRestart) throw new Error('missing paused run provenance');
+    const response = await h.runner.fetch(
+      post(
+        `${path}/resume-paused`,
+        { expectedGeneration: paused.pauseGeneration },
+        {
+          kind: 'human',
+          id: 'restart-operator',
+          role: 'operator',
+        },
+      ),
+    );
+    expect(response.status).toBe(200);
+    const summary = (await response.json()) as RunSummary;
+    expect(summary).toMatchObject({
+      status: 'suspended',
+      requestedBy: 'restart-operator',
+      requestedByKind: 'human',
+      runRequester,
+    });
+    const restarted = await h.runtime.authoritativeStartState(
+      workflowId,
+      runId,
+    );
+    expect(restarted?.provenance).toMatchObject({
+      startToken: beforeRestart.provenance.startToken,
+      attemptToken: expect.any(String),
+      resumeCounts: [],
+    });
+    expect(restarted?.provenance.attemptToken).not.toBe(
+      beforeRestart.provenance.attemptToken,
+    );
+    const store = new InMemoryApprovalStore();
+    const service = new ApprovalService({ store, executionFence: 'none' });
+    const [record] = await reconcileApprovalsForSummary(
+      service,
+      workflowId,
+      summary,
+      'reconciler',
+    );
+    expect(record).toMatchObject({
+      requestedBy: 'restart-operator',
+      onBehalfOf: 'human-1',
+    });
+    if (!record) throw new Error('missing approval');
+    await expect(
+      service.decide(
+        record.id,
+        { decision: 'approve' },
+        { id: 'human-1', role: 'admin' },
+      ),
+    ).rejects.toBeInstanceOf(ApprovalAuthzError);
+    await expect(store.get(record.id)).resolves.toMatchObject({
+      status: 'pending',
+    });
+  });
+
+  it.each([
+    true,
+    false,
+  ])('scopes restart grants (provider: %s)', async (mint) => {
+    const store = new InMemoryApprovalStore();
+    const grantProvider = approvalGrantProvider(store);
+    const schema = z.object({ written: z.boolean() });
+    const execute = vi.fn(async () => ({ written: true }));
+    const connector = (id: string) =>
+      createConnector({
+        id,
+        description: 'Writes an approved change',
+        inputSchema: z.object({}),
+        outputSchema: schema,
+        permissions: { sideEffect: 'write', requiresApproval: true },
+        execute,
+      });
+    const standing = connector('standing-write');
+    const suspended = connector('suspension-write');
+    let spent: ConnectorApprovalGrant[] = [];
+    const h = fixture({
+      suspends: true,
+      requestContextForRun: async (flowId, instanceId, leg) => {
+        if (leg.kind === 'restart' && !mint) return;
+        const values: Record<string, unknown> =
+          (await grantProvider(flowId, instanceId, leg)) ?? {};
+        const grants = values[
+          CONNECTOR_GRANTS_CONTEXT_KEY
+        ] as ConnectorApprovalGrant[];
+        if (leg.kind === 'resume')
+          spent = grants.filter((grant) => grant.scope === 'suspension');
+        if (leg.kind === 'restart')
+          return { [CONNECTOR_GRANTS_CONTEXT_KEY]: [...grants, ...spent] };
+        return values;
+      },
+      executeAfter: async (requestContext) => {
+        await expect(
+          invokeConnector(suspended, {}, { requestContext }),
+        ).rejects.toMatchObject({ code: 'APPROVAL_GRANT_MISSING' });
+        const write = invokeConnector(standing, {}, { requestContext });
+        if (mint) await write;
+        else
+          await expect(write).rejects.toMatchObject({
+            code: 'APPROVAL_GRANT_MISSING',
+          });
+      },
+    });
+    const started = (await (await h.start()).json()) as RunSummary;
+    const suspendedAt = started.suspendedAt?.hold;
+    if (suspendedAt === undefined) throw new Error('missing suspension');
+    const decidedAt = new Date().toISOString();
+    const approved = {
+      workflowId,
+      runId,
+      priority: 'normal',
+      status: 'approved',
+      createdAt: decidedAt,
+      updatedAt: decidedAt,
+      decidedAt,
+    } as const;
+    await store.create({
+      ...approved,
+      id: 'standing-approval',
+      title: 'Approve writes for this run',
+      connectors: ['standing-write'],
+      runScoped: true,
+      grantScope: 'run',
+    });
+    await store.create({
+      ...approved,
+      id: 'suspension-approval',
+      title: 'Approve one suspension',
+      connectors: ['suspension-write'],
+      stepPath: ['hold'],
+      suspendedAt,
+      grantScope: 'suspension',
+    });
+    await h.pause();
+    h.release.resolve();
+    const paused = (await (
+      await h.runner.fetch(
+        post(`${path}/resume`, {
+          step: ['hold'],
+          resumeData: { approved: true },
+        }),
+      )
+    ).json()) as RunSummary;
+    expect(paused.status).toBe('paused');
+    expect(spent).toMatchObject([
+      { scope: 'suspension', connectorId: 'suspension-write' },
+    ]);
+
+    const restarted = await h.runner.fetch(
+      post(`${path}/resume-paused`, {
+        expectedGeneration: paused.pauseGeneration,
+      }),
+    );
+    await expect(restarted.json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(execute).toHaveBeenCalledTimes(mint ? 1 : 0);
+  });
+
+  it('retries a pause after eviction before the first write', async () => {
+    const h = fixture();
+    await h.pauseActive();
+    const domain = await h.domain();
+    const claimed = deferredSignal();
+    const releaseRead = deferredSignal();
+    const load = domain.loadWorkflowSnapshot.bind(domain);
+    let blocked = false;
+    const injection = vi
+      .spyOn(domain, 'loadWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        const snapshot = await load(args);
+        if (
+          !blocked &&
+          args.runId === runId &&
+          snapshot?.status === 'running'
+        ) {
+          blocked = true;
+          claimed.resolve();
+          await releaseRead.promise;
+        }
+        return snapshot;
+      });
+    const restart = h.runner.fetch(
+      post(`${path}/resume-paused`, { expectedGeneration: 3 }),
+    );
+    try {
+      await claimed.promise;
+      expect(h.frames.at(-1)).toMatchObject({ status: 'running' });
+      expect(h.frames.at(-1)).not.toHaveProperty('pauseGeneration');
+      const fresh = h.build();
+      await afterLegSilence(() => fresh.runner.alarm());
+      await expect(
+        fresh.runtime.status(workflowId, runId),
+      ).resolves.toMatchObject({
+        status: 'paused',
+        pauseGeneration: 3,
+      });
+      expect(h.frames.at(-1)).toMatchObject({ status: 'paused' });
+    } finally {
+      releaseRead.resolve();
+      await restart;
+      injection.mockRestore();
+    }
+    expect(h.after).not.toHaveBeenCalled();
+    const retried = await h
+      .build()
+      .runner.fetch(post(`${path}/resume-paused`, { expectedGeneration: 3 }));
+    await expect(retried.json()).resolves.toMatchObject({ status: 'success' });
+    expect(h.before).toHaveBeenCalledOnce();
+    expect(h.after).toHaveBeenCalledOnce();
+  });
+
+  it('restores a pause when the first restart write throws', async () => {
+    let persistRunning = true;
+    const h = fixture({ persistRunning: () => persistRunning });
+    await h.pauseActive();
+    persistRunning = false;
+    const domain = await h.domain();
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementationOnce(async () => {
+        throw new Error('injected restart write failure');
+      });
+    const restart = () =>
+      h.runner.fetch(post(`${path}/resume-paused`, { expectedGeneration: 3 }));
+    try {
+      expect((await restart()).status).toBe(500);
+    } finally {
+      injection.mockRestore();
+    }
+    expect(h.frames.at(-1)).toMatchObject({
+      status: 'paused',
+      pauseGeneration: 3,
+    });
+    expect(h.after).not.toHaveBeenCalled();
+    await expect((await restart()).json()).resolves.toMatchObject({
+      status: 'success',
+    });
+    expect(h.after).toHaveBeenCalledOnce();
+  });
+
+  it('refuses to restart a paused run at its deadline', async () => {
+    const h = fixture();
+    await h.pauseActive(60_000);
+    const paused = await h.runtime.status(workflowId, runId);
+    if (paused?.deadlineAt === undefined) throw new Error('missing deadline');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(paused.deadlineAt);
+    try {
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: paused.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        reason: {
+          code: 'RUN_TERMINAL_CONFLICT',
+          conflict: 'ending',
+          runStatus: 'timed_out',
+        },
+      });
+    } finally {
+      now.mockRestore();
+    }
+    await expect(h.runtime.status(workflowId, runId)).resolves.toMatchObject({
+      status: 'paused',
+      pauseGeneration: paused.pauseGeneration,
+    });
+    expect(h.after).not.toHaveBeenCalled();
+  });
+
+  it('retains the current approval binding and honors the pause from a fresh resume leg', async () => {
+    const h = fixture({ suspends: true });
+    const started = (await (await h.start()).json()) as RunSummary;
+    expect(started.status).toBe('suspended');
+    const store = new InMemoryApprovalStore();
+    const fresh = h.build();
+    const topology = createDoRunTopology(
+      {
+        idFromName: (name: string) => name,
+        get: () => ({
+          fetch: (input, options) =>
+            fresh.runner.fetch(new Request(input, options)),
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    const service = new ApprovalService({
+      store,
+      executionFence: 'none',
+      resumeRun: topology.resumeRecord,
+    });
+    const [record] = await reconcileApprovalsForSummary(
+      service,
+      workflowId,
+      started,
+      'reconciler',
+    );
+    if (!record) throw new Error('missing approval');
+    const accepted = (await (await h.pause()).json()) as RunSummary;
+    expect(accepted).toMatchObject({
+      status: 'suspended',
+      pauseRequestedAt: expect.any(Number),
+    });
+    expect(accepted.suspendedAt).toEqual(started.suspendedAt);
+    expect(accepted.resumeCount).toEqual(started.resumeCount);
+    expect(await store.get(record.id)).toEqual(record);
+
+    h.release.resolve();
+    await service.decide(
+      record.id,
+      { decision: 'approve' },
+      { id: 'reviewer', role: 'admin' },
+    );
+    const paused = (await (
+      await fresh.runner.fetch(deploymentIdentityRequest(`http://do${path}`))
+    ).json()) as RunSummary;
+    expect(paused).toMatchObject({
+      status: 'paused',
+      pausedAt: expect.any(Number),
+    });
+    expect(h.frames).toContainEqual(
+      expect.objectContaining({
+        status: 'suspended',
+        pauseRequestedAt: accepted.pauseRequestedAt,
+      }),
+    );
+    expect(h.frames).toContainEqual(
+      expect.objectContaining({
+        status: 'paused',
+        pausedAt: paused.pausedAt,
+      }),
+    );
+    const replay = await fresh.runner.fetch(
+      post(`${path}/resume`, {
+        step: 'hold',
+        resumeData: { approved: true },
+        ...expectedSuspensionFor(record),
+      }),
+    );
+    expect(replay.status).toBe(409);
+    await expect(replay.json()).resolves.toMatchObject({
+      reason: { code: 'RUN_NOT_SUSPENDED' },
+    });
+    expect(h.signals).toHaveLength(1);
+    expect(h.after).not.toHaveBeenCalled();
+  });
+
+  it('resolves a pause when the workflow skips the canceled snapshot', async () => {
+    const h = fixture({ skipCanceled: true });
+    await h.pauseActive();
+
+    expect(await h.snapshot()).toMatchObject({
+      status: 'paused',
+      activePaths: [1],
+      activeStepsPath: {},
+    });
+    expect(h.after).not.toHaveBeenCalled();
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      { status: 'canceled', paused: false },
+    ]);
+  });
+
+  it('clears a stale leg marker on wake without changing a paused run', async () => {
+    const h = fixture();
+    const leg = h.start();
+    await h.enter.promise;
+    const marker = h.journal.values.get('flowsafe:run-leg:v1');
+    try {
+      await h.pause();
+    } finally {
+      h.release.resolve();
+    }
+    await leg;
+    expect(marker).toBeDefined();
+    h.journal.values.set('flowsafe:run-leg:v1', marker);
+    const before = await h.snapshot();
+    const fresh = h.build();
+    await afterLegSilence(() => fresh.runner.alarm());
+    const after = await h.snapshot();
+
+    expect(after.status).toBe('paused');
+    expect(after).toEqual(before);
+    expect(
+      lifecycleFromRequestContext(after.requestContext)?.interruptedAt,
+    ).toBeUndefined();
+    expect(h.journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+    const page = await new DeploymentInventory(
+      testDatabase(h.env.storage),
+    ).read('runs');
+    expect(page.entries).toMatchObject([{ key: [workflowId, runId] }]);
+  });
+
+  it('recovers a paused run after the atomic canceled write fails', async () => {
+    const h = fixture();
+    const db: Pick<SnapshotDatabase, 'prepare'> = testDatabase(h.env.storage);
+    const prepare = db.prepare.bind(db);
+    const failed = vi.fn();
+    const injection = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      if (sql.includes("SET snapshot = json_set(?3, '$.status', 'paused'")) {
+        failed();
+        throw new Error('pause write unavailable');
+      }
+      return prepare(sql);
+    });
+    try {
+      await h.pauseActive();
+      expect(failed).toHaveBeenCalledTimes(1);
+      const boundary = await h.snapshot();
+      expect(boundary.status).toBe('running');
+      expect(
+        lifecycleFromRequestContext(boundary.requestContext)?.pause?.honoringAt,
+      ).toEqual(expect.any(Number));
+    } finally {
+      injection.mockRestore();
+    }
+
+    await afterLegSilence(() => h.build().runner.alarm());
+
+    expect(await h.snapshot()).toMatchObject({ status: 'paused' });
+    expect(h.after).not.toHaveBeenCalled();
+  });
+
+  it('settles an evicted leg after the honoring stamp and before the canceled write', async () => {
+    const h = fixture();
+    const domain = await h.domain();
+    const canceled = deferredSignal();
+    const continueWrite = deferredSignal();
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        if (args.runId === runId && args.snapshot.status === 'canceled') {
+          canceled.resolve();
+          await continueWrite.promise;
+        }
+        return persist(args);
+      });
+    const leg = h.start();
+    try {
+      await h.enter.promise;
+      await h.pause();
+      h.release.resolve();
+      await canceled.promise;
+      const boundary = await h.snapshot();
+      expect(boundary.status).toBe('running');
+      expect(
+        lifecycleFromRequestContext(boundary.requestContext)?.pause?.honoringAt,
+      ).toEqual(expect.any(Number));
+      await afterLegSilence(() => h.build().runner.alarm());
+    } finally {
+      h.release.resolve();
+      continueWrite.resolve();
+      await leg;
+      injection.mockRestore();
+    }
+    expect(await h.snapshot()).toMatchObject({ status: 'paused' });
+    expect(h.after).not.toHaveBeenCalled();
+  });
+
+  it('refuses to clear a pause while the engine is honoring it', async () => {
+    const h = fixture();
+    const domain = await h.domain();
+    const canceled = deferredSignal();
+    const continueWrite = deferredSignal();
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        if (args.runId === runId && args.snapshot.status === 'canceled') {
+          canceled.resolve();
+          await continueWrite.promise;
+        }
+        return persist(args);
+      });
+    const leg = h.start();
+    try {
+      await h.enter.promise;
+      const pending = (await (await h.pause()).json()) as RunSummary;
+      h.release.resolve();
+      await canceled.promise;
+      const response = await h.runner.fetch(
+        post(`${path}/resume-paused`, {
+          expectedGeneration: pending.pauseGeneration,
+        }),
+      );
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        reason: { code: 'PAUSE_IN_PROGRESS' },
+      });
+    } finally {
+      h.release.resolve();
+      continueWrite.resolve();
+      await leg;
+      injection.mockRestore();
+    }
+    await expect((await leg).json()).resolves.toMatchObject({
+      status: 'paused',
+    });
+  });
+
+  it.each([
+    { status: 'cancelled', skipCanceled: false },
+    { status: 'timed_out', skipCanceled: false },
+    { status: 'cancelled', skipCanceled: true },
+    { status: 'timed_out', skipCanceled: true },
+  ] as const)('reports no pause to onFinish when $status wins after the pause abort (skip canceled snapshot: $skipCanceled)', async ({
+    status,
+    skipCanceled,
+  }) => {
+    const h = fixture({ skipCanceled });
+    const domain = await h.domain();
+    const persist = domain.persistWorkflowSnapshot.bind(domain);
+    const other = h.build();
+    let deadline:
+      | { expectedRevision: number; expectedDeadlineAt: number }
+      | undefined;
+    const injection = vi
+      .spyOn(domain, 'persistWorkflowSnapshot')
+      .mockImplementation(async (args) => {
+        const wasAborted = h.signals[0]?.aborted;
+        await persist(args);
+        if (args.runId !== runId || wasAborted || !h.signals[0]?.aborted)
+          return;
+        const lifecycle = lifecycleFromRequestContext(
+          (await h.snapshot()).requestContext,
+        );
+        if (
+          lifecycle?.pause?.honoringAt === undefined ||
+          lifecycle.deadlineAt === undefined
+        )
+          throw new Error('missing pause boundary or run deadline');
+        deadline = {
+          expectedRevision: lifecycle.revision,
+          expectedDeadlineAt: lifecycle.deadlineAt,
+        };
+        await other.runtime.cancelActiveExecution(
+          workflowId,
+          runId,
+          status,
+          [OWNER_PRINCIPAL],
+          status === 'timed_out' ? deadline : undefined,
+          status === 'timed_out' ? deadline.expectedDeadlineAt : undefined,
+        );
+      });
+    try {
+      await h.pauseActive(60_000);
+    } finally {
+      injection.mockRestore();
+    }
+
+    expect(h.onFinish.mock.results.map(({ value }) => value)).toEqual([
+      { status: 'canceled', paused: false },
+    ]);
+    if (!deadline) throw new Error('missing terminal intent attempt');
+    expect(
+      lifecycleFromRequestContext((await h.snapshot()).requestContext)
+        ?.transitionIntent?.status,
+    ).toBe(status);
+    const result =
+      status === 'timed_out'
+        ? await other.runtime.timeOut(
+            workflowId,
+            runId,
+            deadline,
+            deadline.expectedDeadlineAt,
+          )
+        : await other.runtime.terminate(workflowId, runId);
+    expect(result.summary.status).toBe(status);
+    expect(h.frames.some((frame) => frame.status === 'paused')).toBe(false);
+    expect(
+      lifecycleFromRequestContext((await h.snapshot()).requestContext)?.pause,
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ['terminate', 'cancelled'],
+    ['deadline', 'timed_out'],
+  ] as const)('ends a paused run through %s and clears its pause fields', async (action, status) => {
+    const h = fixture();
+    await h.pauseActive(60_000);
+    const lifecycle = lifecycleFromRequestContext(
+      (await h.snapshot()).requestContext,
+    );
+    if (!lifecycle?.deadlineAt) throw new Error('missing run deadline');
+    const response =
+      action === 'terminate'
+        ? await h.runner.fetch(post(`${path}/terminate`, {}))
+        : await afterLegSilence(() =>
+            h.runner.fetch(
+              post(
+                `${path}/deadline`,
+                {
+                  expectedRevision: lifecycle.revision,
+                  expectedDeadlineAt: lifecycle.deadlineAt,
+                },
+                {
+                  kind: 'system',
+                  id: 'maintenance',
+                  purpose: 'run-deadline-maintenance',
+                },
+              ),
+            ),
+          );
+    expect(response.status).toBe(200);
+    const summary = await response.json();
+    expect(summary).toMatchObject({ status });
+    expect(summary).not.toHaveProperty('pauseRequestedAt');
+    expect(summary).not.toHaveProperty('pausedAt');
+    await expect(
+      (
+        await h.runner.fetch(deploymentIdentityRequest(`http://do${path}`))
+      ).json(),
+    ).resolves.toMatchObject({ status });
+    expect(h.frames.at(-1)).toMatchObject({ status });
+    expect(await h.env.owners.owner('run', runId)).toBeUndefined();
+    expect(
+      lifecycleFromRequestContext((await h.snapshot()).requestContext)?.terminal
+        ?.cleanupCompletedAt,
+    ).toEqual(expect.any(Number));
+    const resume = await h.runner.fetch(
+      post(`${path}/resume-paused`, {
+        expectedGeneration: lifecycle.pause?.generation,
+      }),
+    );
+    expect(resume.status).toBe(409);
+    await expect(resume.json()).resolves.toMatchObject({
+      reason: { code: 'RUN_NOT_PAUSED' },
+    });
+    expect(h.after).not.toHaveBeenCalled();
+  });
+
+  function foreachPauseFixture() {
+    const id = 'pause-foreach';
+    const address = `/runs/${id}/${runId}`;
+    const storage = testStorage();
+    const env = makeProductionEnv(storage);
+    const journal = durableKeyValueStorageFixture();
+    const entered = deferredSignal();
+    const release = deferredSignal();
+    const after = vi.fn(async () => ({}));
+    const build = () => {
+      const app = init(
+        { storage },
+        {
+          executionFence: newTestExecutionFence(storage),
+          startIdempotency: newTestStartIdempotency(storage),
+        },
+      );
+      const schema = z.object({});
+      const list = z.array(schema);
+      const decision = z.object({ approved: z.boolean() });
+      app
+        .createWorkflow({ id, inputSchema: list, outputSchema: schema })
+        .foreach(
+          app.createStep({
+            id: 'item',
+            inputSchema: schema,
+            outputSchema: schema,
+            suspendSchema: schema,
+            resumeSchema: decision,
+            execute: async ({ resumeData, suspend }) => {
+              if (resumeData) return {};
+              entered.resolve();
+              await release.promise;
+              return suspend({});
+            },
+          }),
+        )
+        .then(
+          app.createStep({
+            id: 'later',
+            inputSchema: list,
+            outputSchema: schema,
+            suspendSchema: schema,
+            resumeSchema: decision,
+            execute: async ({ resumeData, suspend }) =>
+              resumeData ? {} : suspend({}),
+          }),
+        )
+        .then(
+          app.createStep({
+            id: 'after',
+            inputSchema: schema,
+            outputSchema: schema,
+            execute: after,
+          }),
+        )
+        .commit();
+      return new TestRunner(journal.state, { ...env, runtime: app.runtime });
+    };
+    const runner = build();
+    return {
+      id,
+      storage,
+      runner,
+      build,
+      entered,
+      release,
+      after,
+      start: () =>
+        runner.fetch(post('/runs', { workflowId: id, runId, inputData: [{}] })),
+      pause: () => runner.fetch(post(`${address}/pause`, { reason })),
+      resume: (on: TestRunner, step: string) =>
+        on.fetch(
+          post(`${address}/resume`, {
+            step,
+            resumeData: { approved: true },
+          }),
+        ),
+    };
+  }
+
+  it('refuses a new pause while a workflow is suspended in foreach', async () => {
+    const h = foreachPauseFixture();
+    h.release.resolve();
+    const started = await h.start();
+    await expect(started.json()).resolves.toMatchObject({
+      status: 'suspended',
+    });
+    const stored = await storedSnapshot(h.storage, h.id, runId);
+    expect(stored).toMatchObject({
+      suspendedPaths: { item: expect.arrayContaining([0]) },
+      serializedStepGraph: [
+        expect.objectContaining({ type: 'foreach' }),
+        expect.any(Object),
+        expect.any(Object),
+      ],
+    });
+
+    const response = await h.pause();
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({
+      reason: { code: 'PAUSE_UNSUPPORTED' },
+    });
+    expect(await storedSnapshot(h.storage, h.id, runId)).toEqual(stored);
+  });
+
+  it.each([
+    'same',
+    'fresh',
+  ] as const)('keeps a pause pending through a foreach resume on the %s runtime', async (isolate) => {
+    const h = foreachPauseFixture();
+    const start = h.start();
+    await h.entered.promise;
+    try {
+      const response = await h.pause();
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        status: 'running',
+        pauseGeneration: 1,
+      });
+    } finally {
+      h.release.resolve();
+    }
+    await expect((await start).json()).resolves.toMatchObject({
+      status: 'suspended',
+      suspended: [['item']],
+      pauseGeneration: 1,
+    });
+    const runner = isolate === 'same' ? h.runner : h.build();
+
+    const resumed = await h.resume(runner, 'item');
+    expect(resumed.status).toBe(200);
+    await expect(resumed.json()).resolves.toMatchObject({
+      status: 'suspended',
+      suspended: [['later']],
+      pauseGeneration: 1,
+    });
+    const eligible = await h.resume(runner, 'later');
+    expect(eligible.status).toBe(200);
+    await expect(eligible.json()).resolves.toMatchObject({
+      status: 'paused',
+      pausedAt: expect.any(Number),
+      pauseGeneration: 3,
+    });
+    expect(h.after).not.toHaveBeenCalled();
+  });
+});
+
 describe('DurableObjectRunner interrupted legs', () => {
+  async function questionWriteInterrupted({ reask = false } = {}) {
+    const storage = testStorage();
+    const journal = durableKeyValueStorageFixture();
+    const env = {
+      ...makeProductionEnv(storage),
+      lifecycle: {
+        humanNotifications: true,
+        abandonApprovals: async () => undefined,
+      },
+    };
+    const db = testDatabase(storage) as unknown as ApprovalDatabase;
+    const resumed = vi.fn();
+    const makeRuntime = () => {
+      const app = init(
+        { storage },
+        {
+          executionFence: env.fence ?? newTestExecutionFence(storage),
+          startIdempotency: newTestStartIdempotency(storage),
+        },
+      );
+      const inputSchema = z.object({});
+      const outputSchema = z.object({ confirmed: z.boolean() });
+      app
+        .createWorkflow({ id: 'question-workflow', inputSchema, outputSchema })
+        .then(
+          app.createStep({
+            id: 'confirm',
+            inputSchema,
+            outputSchema,
+            suspendSchema: z.record(z.string(), z.unknown()),
+            resumeSchema: z.record(z.string(), z.unknown()),
+            execute: async ({ resumeData, suspend }) => {
+              const ask = () =>
+                suspend(
+                  questionSuspendPayload({
+                    questionId: 'confirm',
+                    schema: {
+                      version: 1,
+                      fields: [
+                        {
+                          kind: 'boolean',
+                          id: 'confirm',
+                          label: 'Confirm',
+                          required: true,
+                        },
+                      ],
+                    },
+                  }),
+                );
+              if (!resumeData) return ask();
+              if (!isQuestionAnswerResumeData(resumeData))
+                throw new Error('missing answer');
+              const answer = resumeData[QUESTION_ANSWER_RESUME_KEY];
+              if (!answer.answered) return { confirmed: false };
+              resumed(answer.answers);
+              if (reask && answer.answers.confirm === false) return ask();
+              return {
+                confirmed: answer.answers.confirm === true,
+              };
+            },
+          }),
+        )
+        .commit();
+      return app.runtime;
+    };
+    await ensureQuestionSchema(db);
+    await db
+      .prepare(`CREATE TRIGGER interrupt_question_write BEFORE INSERT ON flowsafe_human_notification_intents
+      WHEN NEW.record_kind = 'question'
+      BEGIN SELECT RAISE(ABORT, 'question record write interrupted'); END`)
+      .run();
+    const live = new TestRunner(journal.state, {
+      ...env,
+      runtime: makeRuntime(),
+    });
+    const started = await live.fetch(
+      post('/runs', {
+        workflowId: 'question-workflow',
+        runId: 'run-question',
+        inputData: {},
+      }),
+    );
+    expect(await started.json()).toMatchObject({ status: 'suspended' });
+    const questionPath =
+      'http://do/runs/question-workflow/run-question/questions/confirm';
+    expect(
+      (await live.fetch(deploymentIdentityRequest(questionPath))).status,
+    ).toBe(404);
+    expect(journal.values.has('flowsafe:run-leg:v1')).toBe(true);
+    await db.prepare('DROP TRIGGER interrupt_question_write').run();
+    const runtime = makeRuntime();
+    const freshRunner = (freshRuntime: RunnerRuntime) =>
+      new TestRunner(journal.state, { ...env, runtime: freshRuntime });
+    const evicted = freshRunner(runtime);
+    const topology = createDoRunTopology(
+      {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: (url, initRequest) =>
+            evicted.fetch(new Request(url, initRequest)),
+        }),
+      },
+      TEST_DEPLOYMENT_IDENTITY_SECRET,
+    );
+    return {
+      db,
+      evicted,
+      freshRunner,
+      journal,
+      makeRuntime,
+      resumed,
+      runtime,
+      topology,
+    };
+  }
+
+  it('opens a missing question and its notification on the wake before clearing the stranded leg', async () => {
+    const { db, evicted, journal, topology } = await questionWriteInterrupted();
+    await evicted.alarm();
+    await expect(
+      topology.questions.get('question-workflow', 'run-question', 'confirm'),
+    ).resolves.toMatchObject({
+      state: 'open',
+      deliveryState: 'pending',
+    });
+    expect(journal.values.has('flowsafe:run-leg:v1')).toBe(false);
+    const deliver = vi.fn(async () => 'delivered' as const);
+    const drain = () =>
+      drainHumanNotifications({
+        db,
+        getApproval: async () => null,
+        getQuestion: (id) => getQuestionForNotification(db, id),
+        deliver,
+      });
+    await drain();
+    await drain();
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ recordKind: 'question', event: 'created' }),
+      expect.objectContaining({ questionId: 'confirm', state: 'open' }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('opens and applies a question answer submitted before the question record was written', async () => {
+    const { runtime, topology } = await questionWriteInterrupted();
+    const summary = await runtime.authoritativeStatus(
+      'question-workflow',
+      'run-question',
+    );
+    const suspendedAt = summary?.suspendedAt?.confirm;
+    if (suspendedAt === undefined)
+      throw new Error('question must be suspended');
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+      { stepKey: 'confirm', suspendedAt, resumeCount: 0 },
+    );
+    if (!question)
+      throw new Error('question must be available for authorization');
+    await expect(
+      topology.questions.answer(question, OWNER_PRINCIPAL, {
+        answers: { confirm: true },
+        idempotencyKey: 'confirm-1',
+      }),
+    ).resolves.toMatchObject({ state: 'answered', answers: { confirm: true } });
+    await expect(
+      topology.status('question-workflow', 'run-question'),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { confirmed: true },
+    });
+  });
+
+  it('resumes a persisted answer once when a fresh run object wakes after backoff', async () => {
+    const {
+      evicted,
+      freshRunner,
+      journal,
+      makeRuntime,
+      resumed,
+      runtime,
+      topology,
+    } = await questionWriteInterrupted();
+    await evicted.alarm();
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+    );
+    if (!question) throw new Error('question was not opened');
+    vi.spyOn(runtime, 'resume').mockRejectedValueOnce(
+      new Error('resume interrupted'),
+    );
+    const firstAttemptAt = Date.now();
+    const fresh = makeRuntime();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(firstAttemptAt);
+    try {
+      await expect(
+        topology.questions.answer(question, OWNER_PRINCIPAL, {
+          answers: { confirm: true },
+          idempotencyKey: 'confirm-1',
+        }),
+      ).rejects.toMatchObject({ status: 500 });
+      expect(await journal.storage.getAlarm?.()).not.toBeNull();
+
+      const recovered = freshRunner(fresh);
+      const retryAt = firstAttemptAt + 60_000;
+      now.mockReturnValue(retryAt - 1);
+      await recovered.alarm();
+      expect(resumed).not.toHaveBeenCalled();
+
+      now.mockReturnValue(retryAt);
+      await recovered.alarm();
+      await recovered.alarm();
+    } finally {
+      now.mockRestore();
+    }
+    expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: true });
+    await expect(
+      fresh.status('question-workflow', 'run-question'),
+    ).resolves.toMatchObject({
+      status: 'success',
+      result: { confirmed: true },
+    });
+  });
+
+  it('supersedes a stored answer when the resume fence finds a newer question suspension', async () => {
+    const { evicted, resumed, runtime, topology } =
+      await questionWriteInterrupted({ reask: true });
+    await evicted.alarm();
+    const question = await topology.questions.get(
+      'question-workflow',
+      'run-question',
+      'confirm',
+    );
+    if (!question) throw new Error('question was not opened');
+    const resume = runtime.resume.bind(runtime);
+    vi.spyOn(runtime, 'resume').mockImplementationOnce(
+      async (workflowId, runId, options) => {
+        await resume(workflowId, runId, {
+          ...options,
+          resumeData: {
+            [QUESTION_ANSWER_RESUME_KEY]: {
+              questionId: 'confirm',
+              answered: true,
+              answers: { confirm: false },
+              answeredBy: {
+                id: OWNER_PRINCIPAL.id,
+                kind: OWNER_PRINCIPAL.kind,
+              },
+            },
+          },
+        });
+        return resume(workflowId, runId, options);
+      },
+    );
+    await expect(
+      topology.questions.answer(question, OWNER_PRINCIPAL, {
+        answers: { confirm: true },
+        idempotencyKey: 'confirm-1',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      reason: { code: 'SUSPENSION_CHANGED' },
+    });
+    await evicted.alarm();
+    expect(resumed).toHaveBeenCalledExactlyOnceWith({ confirm: false });
+    await expect(
+      topology.questions.get(
+        'question-workflow',
+        'run-question',
+        'confirm',
+        question,
+      ),
+    ).resolves.toMatchObject({ state: 'superseded', resumeCount: 0 });
+    await expect(
+      topology.questions.get('question-workflow', 'run-question', 'confirm'),
+    ).resolves.toMatchObject({ state: 'open', resumeCount: 1 });
+  });
+
   it('settles a start whose leg died mid-step as failed INTERRUPTED on the next wake', async () => {
     // #given a start leg executing a step that never returns, and the object
     // re-created over the same storage the way an eviction re-creates it
@@ -10845,9 +12234,8 @@ describe('DurableObjectRunner interrupted legs', () => {
         inputData: {},
       }),
     );
-    const due = vi
-      .spyOn(Date, 'now')
-      .mockReturnValue(Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000);
+    const deadlineWakeAt = Date.now() + MIN_SUSPENSION_DEADLINE_MS + 1_000;
+    const due = vi.spyOn(Date, 'now').mockReturnValue(deadlineWakeAt);
     try {
       void live.alarm();
       await entered.promise;
@@ -10861,7 +12249,7 @@ describe('DurableObjectRunner interrupted legs', () => {
     });
 
     // #when
-    await afterLegSilence(() => evicted.alarm());
+    await afterLegSilence(() => evicted.alarm(), deadlineWakeAt);
 
     // #then
     expect(

@@ -103,6 +103,31 @@ async function createOne(
   return (await response?.json()) as ApprovalRecord;
 }
 
+async function createAnswerApproval(
+  store: ReturnType<typeof makeHandler>['store'],
+) {
+  const service = new ApprovalService({ store, executionFence: 'none' });
+  const { record } = await service.create(
+    {
+      ...CREATE_BODY,
+      runId: 'run-with-answers',
+      answersSchema: {
+        version: 1,
+        fields: [
+          {
+            kind: 'boolean',
+            id: 'confirmed',
+            label: 'Confirm receipt',
+            required: true,
+          },
+        ],
+      },
+    },
+    { id: 'opal', role: 'operator' },
+  );
+  return record;
+}
+
 describe('createApprovalRouter', () => {
   it('returns null for paths outside its base', async () => {
     // #given
@@ -634,6 +659,40 @@ describe('createApprovalRouter', () => {
     });
   });
 
+  it('forwards answers on a single decision', async () => {
+    const { handle, store } = makeHandler();
+    const record = await createAnswerApproval(store);
+
+    const response = await handle(
+      req(`/api/approvals/${record.id}/decide`, {
+        body: { decision: 'approve', answers: { confirmed: false } },
+        actor: { id: 'ray', role: 'reviewer' },
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toMatchObject({
+      record: { status: 'approved', answers: { confirmed: false } },
+    });
+  });
+
+  it('returns a coded 400 with field ids for invalid answers', async () => {
+    const { handle, store } = makeHandler();
+    const record = await createAnswerApproval(store);
+
+    const response = await handle(
+      req(`/api/approvals/${record.id}/decide`, {
+        body: { decision: 'approve', answers: { confirmed: 'yes' } },
+        actor: { id: 'ray', role: 'reviewer' },
+      }),
+    );
+
+    expect(response?.status).toBe(400);
+    expect(await response?.json()).toMatchObject({
+      reason: { code: 'ANSWERS_INVALID', fieldIds: ['confirmed'] },
+    });
+  });
+
   it('rejects malformed JSON bodies with 400', async () => {
     // #given — the only coverage of readJsonObject's parse path
     const { handle } = makeHandler({ allowCreate: true });
@@ -774,6 +833,42 @@ describe('createApprovalRouter triage filters', () => {
 
 describe('createApprovalRouter batch decide', () => {
   const reviewer = { id: 'ray', role: 'reviewer' };
+
+  it('forwards the shared answers and reports schema refusals per record', async () => {
+    const { handle, store } = makeHandler({ allowCreate: true });
+    const withSchema = await createAnswerApproval(store);
+    const withoutSchema = await createOne(handle);
+
+    const response = await handle(
+      req('/api/approvals/batch/decide', {
+        body: {
+          ids: [withSchema.id, withoutSchema.id],
+          decision: 'reject',
+          answers: { confirmed: false },
+        },
+        actor: reviewer,
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toMatchObject({
+      decided: 1,
+      failed: 1,
+      results: [
+        {
+          id: withSchema.id,
+          ok: true,
+          record: { status: 'rejected', answers: { confirmed: false } },
+        },
+        {
+          id: withoutSchema.id,
+          ok: false,
+          code: 'invalid',
+          reason: { code: 'ANSWERS_NOT_ACCEPTED' },
+        },
+      ],
+    });
+  });
 
   it('mounts POST /batch/decide always (it is decide fan-out, not create) and reports the envelope', async () => {
     // #given — seed over HTTP with create enabled, then batch on a handler

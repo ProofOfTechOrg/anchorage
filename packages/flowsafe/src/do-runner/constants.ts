@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+export const APPROVAL_ANSWERS_RESUME_KEY = 'flowsafe.approvalAnswers';
+export const SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY = 'flowsafe.answersSchema';
+
 export type {
   SuspensionTimeoutEnvelope,
   SuspensionTimeoutResumeData,
@@ -13,3 +16,7 @@ export {
   SUSPENSION_TIMEOUT_RESUME_KEY,
   SUSPENSION_TIMER_PAYLOAD_KEY,
 } from './suspension-deadline.js';
+export {
+  SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY,
+  SUSPENSION_QUESTION_PAYLOAD_KEY,
+} from './suspension-kinds.js';

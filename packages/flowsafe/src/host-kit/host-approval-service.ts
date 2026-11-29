@@ -66,20 +66,30 @@ const approvalFactories = new WeakMap<
 export function approvalStoreFactoryFor(
   db: ApprovalDatabase,
   storageTablePrefix?: string,
+  humanNotifications = false,
 ): D1ApprovalStoreFactory {
   const prefix =
     validateTablePrefix(storageTablePrefix, 'storageTablePrefix') ?? '';
+  const key = `${prefix}:${humanNotifications}`;
   let factories = approvalFactories.get(db);
   if (!factories) {
     factories = new Map();
     approvalFactories.set(db, factories);
   }
-  let factory = factories.get(prefix);
+  let factory = factories.get(key);
   if (!factory) {
-    factory = new D1ApprovalStoreFactory(db, {
-      workflowSnapshotTable: `${prefix}mastra_workflow_snapshot`,
-    });
-    factories.set(prefix, factory);
+    const batch = db.batch;
+    factory = new D1ApprovalStoreFactory(
+      {
+        prepare: db.prepare.bind(db),
+        batch: typeof batch === 'function' ? batch.bind(db) : undefined,
+      },
+      {
+        workflowSnapshotTable: `${prefix}mastra_workflow_snapshot`,
+        humanNotifications,
+      },
+    );
+    factories.set(key, factory);
   }
   return factory;
 }

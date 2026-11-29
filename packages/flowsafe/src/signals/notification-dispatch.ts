@@ -20,6 +20,10 @@ import {
 import { objectAnswerError } from '../host-kit/do-response.js';
 import type { ThreadTopology } from '../host-kit/index.js';
 import {
+  DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS,
+  notificationRetryDelayMs,
+} from '../notification-retry.js';
+import {
   nonnegativeSafeInteger,
   positiveSafeInteger,
 } from '../numeric-config.js';
@@ -40,7 +44,7 @@ export type {
 /** Maximum route-valid ids in one trusted thread-DO dispatch request. */
 export const MAX_NOTIFICATION_DISPATCH_IDS = 100;
 
-export const DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS = 10;
+export { DEFAULT_MAX_NOTIFICATION_DELIVERY_ATTEMPTS } from '../notification-retry.js';
 
 export interface NotificationDispatchTickOptions {
   storage: NotificationDeliveryStorage;
@@ -435,9 +439,6 @@ function observationsMatch(
   );
 }
 
-const NOTIFICATION_RETRY_BASE_MS = 1_000;
-const NOTIFICATION_RETRY_MAX_MS = 5 * 60_000;
-
 /**
  * Record one delivery failure and move every currently-due cursor forward.
  * Without the cursor move, one permanently blocked row can monopolize a
@@ -493,10 +494,7 @@ export async function recordNotificationDeliveryFailure(
       if (attempts >= maxDeliveryAttempts) {
         failure = { type: 'discard', ...receipt };
       } else {
-        const delay = Math.min(
-          NOTIFICATION_RETRY_MAX_MS,
-          NOTIFICATION_RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 8),
-        );
+        const delay = notificationRetryDelayMs(attempts);
         const retryAt = new Date(attemptTime + delay).toISOString();
         failure = {
           type: 'retry',

@@ -76,6 +76,42 @@ A retry with an idempotency key uses the original run’s recorded requester whe
 
 Enable the resolver in a separate deploy after the upgrade reaches every Worker and run object. Older code can file approvals without `onBehalfOf`, which stays absent for the life of the record.
 
+## Collect answers with a decision
+
+To ask a reviewer for typed input, set `flowsafe.answersSchema` in the step's suspend payload. Import `SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY` from `@proofoftech/flowsafe/do-runner/constants` to set the key. Keep the descriptor and its enclosing payload workflow-authored. Spreading untrusted data into a suspend payload can let it set reserved fields such as this key or the timer key.
+
+```typescript
+await suspend({
+  [SUSPENSION_ANSWERS_SCHEMA_PAYLOAD_KEY]: {
+    version: 1,
+    fields: [
+      { kind: 'text', id: 'note', label: 'Review note', required: true },
+    ],
+  },
+});
+```
+
+The bridge validates the descriptor before creating the approval. If validation fails, it files a standard approval and emits an `approval.create` error with reason `invalid answers schema`. A host creating approvals in process can set `CreateApprovalInput.answersSchema` directly. The HTTP create route refuses that field.
+
+`AnswerSchema` is a versioned form descriptor with these field kinds. Give each field a unique `id`, a `label`, and a boolean `required` flag.
+
+| Kind | Descriptor options | Answer |
+| --- | --- | --- |
+| `choice` | Nonempty `options` with an `id` and `label` per option, plus a boolean `multiple`. Option IDs must be unique within the field. For multiple choice, `minSelected` and `maxSelected` bound the number of selections. | One option ID, or an array of distinct IDs when `multiple` is true |
+| `text` | Optional `minLength` and `maxLength`. | String |
+| `number` | Optional `min`, `max`, and boolean `integer`. The range for a required integer must include an integer. | Finite number |
+| `boolean` | Common field keys. | Boolean |
+
+Version 1 accepts up to 32 fields and 64 options per choice field. Both the descriptor and the submitted answers have a 16,384-byte limit when serialized as UTF-8 JSON. Text has a 4,000-character limit, counted in Unicode code points. Use `answerSchemaToJsonSchema(schema)` from `@proofoftech/flowsafe/approval-api` to render the stored descriptor to JSON Schema for your form.
+
+Send `answers` as an object keyed by field ID with either an approve or reject decision. A missing required answer, an unknown field, or an invalid value returns HTTP 400 with `reason.code` set to `ANSWERS_INVALID`. The response reports invalid or missing schema fields in `reason.fieldIds` and counts any unknown fields in `reason.unknownFieldCount`. Supplying answers for an approval without a schema returns HTTP 400 with `ANSWERS_NOT_ACCEPTED`. Either refusal leaves the decision open.
+
+Flowsafe stores the validated values in the same database update as the decision. Include `flowsafe.approvalAnswers` in the step’s resume schema and read the values from `resumeData['flowsafe.approvalAnswers']`. The default approval resume sets this key when the reviewer supplies answers, and the public raw resume route refuses it. Treat `resumeData.answers` as caller input. Approval decision audit events include the submitted field IDs.
+
+## Collect an answer without an approval
+
+Use a [question suspension](do-runner-design.md#question-suspensions) when a workflow needs an answer independent of a connector decision. Questions reuse the form schema and store their own records. Answering a question grants no connector permission. The approval bridge skips question suspensions, and deciding an approval does not submit a question answer.
+
 ## Derive grants from stored decisions
 
 `approvalGrantProvider(deploymentStore)` reads approved records on every start or resume. A step-bound grant is available only when these values match the leg being resumed:
@@ -164,6 +200,20 @@ When constructing `ApprovalService` or `buildHostApprovalService` directly, supp
 
 `ApprovalStreamSink` carries mutation events to the live hub. It is also contained and must not be treated as the source of record truth.
 
+### Durable delivery
+
+Configure `humanNotifications.deliver` and `maintenance.humanNotificationIntervalMs` to deliver human notifications from the [maintenance Durable Object](deployment-reference.md#alarm-driven-maintenance). Flowsafe commits an intent in the same D1 batch as each new approval or SLA escalation. Creation uses the key `approval:<id>:created`. Each escalation uses `approval:<id>:escalated:<count>`, where the approval's counter advances in the same batch. You can use `notify` alongside durable delivery.
+
+Flowsafe re-reads the approval before delivery. Creation intents apply while the approval is open. Escalation intents apply while its status is `escalated`. Flowsafe retires obsolete intents without calling the delivery function.
+
+Your delivery function receives the intent, a record, and an `AbortSignal`. For approvals, the record contains `id`, `workflowId`, `runId`, `title`, `summary`, `payload`, `priority`, and `slaDeadlineAt`. A question creation intent delivers a `QuestionRecord`, which may already be answered or expired by delivery time. Check for `questionId` on the record to distinguish the two shapes. Project or redact workflow-provided fields before sending them to a lower-trust channel.
+
+To enqueue question notifications, pass the same `humanNotifications` configuration to `createFlowsafeRunnerLifecycle()`. If you supply your own lifecycle hooks, set their `humanNotifications` flag when the deployment runs a human notification drain.
+
+Return `delivered` after the transport accepts the notification or `retry` to defer it. Flowsafe aborts the signal after 10s or when the tick budget expires, whichever comes first. Each delivery claim counts toward the ten-attempt limit, including claims that expire after a crash. Delivery uses at-least-once semantics, so deduplicate retries by `intent.id`.
+
+Approval reads include `deliveryState` when an intent is retained and durable notifications are enabled. The state comes from the latest retained escalation intent, or the creation intent if no escalation intent remains. It is `pending` while delivery is outstanding, `delivered` after acknowledgement or retirement, or `failed` when attempts are exhausted.
+
 ## Dashboard and live updates
 
 `@proofoftech/flowsafe/approval-ui` provides:
@@ -202,6 +252,7 @@ Do not call public `prepare()` for durable-agent recovery. It is an initial-exec
 ## Retention and audit
 
 - `purgeExpiredApprovals()` deletes only `approved` and `rejected` records past the configured age.
+- Approval retention removes delivered and failed notification intents past that age. It also removes intents whose approval record is gone.
 - Deployment decommissioning deletes the bound D1 database after credentials and traffic have been revoked.
 - Approval audit events use the same structural sink as Breakwater. Decision and connector-approval events identify `tool-call`, `suspension`, or `run` scope without recording connector inputs.
 - The full `ApprovalRecord` may contain reviewer context. Treat notification and stream sinks as organization-confidential channels.
