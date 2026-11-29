@@ -84,12 +84,17 @@ Retries of the same durable tool call reuse `toolCallId` and remain authorized. 
 
 ## Enforce separation of duties
 
-`ApprovalService` denies self-decision by default. The current decider cannot:
+`ApprovalService` enforces separation of duties by default. Use a different reviewer when a gate involves any of these people.
 
-- decide a record they requested;
-- decide a later gate when they approved an earlier gate that led to it.
+- The human requester recorded in `requestedBy`
+- The human named in `onBehalfOf`, when trusted filing code supplies that principal ID
+- A reviewer who approved or rejected an earlier gate of the same run at or before the new gate's creation time
 
-The second check pages the complete approved history for the run, so an older gate cannot disappear behind a bounded list. It counts each approval the decider gave before the gate was filed, including one whose resume answered `SUSPENSION_CHANGED` because the step had already left that suspension. That reviewer therefore cannot decide the approval filed for the step's current suspension either; another reviewer, or an exemption, decides it.
+Use the same principal ID in `onBehalfOf` that the host uses to authenticate the human as a reviewer. The field is immutable, and the HTTP create route rejects it.
+
+The cross-gate check pages through the run's retained approvals and rejections. Approval retention can purge decided records while a long-running run is still active, removing those decisions from the check. A retained decision still counts if its resume returned `SUSPENSION_CHANGED` or a timeout advanced the run. Reviewers can decide parallel gates filed before either decision.
+
+The check skips rejections marked as superseded. Older rejected records without that marker count when the stored decider ID matches.
 
 Set `APPROVAL_ALLOW_SELF_DECISION` only when your operating model has no independent reviewer. Prefer a role list such as `admin` over `true`. Every permitted self-decision is marked in audit detail.
 
