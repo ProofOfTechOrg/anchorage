@@ -213,6 +213,7 @@ writeFileSync(new URL('./install-script-ran', import.meta.url), 'unexpected');
         overrides: {
           '@mastra/cloudflare-d1': 'file:./fake-cloudflare-d1',
           jose: `file:${realpathSync(join(root, 'node_modules', 'jose'))}`,
+          zod: `file:${realpathSync(join(root, 'node_modules', 'zod'))}`,
         },
       },
     }),

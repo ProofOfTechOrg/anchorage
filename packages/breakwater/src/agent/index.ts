@@ -12,7 +12,17 @@ import type {
   MastraDBMessage,
   MessageListInput,
 } from '@mastra/core/agent/message-list';
-import type { MastraMemory } from '@mastra/core/memory';
+import { Classifier } from '@mastra/core/classifier';
+import { MastraScorer } from '@mastra/core/evals';
+import {
+  defaultGateways,
+  findGatewayForModel,
+  MastraGateway,
+  type MastraModelGatewayInterface,
+  ModelRouterLanguageModel,
+  ModelsDevGateway,
+} from '@mastra/core/llm';
+import { MastraMemory } from '@mastra/core/memory';
 import type {
   ComputeStateSignalArgs,
   ErrorProcessorOrWorkflow,
@@ -30,10 +40,20 @@ import {
   RequestContext,
 } from '@mastra/core/request-context';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
+import {
+  getEntryWorkflow,
+  type StepFlowEntry,
+  Workflow,
+} from '@mastra/core/workflows';
+import { z } from 'zod';
 
-import { type AuditLogger, agentAuditDetail } from '../audit/index.js';
+import { AuditLogger, agentAuditDetail } from '../audit/index.js';
 import { assertKnownFields, readFrozenList } from '../host-input.js';
 import { type Refusal, stopWithoutCallMessages } from '../input-refusal.js';
+import {
+  type PolicyBundle,
+  policyBundleMetadata,
+} from '../policy-bundle-binding.js';
 import { PolicyEngine, type PolicyEvaluator } from '../policy-engine/index.js';
 import {
   inputAssetUrls,
@@ -52,22 +72,36 @@ import {
 } from '../rbac/authorize.js';
 import {
   ACTOR_CONTEXT_KEY,
+  type Actor,
   actorFromRequestContext,
   RBACMiddleware,
   type Role,
 } from '../rbac/index.js';
 import { assertPrincipalKinds, type PrincipalKind } from '../rbac/principal.js';
 import { readAllowedRoles } from '../rbac/roles.js';
+import type {
+  GuardedAgentCallOptions,
+  GuardedStructuredCallOptions,
+} from './call-options.js';
 import {
   CLIENT_TOOL_OUTPUT_PROCESSOR_ID,
   clientToolOutputProcessor,
   type InputAssetCheck,
 } from './client-tool-output.js';
+import {
+  type GuardedObjectOutput,
+  type GuardedObjectStream,
+  type GuardedStructuredOutputOptions,
+  generateGuardedObject,
+  readStructuredOutputBounds,
+  streamGuardedObject,
+} from './structured-output.js';
 
 export {
   assertAcceptedCallProviderOptions,
   providerOptionsCarryContent,
 } from '../policy-engine/provider-options.js';
+export type { GuardedAgentCallOptions } from './call-options.js';
 
 const CLIENT_TOOL_OUTCOME_RECORDER_PROCESSOR_ID =
   'breakwater-client-tool-outcome-recorder';
@@ -97,15 +131,16 @@ const INPUT_ASSET_ORIGIN_DENIED = 'input asset URL origin is not allowed';
 /** The reason a call stops when an input processor fails. */
 const INPUT_PROCESSOR_FAILED = 'input processor failed';
 
-// Exhaustive over GuardedAgentCallOptions: a member the interface gains is a
-// missing property here, one it drops an excess property.
-const GUARDED_CALL_OPTION_KEY_SET: Record<keyof GuardedAgentCallOptions, true> =
-  {
-    requestContext: true,
-    runId: true,
-    memory: true,
-    abortSignal: true,
-  };
+const GUARDED_CALL_OPTION_KEY_SET: Record<
+  keyof GuardedStructuredCallOptions,
+  true
+> = {
+  requestContext: true,
+  runId: true,
+  memory: true,
+  abortSignal: true,
+  structuredOutput: true,
+};
 
 const GUARDED_CALL_OPTION_KEYS = new Set(
   Object.keys(GUARDED_CALL_OPTION_KEY_SET),
@@ -117,10 +152,9 @@ export const GUARDED_AGENT_HOST_PROTOCOL = Symbol.for(
 );
 
 /** Runtime metadata consumed by hosts that cannot call the narrow handle. */
-export interface GuardedAgentHostProtocol {
-  readonly version: 1;
-  readonly supportsDurableStructuredOutput: false;
-}
+export type GuardedAgentHostProtocol =
+  | { readonly version: 1; readonly supportsDurableStructuredOutput: false }
+  | { readonly version: 2; readonly supportsDurableStructuredOutput: true };
 
 const UNSAFE_CONSTRUCTION_KEYS = new Set([
   'agent',
@@ -413,6 +447,21 @@ export type GuardedAgentConfig<
    * This is independent of connector egress allowlists.
    */
   allowedInputAssetOrigins?: readonly string[];
+  /**
+   * Provider IDs permitted at construction and guarded execution. With no
+   * host allowlist, an SDK model's provider ID is self-declared by its factory.
+   * Processor code that makes its own network calls without a Mastra model
+   * is outside this check.
+   */
+  allowedProviders?: readonly string[];
+  /**
+   * Endpoint hostnames permitted at construction and guarded execution.
+   * Entries may include a port. Requests require HTTPS, or WSS for WebSockets.
+   * Use routed model IDs or router configs with a URL. This check refuses SDK
+   * models because their endpoint cannot be verified. Processor code that
+   * makes its own network calls without a Mastra model is outside this check.
+   */
+  allowedModelHosts?: readonly string[];
   /** Mandatory input and output policies, evaluated in array order. */
   policies: readonly PolicyEvaluator[];
   /** Required failure-isolated audit logger for every mandatory gate. */
@@ -425,23 +474,64 @@ export type GuardedAgentConfig<
   applicationInputProcessors?: readonly GuardedInputProcessor[];
   /** Stream-and-result application output processors. */
   applicationOutputProcessors?: readonly GuardedOutputProcessor[];
+  /** Enable guarded structured generation with these construction-time bounds. */
+  structuredOutput?: GuardedStructuredOutputOptions;
 };
+
+/** The guarded-agent policy fields a policy bundle supplies instead of the agent's own config. */
+export type GuardedAgentPolicyOptions = Pick<
+  GuardedAgentConfig,
+  | 'allowedRoles'
+  | 'allowedPrincipalKinds'
+  | 'authorize'
+  | 'allowedInputAssetOrigins'
+  | 'allowedProviders'
+  | 'allowedModelHosts'
+  | 'policies'
+  | 'maxSteps'
+  | 'toolChoice'
+>;
+
+/** Resolve an actor from trusted context for a bundle-bound guarded agent. */
+export type PolicyBundleActorResolver = (
+  requestContext: RequestContext | undefined,
+) => Actor | undefined;
+
+/** Wiring for an agent whose policy is selected by its ID from a bundle. */
+export type BundledGuardedAgentConfig<
+  TAgentId extends string = string,
+  TTools extends ToolsInput = ToolsInput,
+  TRequestContext extends Record<string, unknown> | unknown = unknown,
+> = Omit<
+  GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+  keyof GuardedAgentPolicyOptions
+> & {
+  policyBundle: PolicyBundle;
+};
+
+const BUNDLED_AGENT_POLICY_KEYS = {
+  allowedRoles: true,
+  allowedPrincipalKinds: true,
+  authorize: true,
+  allowedInputAssetOrigins: true,
+  allowedProviders: true,
+  allowedModelHosts: true,
+  policies: true,
+  maxSteps: true,
+  toolChoice: true,
+} satisfies Record<keyof GuardedAgentPolicyOptions, true>;
 
 // Every GuardedAgentConfig key: Breakwater's own options, then the keys it
 // keeps from Mastra's AgentConfig. Mastra ignores a key its config does not
 // declare, so a misspelled one would drop what the host configured; a key
 // Mastra adds or removes fails to compile here.
 const GUARDED_AGENT_CONFIG_KEYS = {
-  allowedRoles: true,
-  allowedPrincipalKinds: true,
-  authorize: true,
-  allowedInputAssetOrigins: true,
-  policies: true,
+  ...BUNDLED_AGENT_POLICY_KEYS,
+  policyBundle: true,
   audit: true,
-  maxSteps: true,
-  toolChoice: true,
   applicationInputProcessors: true,
   applicationOutputProcessors: true,
+  structuredOutput: true,
   id: true,
   name: true,
   description: true,
@@ -466,26 +556,7 @@ const GUARDED_AGENT_CONFIG_KEYS = {
   requestContextSchema: true,
   notifications: true,
   transform: true,
-} satisfies Record<keyof GuardedAgentConfig, true>;
-
-/** The only call options accepted by a guarded agent handle. */
-export interface GuardedAgentCallOptions {
-  /** Trusted context containing the authenticated actor and host correlation. */
-  requestContext: RequestContext;
-  /** Optional host-minted run identifier. */
-  runId?: string;
-  /**
-   * Optional memory binding: the thread, as its id or an object holding only
-   * its id, and the resource that owns it. Memory configuration and thread
-   * fields such as metadata belong on the agent's `Memory`.
-   */
-  memory?: {
-    readonly thread: string | { readonly id: string };
-    readonly resource: string;
-  };
-  /** Optional caller cancellation signal. */
-  abortSignal?: AbortSignal;
-}
+} satisfies Record<keyof GuardedAgentConfig | 'policyBundle', true>;
 
 /**
  * Narrow in-process API for a guarded agent.
@@ -506,11 +577,33 @@ export interface GuardedAgentHandle {
   /** Host compatibility metadata; not an alternate execution surface. */
   readonly [GUARDED_AGENT_HOST_PROTOCOL]: GuardedAgentHostProtocol;
 
+  /** Generate a validated, policy-approved value using the supplied schema. */
+  generate<T>(
+    messages: MessageListInput,
+    options: Omit<GuardedAgentCallOptions, 'structuredOutput'> & {
+      structuredOutput: { readonly schema: z.ZodType<T> };
+    },
+  ): Promise<GuardedObjectOutput<T>>;
+
   /** Generate one unstructured result through all mandatory gates. */
+  // ReturnType reads the last overload.
   generate(
     messages: MessageListInput,
     options: GuardedAgentCallOptions,
   ): Promise<FullOutput<undefined>>;
+
+  /**
+   * Stream the final policy-approved value using the supplied schema.
+   * Cancelling `fullStream` stops event delivery while the model call continues
+   * and an approved result still triggers any requested memory save and the
+   * `allowed` audit event.
+   */
+  stream<T>(
+    messages: MessageListInput,
+    options: Omit<GuardedAgentCallOptions, 'structuredOutput'> & {
+      structuredOutput: { readonly schema: z.ZodType<T> };
+    },
+  ): Promise<GuardedObjectStream<T>>;
 
   /** Stream one unstructured result through all mandatory gates. */
   stream(
@@ -519,7 +612,15 @@ export interface GuardedAgentHandle {
   ): Promise<MastraModelOutput<undefined>>;
 }
 
-const guardedAgentHandles = new WeakSet<object>();
+const guardedAgentHandles = new WeakMap<
+  object,
+  { hasContentPolicies: boolean; hasExternalAuditSink: boolean }
+>();
+
+/** @internal Report the actual policy installation of a guarded agent. */
+export function guardedAgentPolicyCoverage(agent: object) {
+  return guardedAgentHandles.get(agent);
+}
 
 /** Return whether `value` was created by this package's guarded factory. */
 export function isGuardedAgentHandle(
@@ -549,6 +650,445 @@ function assertGuardedMemoryTitleDisabled(memory: MastraMemory): void {
       "createGuardedAgent: disable generateTitle on the guarded agent's Memory",
     );
   }
+}
+
+type ModelSlots = {
+  model: unknown;
+  agents?: unknown;
+  scorers?: unknown;
+  memory?: unknown;
+  workflows?: unknown;
+  applicationInputProcessors?: readonly GuardedInputProcessor[];
+  applicationOutputProcessors?: readonly GuardedOutputProcessor[];
+};
+
+const guardedModelSlots = new WeakMap<object, Omit<ModelSlots, 'model'>>();
+
+// These bundled SDK defaults apply when the models.dev entry has no URL.
+const modelRouterSdkUrls = new Map([
+  ['anthropic', 'https://api.anthropic.com'],
+  ['cerebras', 'https://api.cerebras.ai'],
+  ['deepinfra', 'https://api.deepinfra.com'],
+  ['gemini', 'https://generativelanguage.googleapis.com'],
+  ['google', 'https://generativelanguage.googleapis.com'],
+  ['openai', 'https://api.openai.com'],
+  ['perplexity', 'https://api.perplexity.ai'],
+  ['togetherai', 'https://api.together.xyz'],
+  ['vercel', 'https://ai-gateway.vercel.sh'],
+  ['xai', 'https://api.x.ai'],
+]);
+
+function modelAllowlistError(slot: string, reason: string): TypeError {
+  return new TypeError(`createGuardedAgent: ${slot} ${reason}`);
+}
+
+function modelEndpoint(
+  url: unknown,
+  protocol: 'https:' | 'wss:',
+): URL | undefined {
+  if (typeof url !== 'string') return undefined;
+  try {
+    const endpoint = new URL(url);
+    if (
+      endpoint.protocol === protocol &&
+      !endpoint.username &&
+      !endpoint.password
+    ) {
+      return endpoint;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function readModelAllowlist(
+  name: 'allowedProviders' | 'allowedModelHosts',
+  value: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  return readFrozenList(
+    `createGuardedAgent: ${name}`,
+    value,
+    (entry, index) => {
+      const slot = `${name}[${index}]`;
+      if (typeof entry !== 'string' || !/^[^\s*]+$/.test(entry)) {
+        throw modelAllowlistError(slot, 'must be a non-empty string');
+      }
+      if (name === 'allowedProviders') return entry;
+      const host = entry.toLowerCase();
+      const endpoint = modelEndpoint(`https://${entry}`, 'https:');
+      // URL omits the default port from its normalized host.
+      if (
+        !endpoint ||
+        (endpoint.host !== host && `${endpoint.hostname}:443` !== host)
+      ) {
+        throw modelAllowlistError(
+          slot,
+          'must be a hostname with an optional port',
+        );
+      }
+      return host;
+    },
+  );
+}
+
+function isModelSlotRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function modelSlotRecord(
+  value: unknown,
+  slot: string,
+): Record<string, unknown> {
+  if (!isModelSlotRecord(value)) {
+    throw modelAllowlistError(slot, 'cannot be determined statically');
+  }
+  return value;
+}
+
+function assertAllowedModels(
+  slots: ModelSlots,
+  providers: ReadonlySet<string> | undefined,
+  hosts: ReadonlySet<string> | undefined,
+  customGateways: readonly MastraModelGatewayInterface[],
+  prefix = '',
+  visitedAgents = new WeakSet<object>(),
+): void {
+  const visitedWorkflows = new WeakSet<object>();
+  const gateways = [...customGateways, ...defaultGateways];
+
+  function checkHost(
+    url: unknown,
+    slot: string,
+    protocol: 'https:' | 'wss:' = 'https:',
+  ): void {
+    if (!hosts) return;
+    const endpoint = modelEndpoint(url, protocol);
+    if (!endpoint) {
+      throw modelAllowlistError(slot, 'has no determinable model host');
+    }
+    if (
+      !hosts.has(endpoint.hostname) &&
+      !hosts.has(`${endpoint.hostname}:${endpoint.port || '443'}`)
+    ) {
+      throw modelAllowlistError(
+        slot,
+        'uses a model host outside allowedModelHosts',
+      );
+    }
+  }
+
+  function checkModel(value: unknown, slot: string): void {
+    let provider: string | undefined;
+    let url: unknown;
+    const model =
+      typeof value === 'string' ? undefined : modelSlotRecord(value, slot);
+    if (model && 'specificationVersion' in model) {
+      if (hosts) {
+        throw modelAllowlistError(slot, 'has no determinable model host');
+      }
+      provider =
+        typeof model.provider === 'string'
+          ? model.provider.split('.')[0]
+          : undefined;
+    } else {
+      const route =
+        typeof value === 'string'
+          ? value
+          : typeof model?.providerId === 'string' &&
+              typeof model.modelId === 'string'
+            ? `${model.providerId}/${model.modelId}`
+            : model?.id;
+      if (typeof route !== 'string') {
+        throw modelAllowlistError(slot, 'has no determinable model provider');
+      }
+      try {
+        provider = new ModelRouterLanguageModel(route, [...customGateways])
+          .provider;
+        url = model?.url;
+        if (hosts && url === undefined) {
+          const gateway = findGatewayForModel(route, gateways);
+          if (
+            gateway instanceof ModelsDevGateway &&
+            defaultGateways.includes(gateway)
+          ) {
+            url = gateway.buildUrl(route) ?? modelRouterSdkUrls.get(provider);
+          } else if (
+            gateway instanceof MastraGateway &&
+            defaultGateways.includes(gateway)
+          ) {
+            // The bundled gateway reads its base URL synchronously behind buildUrl.
+            const readBaseUrl = Reflect.get(gateway, 'getBaseUrl');
+            if (typeof readBaseUrl === 'function') {
+              url = Reflect.apply(readBaseUrl, gateway, []);
+            }
+          }
+        }
+      } catch {
+        throw modelAllowlistError(slot, 'has no determinable model route');
+      }
+    }
+    if (typeof provider !== 'string' || provider.length === 0) {
+      throw modelAllowlistError(slot, 'has no determinable model provider');
+    }
+    if (providers && !providers.has(provider)) {
+      throw modelAllowlistError(
+        slot,
+        'uses a provider outside allowedProviders',
+      );
+    }
+    checkHost(url, slot);
+  }
+
+  function checkTransport(value: unknown, slot: string): void {
+    if (!hosts || value === undefined) return;
+    const options = modelSlotRecord(value, slot);
+    for (const key of ['openai', 'azure']) {
+      const provider = options[key];
+      if (provider === undefined) continue;
+      const { websocket } = modelSlotRecord(provider, `${slot}.${key}`);
+      if (websocket === undefined) continue;
+      const path = `${slot}.${key}.websocket`;
+      const { url } = modelSlotRecord(websocket, path);
+      if (url !== undefined) checkHost(url, path, 'wss:');
+    }
+  }
+
+  function checkModelSelection(value: unknown, slot: string): void {
+    if (!Array.isArray(value)) {
+      checkModel(value, slot);
+      return;
+    }
+    readFrozenList(
+      slot,
+      value,
+      (entry, index) => {
+        const path = `${slot}[${index}]`;
+        const fallback = modelSlotRecord(entry, path);
+        checkModel(fallback.model, `${path}.model`);
+        checkTransport(fallback.providerOptions, `${path}.providerOptions`);
+      },
+      true,
+    );
+  }
+
+  function checkMemory(value: unknown, slot: string): void {
+    if (value === undefined) return;
+    if (!(value instanceof MastraMemory)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (value.embedder !== undefined) {
+      checkModel(value.embedder, `${slot}.embedder`);
+    }
+    const { generateTitle, observationalMemory } =
+      value.getMergedThreadConfig();
+    if (
+      typeof generateTitle === 'object' &&
+      generateTitle.model !== undefined
+    ) {
+      checkModel(generateTitle.model, `${slot}.generateTitle.model`);
+    }
+    if (!observationalMemory) return;
+    const config = observationalMemory === true ? {} : observationalMemory;
+    if (config.enabled === false) return;
+    const path = `${slot}.observationalMemory`;
+    checkModelSelection(
+      config.observation?.model ?? config.model,
+      `${path}.observation.model`,
+    );
+    checkModelSelection(
+      config.reflection?.model ?? config.model,
+      `${path}.reflection.model`,
+    );
+    checkTransport(
+      config.observation?.providerOptions,
+      `${path}.observation.providerOptions`,
+    );
+    checkTransport(
+      config.reflection?.providerOptions,
+      `${path}.reflection.providerOptions`,
+    );
+  }
+
+  function checkScorer(value: unknown, slot: string): void {
+    const { scorer } = modelSlotRecord(value, slot);
+    if (!(scorer instanceof MastraScorer)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    const judge = scorer.judge;
+    if (judge !== undefined) {
+      checkModel(judge.model, `${slot}.judge.model`);
+      checkMemory(judge.memory, `${slot}.judge.memory`);
+    }
+    if (!scorer.getSteps().some((step) => step.type === 'prompt')) return;
+    // The public step summaries omit judge overrides.
+    readFrozenList(
+      `${slot}.steps`,
+      Reflect.get(scorer, 'steps'),
+      (step, index) => {
+        const path = `${slot}.steps[${index}]`;
+        const { isPromptObject, definition } = modelSlotRecord(step, path);
+        if (isPromptObject === false) return;
+        const { judge: override } = modelSlotRecord(definition, path);
+        const stepJudge =
+          override === undefined
+            ? {}
+            : modelSlotRecord(override, `${path}.judge`);
+        if (stepJudge.model !== undefined || judge === undefined) {
+          checkModel(stepJudge.model, `${path}.judge.model`);
+        }
+      },
+    );
+  }
+
+  function checkRecord(
+    value: unknown,
+    slot: string,
+    check: (entry: unknown, path: string) => void,
+  ): void {
+    if (value === undefined) return;
+    for (const [key, entry] of Object.entries(modelSlotRecord(value, slot))) {
+      check(entry, `${slot}[${JSON.stringify(key)}]`);
+    }
+  }
+
+  function checkAgent(value: unknown, slot: string): void {
+    if (!(value instanceof Agent)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (visitedAgents.has(value)) return;
+    visitedAgents.add(value);
+    const nested = guardedModelSlots.get(value);
+    const { model } = value.__getOverridableFields();
+    assertAllowedModels(
+      { ...nested, model },
+      providers,
+      hosts,
+      Object.values(value.getMastraInstance()?.listGateways() ?? {}),
+      `${slot}.`,
+      visitedAgents,
+    );
+    if (!nested) {
+      // Core exposes no static reader for a raw agent's memory, scorers or workflows.
+      throw modelAllowlistError(
+        slot,
+        'has nested model slots that cannot be determined statically',
+      );
+    }
+  }
+
+  function checkProcessors(
+    processors: readonly (GuardedInputProcessor | GuardedOutputProcessor)[],
+    slot: string,
+  ): void {
+    for (const [index, processor] of processors.entries()) {
+      for (const key of Reflect.ownKeys(processor)) {
+        const path = `${slot}[${index}].${String(key)}`;
+        const descriptor = Object.getOwnPropertyDescriptor(processor, key);
+        if (!descriptor || !('value' in descriptor)) {
+          throw modelAllowlistError(path, 'cannot be read statically');
+        }
+        if (descriptor.value instanceof Agent) {
+          checkAgent(descriptor.value, path);
+        }
+      }
+    }
+  }
+
+  function checkWorkflowStep(entry: StepFlowEntry, slot: string): void {
+    switch (entry.type) {
+      case 'agent': {
+        const path = `${slot}[${JSON.stringify(entry.id)}]`;
+        checkAgent(entry.agent, `${path}.agent`);
+        break;
+      }
+      case 'classifier': {
+        const path = `${slot}[${JSON.stringify(entry.id)}].classifier`;
+        if (!(entry.classifier instanceof Classifier)) {
+          throw modelAllowlistError(path, 'cannot be determined statically');
+        }
+        checkModel(entry.classifier.model, `${path}.model`);
+        checkTransport(
+          entry.options?.providerOptions,
+          `${path}.providerOptions`,
+        );
+        break;
+      }
+      case 'step': {
+        const path = `${slot}[${JSON.stringify(entry.step.id)}]`;
+        const nested = getEntryWorkflow(entry);
+        if (nested) {
+          checkWorkflow(nested, path);
+        } else if ('component' in entry.step) {
+          if (entry.step.component === 'AGENT') {
+            throw modelAllowlistError(`${path}.agent`, 'cannot be read');
+          }
+          if (entry.step.component === 'PROCESSOR') {
+            // Core captures the processor inside the step's execute closure.
+            throw modelAllowlistError(`${path}.processor`, 'cannot be read');
+          }
+        }
+        break;
+      }
+      case 'parallel':
+      case 'conditional':
+        for (const step of entry.steps) checkWorkflowStep(step, slot);
+        break;
+      case 'loop':
+      case 'foreach':
+        checkWorkflowStep(entry.step, slot);
+        break;
+      case 'tool':
+      case 'mapping':
+      case 'sleep':
+      case 'sleepUntil':
+        break;
+      default:
+        throw modelAllowlistError(slot, 'contains an unreadable step');
+    }
+  }
+
+  function checkWorkflow(value: unknown, slot: string): void {
+    if (!(value instanceof Workflow)) {
+      throw modelAllowlistError(slot, 'cannot be determined statically');
+    }
+    if (visitedWorkflows.has(value)) return;
+    visitedWorkflows.add(value);
+    const graph = value.stepGraph;
+    if (!Array.isArray(graph)) {
+      throw modelAllowlistError(`${slot}.steps`, 'cannot be read');
+    }
+    for (const entry of graph) {
+      if (!entry) {
+        throw modelAllowlistError(
+          `${slot}.steps`,
+          'contains an unreadable step',
+        );
+      }
+      checkWorkflowStep(entry, `${slot}.steps`);
+    }
+    for (const [id, step] of Object.entries(value.steps)) {
+      checkRecord(
+        step.scorers,
+        `${slot}.steps[${JSON.stringify(id)}].scorers`,
+        checkScorer,
+      );
+    }
+  }
+
+  checkModelSelection(slots.model, `${prefix}model`);
+  checkRecord(slots.agents, `${prefix}agents`, checkAgent);
+  checkRecord(slots.scorers, `${prefix}scorers`, checkScorer);
+  checkMemory(slots.memory, `${prefix}memory`);
+  checkRecord(slots.workflows, `${prefix}workflows`, checkWorkflow);
+  checkProcessors(
+    slots.applicationInputProcessors ?? [],
+    `${prefix}applicationInputProcessors`,
+  );
+  checkProcessors(
+    slots.applicationOutputProcessors ?? [],
+    `${prefix}applicationOutputProcessors`,
+  );
 }
 
 function readAllowedInputAssetOrigins(value: unknown): readonly string[] {
@@ -999,7 +1539,10 @@ function guardInputProcessor(
   } as InputProcessor;
 }
 
-function guardedCallOptions(options: unknown): GuardedAgentCallOptions {
+function guardedCallOptions(
+  options: unknown,
+  allowStructuredOutput = false,
+): GuardedStructuredCallOptions {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError(
       'GuardedAgent: options must be a plain object with requestContext',
@@ -1010,7 +1553,11 @@ function guardedCallOptions(options: unknown): GuardedAgentCallOptions {
     throw new TypeError('GuardedAgent: options must be a plain object');
   }
   for (const key of Reflect.ownKeys(options)) {
-    if (typeof key !== 'string' || !GUARDED_CALL_OPTION_KEYS.has(key)) {
+    if (
+      typeof key !== 'string' ||
+      !GUARDED_CALL_OPTION_KEYS.has(key) ||
+      (key === 'structuredOutput' && !allowStructuredOutput)
+    ) {
       throw new TypeError(
         `GuardedAgent: call option '${String(key)}' is not allowed`,
       );
@@ -1022,7 +1569,7 @@ function guardedCallOptions(options: unknown): GuardedAgentCallOptions {
       );
     }
   }
-  const candidate = options as Partial<GuardedAgentCallOptions>;
+  const candidate = options as Partial<GuardedStructuredCallOptions>;
   if (!(candidate.requestContext instanceof RequestContext)) {
     throw new TypeError(
       'GuardedAgent: requestContext is required and must be a RequestContext',
@@ -1035,6 +1582,11 @@ function guardedCallOptions(options: unknown): GuardedAgentCallOptions {
     candidate.memory !== undefined
       ? guardedMemoryOption(candidate.memory as unknown)
       : undefined;
+  const structuredOutput =
+    Object.hasOwn(options, 'structuredOutput') &&
+    candidate.structuredOutput !== undefined
+      ? guardedStructuredOutputOption(candidate.structuredOutput)
+      : undefined;
   return Object.freeze({
     requestContext: candidate.requestContext,
     ...(candidate.runId !== undefined ? { runId: candidate.runId } : {}),
@@ -1042,11 +1594,13 @@ function guardedCallOptions(options: unknown): GuardedAgentCallOptions {
     ...(candidate.abortSignal !== undefined
       ? { abortSignal: candidate.abortSignal }
       : {}),
+    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
   });
 }
 
 const MEMORY_OPTION_KEYS: ReadonlySet<string> = new Set(['thread', 'resource']);
 const MEMORY_THREAD_KEYS: ReadonlySet<string> = new Set(['id']);
+const STRUCTURED_OUTPUT_OPTION_KEYS: ReadonlySet<string> = new Set(['schema']);
 
 // The own data fields of a plain object, or a TypeError naming what is
 // refused.
@@ -1077,6 +1631,25 @@ function readDataFields(
     }
   }
   return fields;
+}
+
+function guardedStructuredOutputOption(
+  value: unknown,
+): NonNullable<GuardedStructuredCallOptions['structuredOutput']> {
+  const fields = readDataFields(
+    'structuredOutput',
+    value,
+    STRUCTURED_OUTPUT_OPTION_KEYS,
+  );
+  if (
+    !Object.hasOwn(fields, 'schema') ||
+    !(fields.schema instanceof z.ZodType)
+  ) {
+    throw new TypeError(
+      'GuardedAgent: structuredOutput.schema must be a Zod 4 schema',
+    );
+  }
+  return Object.freeze({ schema: fields.schema });
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -1153,6 +1726,75 @@ function directAuthorizationError(reason: string): never {
 
 const ACTOR_AUTHORIZATION_CONTEXT_KEY = Symbol('breakwater.actorAuthorization');
 
+/** @internal Apply the guarded agent's construction validators to bundle policy. */
+export function snapshotGuardedAgentPolicy(options: GuardedAgentPolicyOptions) {
+  if (!Number.isSafeInteger(options.maxSteps) || options.maxSteps < 1) {
+    throw new TypeError(
+      'createGuardedAgent: maxSteps must be a positive safe integer',
+    );
+  }
+  return Object.freeze({
+    policies: readFrozenList(
+      'createGuardedAgent: policies',
+      options.policies,
+      (entry) => entry as PolicyEvaluator,
+    ),
+    allowedRoles: readAllowedRoles('createGuardedAgent', options.allowedRoles),
+    allowedPrincipalKinds: assertPrincipalKinds(
+      options.allowedPrincipalKinds,
+      'createGuardedAgent',
+    ),
+    authorize: options.authorize,
+    allowedInputAssetOrigins: readAllowedInputAssetOrigins(
+      options.allowedInputAssetOrigins,
+    ),
+    allowedProviders: readModelAllowlist(
+      'allowedProviders',
+      options.allowedProviders,
+    ),
+    allowedModelHosts: readModelAllowlist(
+      'allowedModelHosts',
+      options.allowedModelHosts,
+    ),
+    maxSteps: options.maxSteps,
+    toolChoice: assertToolChoice(options.toolChoice),
+  });
+}
+
+/** @internal Apply the content validators shared by construction and compilation. */
+export function guardedAgentPolicyEngine(
+  id: string,
+  policies: readonly PolicyEvaluator[],
+  audit: AuditLogger,
+): PolicyEngine {
+  return new PolicyEngine({
+    policies,
+    audit,
+    holdBack: true,
+    resource: `agent:${id}`,
+  });
+}
+
+type BundledAgentPolicy = ReturnType<typeof snapshotGuardedAgentPolicy> & {
+  readonly resolveActor?: PolicyBundleActorResolver;
+};
+
+const bundledAgentPolicies = new WeakMap<
+  PolicyBundle,
+  ReadonlyMap<string, BundledAgentPolicy>
+>();
+
+/** @internal Register the agent policies of a newly compiled bundle. */
+export function registerBundledAgentPolicies(
+  bundle: PolicyBundle,
+  agents: ReadonlyMap<string, BundledAgentPolicy>,
+): void {
+  if (bundledAgentPolicies.has(bundle)) {
+    throw new TypeError('A bundle already has registered agent policies');
+  }
+  bundledAgentPolicies.set(bundle, new Map(agents));
+}
+
 class GuardedAgent<
   TAgentId extends string,
   TTools extends ToolsInput,
@@ -1163,11 +1805,16 @@ class GuardedAgent<
   readonly maxSteps: number;
   readonly [GUARDED_AGENT_HOST_PROTOCOL]: GuardedAgentHostProtocol;
   readonly #audit: AuditLogger;
+  readonly #policy: PolicyEngine;
+  readonly #structuredOutput?: ReturnType<typeof readStructuredOutputBounds>;
   readonly #guardedInput: readonly InputProcessor[];
   readonly #guardedOutput: readonly OutputProcessorOrWorkflow[];
-  readonly #rbac: RBACMiddleware;
+  readonly #rbac: Pick<RBACMiddleware, 'id' | 'processInput'>;
   readonly #authorize?: ActorAuthorizationEvaluator;
+  readonly #resolveActor?: PolicyBundleActorResolver;
   readonly #toolChoice: GuardedToolChoice;
+  readonly #allowedProviders?: ReadonlySet<string>;
+  readonly #allowedModelHosts?: ReadonlySet<string>;
   readonly #memoryError: InputProcessor;
   readonly #clientToolOutcomeRecorder: InputProcessor;
   readonly #memoryResolutions = new WeakMap<
@@ -1198,7 +1845,11 @@ class GuardedAgent<
     });
   }
 
-  constructor(options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>) {
+  constructor(
+    options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+    bundle?: PolicyBundle,
+    resolveActor?: PolicyBundleActorResolver,
+  ) {
     if (typeof baseResolveInputProcessors !== 'function') {
       throw new TypeError(
         'GuardedAgent: incompatible @mastra/core; Agent.resolveInputProcessors is unavailable',
@@ -1210,19 +1861,24 @@ class GuardedAgent<
       options,
       GUARDED_AGENT_CONFIG_KEYS,
     );
-    if (!options.audit || typeof options.audit.record !== 'function') {
+    const auditLogger = options.audit;
+    if (!auditLogger || typeof auditLogger.record !== 'function') {
       throw new TypeError('createGuardedAgent: audit must be an AuditLogger');
     }
-    if (!Number.isSafeInteger(options.maxSteps) || options.maxSteps < 1) {
-      throw new TypeError(
-        'createGuardedAgent: maxSteps must be a positive safe integer',
-      );
-    }
-    const policies = readFrozenList(
-      'createGuardedAgent: policies',
-      options.policies,
-      (entry) => entry as PolicyEvaluator,
-    );
+    const audit = bundle
+      ? AuditLogger.forPolicyBundle(auditLogger, policyBundleMetadata(bundle))
+      : auditLogger;
+    const {
+      allowedRoles,
+      allowedPrincipalKinds,
+      allowedInputAssetOrigins,
+      allowedProviders,
+      allowedModelHosts,
+      authorize,
+      policies,
+      maxSteps,
+      toolChoice,
+    } = snapshotGuardedAgentPolicy(options);
     const configuredMemory = options.memory;
     if (
       configuredMemory !== undefined &&
@@ -1230,27 +1886,15 @@ class GuardedAgent<
     ) {
       assertGuardedMemoryTitleDisabled(configuredMemory);
     }
-    const allowedRoles = readAllowedRoles(
-      'createGuardedAgent',
-      options.allowedRoles,
+    const configuredInputProcessors = validateApplicationProcessors(
+      'input',
+      options.applicationInputProcessors ?? [],
     );
-    const allowedPrincipalKinds = assertPrincipalKinds(
-      options.allowedPrincipalKinds,
-      'createGuardedAgent',
-    );
-    const allowedInputAssetOrigins = readAllowedInputAssetOrigins(
-      options.allowedInputAssetOrigins,
-    );
-    const maxSteps = options.maxSteps;
-    const toolChoice = assertToolChoice(options.toolChoice);
     // Wrapped before any hand-off to Mastra: its standard loop runs the
     // per-call processors, not listInputProcessors.
     const applicationInputProcessors = Object.freeze(
-      validateApplicationProcessors(
-        'input',
-        options.applicationInputProcessors ?? [],
-      ).map((processor) =>
-        guardInputProcessor(processor, `agent:${options.id}`, options.audit),
+      configuredInputProcessors.map((processor) =>
+        guardInputProcessor(processor, `agent:${options.id}`, audit),
       ),
     );
     if (
@@ -1265,28 +1909,60 @@ class GuardedAgent<
       'output',
       options.applicationOutputProcessors ?? [],
     );
+    const structuredOutput =
+      options.structuredOutput === undefined
+        ? undefined
+        : readStructuredOutputBounds(options.structuredOutput);
+    if (structuredOutput) {
+      if (applicationInputProcessors.length > 0) {
+        throw new TypeError(
+          'createGuardedAgent: structuredOutput cannot be used with applicationInputProcessors',
+        );
+      }
+      if (applicationOutputProcessors.length > 0) {
+        throw new TypeError(
+          'createGuardedAgent: structuredOutput cannot be used with applicationOutputProcessors',
+        );
+      }
+    }
     const {
       allowedRoles: _allowedRoles,
       allowedPrincipalKinds: _allowedPrincipalKinds,
-      authorize,
+      authorize: _authorize,
       allowedInputAssetOrigins: _allowedInputAssetOrigins,
+      allowedProviders: _allowedProviders,
+      allowedModelHosts: _allowedModelHosts,
       policies: _policies,
-      audit,
+      audit: _audit,
       maxSteps: _maxSteps,
       toolChoice: _toolChoice,
       applicationInputProcessors: _applicationInputProcessors,
       applicationOutputProcessors: _applicationOutputProcessors,
+      structuredOutput: _structuredOutput,
       ...agentConfig
     } = options;
-    const policy = new PolicyEngine({
-      policies,
-      audit,
-      holdBack: true,
-      resource: `agent:${options.id}`,
-    });
-    if (policy.objectOnlyPolicyNames.length > 0) {
+    const modelSlots = {
+      agents: agentConfig.agents,
+      scorers: agentConfig.scorers,
+      memory: agentConfig.memory,
+      workflows: agentConfig.workflows,
+      applicationInputProcessors: configuredInputProcessors,
+      applicationOutputProcessors,
+    };
+    const providers = allowedProviders && new Set(allowedProviders);
+    const hosts = allowedModelHosts && new Set(allowedModelHosts);
+    if (providers || hosts) {
+      assertAllowedModels(
+        { ...modelSlots, model: agentConfig.model },
+        providers,
+        hosts,
+        Object.values(agentConfig.mastra?.listGateways() ?? {}),
+      );
+    }
+    const policy = guardedAgentPolicyEngine(options.id, policies, audit);
+    if (!structuredOutput && policy.objectOnlyPolicyNames.length > 0) {
       throw new TypeError(
-        `createGuardedAgent: object-only polic${policy.objectOnlyPolicyNames.length === 1 ? 'y' : 'ies'} [${policy.objectOnlyPolicyNames.join(', ')}] cannot be enforced because guarded structured output is unavailable under the tested @mastra/core peer; include 'answer' in each affected policy's channels`,
+        `createGuardedAgent: object-only polic${policy.objectOnlyPolicyNames.length === 1 ? 'y' : 'ies'} [${policy.objectOnlyPolicyNames.join(', ')}] cannot be enforced without structuredOutput; enable the option or include 'answer' in each affected policy's channels`,
       );
     }
     const rbac = new RBACMiddleware({
@@ -1320,14 +1996,18 @@ class GuardedAgent<
         disableBackgroundTasks: true,
       },
     } as AgentConfig<TAgentId, TTools, undefined, TRequestContext, false>);
+    guardedModelSlots.set(this, modelSlots);
+    this.#allowedProviders = providers;
+    this.#allowedModelHosts = hosts;
     this.allowedRoles = allowedRoles;
     this.allowedPrincipalKinds = allowedPrincipalKinds;
     this.maxSteps = maxSteps;
-    this[GUARDED_AGENT_HOST_PROTOCOL] = Object.freeze({
-      version: 1,
-      supportsDurableStructuredOutput: false,
-    });
+    this[GUARDED_AGENT_HOST_PROTOCOL] = structuredOutput
+      ? Object.freeze({ version: 2, supportsDurableStructuredOutput: true })
+      : Object.freeze({ version: 1, supportsDurableStructuredOutput: false });
     this.#audit = audit;
+    this.#policy = policy;
+    this.#structuredOutput = structuredOutput;
     this.#clientToolOutcomeRecorder = {
       id: CLIENT_TOOL_OUTCOME_RECORDER_PROCESSOR_ID,
       processInput: (args) => {
@@ -1357,8 +2037,31 @@ class GuardedAgent<
         ),
       assetCheck,
     );
-    this.#rbac = rbac;
+    this.#rbac = resolveActor
+      ? {
+          id: rbac.id,
+          processInput: (args) => {
+            const context = args.requestContext;
+            const actor = authorizeActor({
+              allowedRoles,
+              allowedPrincipalKinds,
+              audit,
+              resource: `agent:${options.id}`,
+              requestContext: context,
+              resolveActor: () => resolveActor(context),
+              authorize,
+              deny: (reason) =>
+                stopWithoutCallMessages(args.messageList, {}, () =>
+                  args.abort(reason),
+                ),
+            });
+            context?.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
+            return args.messages;
+          },
+        }
+      : rbac;
     this.#authorize = authorize;
+    this.#resolveActor = resolveActor;
     this.#toolChoice = toolChoice;
     this.#guardedInput = Object.freeze([
       ...applicationInputProcessors,
@@ -1384,6 +2087,52 @@ class GuardedAgent<
       processInputStep: failMemory,
     };
     this.disableBackgroundTasks();
+    guardedAgentHandles.set(
+      this,
+      Object.freeze({
+        hasExternalAuditSink:
+          auditLogger instanceof AuditLogger &&
+          AuditLogger.prototype.hasExternalSink.call(auditLogger),
+        hasContentPolicies: policies.length > 0,
+      }),
+    );
+  }
+
+  #assertAllowedModels(requestContext?: RequestContext): void {
+    if (!this.#allowedProviders && !this.#allowedModelHosts) return;
+    const slots = guardedModelSlots.get(this);
+    if (!slots) {
+      throw modelAllowlistError('model', 'has no readable slot configuration');
+    }
+    const inherited = requestContext?.getRaw(MASTRA_INHERITED_MEMORY_KEY);
+    const memory =
+      slots.memory ??
+      (isModelSlotRecord(inherited) && inherited.agentId === this.id
+        ? inherited.memory
+        : undefined);
+    assertAllowedModels(
+      { ...slots, model: this.model, memory },
+      this.#allowedProviders,
+      this.#allowedModelHosts,
+      Object.values(this.getMastraInstance()?.listGateways() ?? {}),
+    );
+  }
+
+  override __setMemory(
+    memory: Parameters<
+      Agent<TAgentId, TTools, undefined, TRequestContext, false>['__setMemory']
+    >[0],
+  ): void {
+    super.__setMemory(memory);
+    const slots = guardedModelSlots.get(this);
+    if (slots) slots.memory = memory;
+  }
+
+  override async __getModelAndModelList(options?: {
+    requestContext?: RequestContext;
+  }) {
+    this.#assertAllowedModels(options?.requestContext);
+    return super.__getModelAndModelList(options);
   }
 
   async #assertResolvedMemoryTitleDisabled(
@@ -1440,23 +2189,80 @@ class GuardedAgent<
   override async generate(
     messages: MessageListInput,
     rawOptions?: unknown,
-    // biome-ignore lint/suspicious/noExplicitAny: the protected subclass must remain override-compatible with every inherited structured-output overload; runtime validation rejects structured output and the factory narrows the public handle to undefined.
+    // biome-ignore lint/suspicious/noExplicitAny: the subclass must match Mastra's inherited overloads. The factory publishes the guarded call's result type.
   ): Promise<FullOutput<any>> {
-    const options = guardedCallOptions(rawOptions);
+    const bounds = this.#structuredOutput;
+    const options = guardedCallOptions(rawOptions, bounds !== undefined);
     assertNoGuardedSystemMessages(messages);
+    if (bounds && options.structuredOutput) {
+      const call = await this.#prepareStructuredCall(
+        messages,
+        options,
+        options.structuredOutput.schema,
+        bounds,
+      );
+      const result = await generateGuardedObject(call);
+      return result as unknown as FullOutput<unknown>;
+    }
     const execution = this.#executionOptions(options);
+    this.#assertUnstructuredCallAllowed();
     await this.#assertResolvedMemoryTitleDisabled(execution.requestContext);
     return super.generate(messages, execution);
+  }
+
+  async #resolveStructuredModel(requestContext: RequestContext) {
+    const context = { requestContext, mastra: this.getMastraInstance() };
+    let selection = this.model;
+    if (typeof selection === 'function') {
+      selection = await selection({
+        ...context,
+        requestContext: requestContext as RequestContext<TRequestContext>,
+      });
+    }
+    const model = await this.getModel({
+      requestContext,
+      modelConfig: selection,
+    });
+    if (!Array.isArray(selection)) return { model };
+
+    const entry = selection.find(({ enabled }) => enabled ?? true);
+    const { modelSettings, providerOptions, headers } = entry ?? {};
+    const [settings, options, requestHeaders] = await Promise.all([
+      typeof modelSettings === 'function'
+        ? modelSettings(context)
+        : modelSettings,
+      typeof providerOptions === 'function'
+        ? providerOptions(context)
+        : providerOptions,
+      typeof headers === 'function' ? headers(context) : headers,
+    ]);
+    return {
+      model,
+      modelSettings: settings,
+      providerOptions: options,
+      headers: requestHeaders,
+    };
   }
 
   override async stream(
     messages: MessageListInput,
     rawOptions?: unknown,
-    // biome-ignore lint/suspicious/noExplicitAny: the protected subclass must remain override-compatible with every inherited structured-output overload; runtime validation rejects structured output and the factory narrows the public handle to undefined.
+    // biome-ignore lint/suspicious/noExplicitAny: the subclass must match Mastra's inherited overloads. The factory publishes the guarded call's result type.
   ): Promise<MastraModelOutput<any>> {
-    const options = guardedCallOptions(rawOptions);
+    const bounds = this.#structuredOutput;
+    const options = guardedCallOptions(rawOptions, bounds !== undefined);
     assertNoGuardedSystemMessages(messages);
+    if (bounds && options.structuredOutput) {
+      const call = await this.#prepareStructuredCall(
+        messages,
+        options,
+        options.structuredOutput.schema,
+        bounds,
+      );
+      return streamGuardedObject(call) as unknown as MastraModelOutput<unknown>;
+    }
     const execution = this.#executionOptions(options);
+    this.#assertUnstructuredCallAllowed();
     await this.#assertResolvedMemoryTitleDisabled(execution.requestContext);
     return super.stream(messages, execution);
   }
@@ -1513,39 +2319,82 @@ class GuardedAgent<
     }
   }
 
-  #preauthorize(requestContext: RequestContext): symbol | undefined {
+  #assertUnstructuredCallAllowed(): void {
+    if (this.#policy.objectOnlyPolicyNames.length > 0) {
+      throw new TypeError(
+        'GuardedAgent: object-only policies require a structuredOutput call',
+      );
+    }
+  }
+
+  async #prepareStructuredCall(
+    messages: MessageListInput,
+    options: GuardedStructuredCallOptions,
+    schema: z.ZodType,
+    bounds: ReturnType<typeof readStructuredOutputBounds>,
+  ) {
+    const { actor, requestContext } = this.#preauthorize(
+      options.requestContext,
+    );
+    const validation = await this.requestContextSchema?.['~standard'].validate(
+      requestContext.all,
+    );
+    if (validation?.issues) {
+      throw new TypeError('GuardedAgent: request context validation failed');
+    }
+    const structuredOptions = { ...options, requestContext };
+    await this.requireAgentExecutionFGA(structuredOptions);
+    this.#assertAllowedModels(requestContext);
+    return {
+      messages,
+      options: structuredOptions,
+      schema,
+      bounds,
+      actor,
+      agent: this,
+      resolveModel: () => this.#resolveStructuredModel(requestContext),
+      policy: this.#policy,
+      audit: this.#audit,
+    };
+  }
+
+  #preauthorize(callerContext: RequestContext) {
+    const requestContext =
+      this.#authorize || this.#resolveActor
+        ? new RequestContext(callerContext.entries())
+        : callerContext;
+    const resolveActor = this.#resolveActor ?? actorFromRequestContext;
     const actor = authorizeActor({
       allowedRoles: this.allowedRoles,
       allowedPrincipalKinds: this.allowedPrincipalKinds,
       audit: this.#audit,
       resource: `agent:${this.id}`,
       requestContext,
-      resolveActor: () => actorFromRequestContext(requestContext),
+      resolveActor: () => resolveActor(requestContext),
       authorize: this.#authorize,
       deny: directAuthorizationError,
     });
-    if (this.#authorize === undefined) return undefined;
-    requestContext.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
-    // A private context property keeps the decision out of request-context schemas.
-    const decision = Symbol();
-    Object.defineProperty(requestContext, ACTOR_AUTHORIZATION_CONTEXT_KEY, {
-      value: decision,
-    });
-    return decision;
+    if (requestContext !== callerContext) {
+      requestContext.setRaw(ACTOR_CONTEXT_KEY, Object.freeze(actor));
+    }
+    return { actor, requestContext };
   }
 
   #executionOptions(
-    options: GuardedAgentCallOptions,
+    options: GuardedStructuredCallOptions,
   ): AgentExecutionOptionsBase<unknown> & {
     requestContext: RequestContext;
     structuredOutput?: never;
   } {
-    const requestContext = this.#authorize
-      ? new RequestContext(options.requestContext.entries())
-      : options.requestContext;
-    const decision = this.#preauthorize(requestContext);
+    const { requestContext } = this.#preauthorize(options.requestContext);
+    this.#assertAllowedModels(requestContext);
     const inputProcessors = [...this.#guardedInput];
-    if (decision !== undefined) {
+    if (requestContext !== options.requestContext) {
+      // A private context property keeps the decision out of request-context schemas.
+      const decision = Symbol();
+      Object.defineProperty(requestContext, ACTOR_AUTHORIZATION_CONTEXT_KEY, {
+        value: decision,
+      });
       inputProcessors.unshift({
         id: this.#rbac.id,
         processInput: (args) =>
@@ -1586,9 +2435,29 @@ export function createGuardedAgent<
   TTools extends ToolsInput = ToolsInput,
   TRequestContext extends Record<string, unknown> | unknown = unknown,
 >(
-  options: GuardedAgentConfig<TAgentId, TTools, TRequestContext>,
+  options:
+    | GuardedAgentConfig<TAgentId, TTools, TRequestContext>
+    | BundledGuardedAgentConfig<TAgentId, TTools, TRequestContext>,
 ): GuardedAgentHandle {
-  const agent = new GuardedAgent(options);
-  guardedAgentHandles.add(agent);
-  return agent;
+  if (!('policyBundle' in options)) {
+    return new GuardedAgent(options) as unknown as GuardedAgentHandle;
+  }
+  const { policyBundle: bundle, ...wiring } = options;
+  const policy = bundledAgentPolicies.get(bundle)?.get(options.id);
+  if (!policy) {
+    throw new TypeError(
+      `createGuardedAgent: no compiled bundle policy for '${options.id}'`,
+    );
+  }
+  for (const key of Object.keys(BUNDLED_AGENT_POLICY_KEYS)) {
+    if (Object.hasOwn(wiring, key)) {
+      throw new TypeError(`createGuardedAgent: '${key}' belongs in the bundle`);
+    }
+  }
+  const { resolveActor, ...configuration } = policy;
+  return new GuardedAgent(
+    { ...wiring, ...configuration },
+    bundle,
+    resolveActor,
+  ) as unknown as GuardedAgentHandle;
 }

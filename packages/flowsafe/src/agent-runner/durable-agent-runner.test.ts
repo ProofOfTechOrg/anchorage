@@ -2575,7 +2575,11 @@ describe('createFlowsafeDurableAgent', () => {
         [key]: value,
       } as never);
 
-      await expectRefusedBeforeCore(pending, core, `${key} is not supported`);
+      const reason =
+        key === 'structuredOutput'
+          ? 'createGuardedObjectWorkflow'
+          : `${key} is not supported`;
+      await expectRefusedBeforeCore(pending, core, reason);
     });
 
     it.each([

@@ -247,7 +247,8 @@ nested calls whose raw arguments still contain `_background`.
 | `idempotencyStore` | Replay records and atomic reservations | `permissions.idempotencyKey` is true. |
 | `idempotencyKeyMigration` | Acknowledge that legacy writers sharing the store are stopped and drained | A missing legacy record may execute under the v2 key format. |
 | `rateLimitStore` | Atomic fixed-window counters | `permissions.rateLimit` is present. |
-| `audit` | Structured decision sink | Optional but recommended for every production deployment. |
+| `rateLimitStoreFailure` | Whether to execute after a rate-limit increment failure | Defaults to `'deny'`. `'allow'` requires `sideEffect: 'read'` and `policies.audit`. |
+| `audit` | Structured decision logger | Required for `'allow'`. Recommended for production deployments. |
 | `fetch` | Base fetch wrapped by `runtime.fetch` | Optional. Inject vendor mocks in tests or a platform fetch in nonstandard runtimes. |
 | `requireEgressEnforcement` | Refuse a connector whose posture is not `enforced` | Optional. Pass it on a call whose connector must not rely on a boundary outside `runtime.fetch`. |
 
@@ -444,8 +445,8 @@ an unproven row in place: affected calls continue to fail closed. Without the
 acknowledgement, an absent legacy key cannot execute because an old writer
 could still create it after inspection.
 
-`createConnector()` validates `idempotencyKeyMigration` at construction. A
-connector built from caller-held `policies` reads the live property on each
+`createConnector()` validates `idempotencyKeyMigration` at construction for
+inline `policies`. With caller-held `policies`, it reads the live property on each
 execute that reaches the absent-legacy migration gate and on each validated,
 ambiguous `migrate()` attempt that reaches the acknowledgement gate. A replay,
 an `IDEMPOTENCY_CONFLICT` denial, or an `IDEMPOTENCY_LEGACY_AMBIGUOUS` denial
@@ -453,7 +454,8 @@ for an existing legacy key resolves before that execute read. Setting or
 withdrawing the acknowledgement after construction therefore affects the next
 eligible call. A connector built from `singleTenantConnectorPolicies()` reads
 the preset's frozen snapshot, so later changes to the preset inputs do not
-change its acknowledgement.
+change its acknowledgement. A connector built from `policyBundle` uses the
+acknowledgement validated when the bundle was compiled.
 
 For the shipped D1 store, inventory and migrate through the connector-bound
 helpers instead of constructing storage keys or writing ad hoc SQL:
@@ -493,14 +495,28 @@ a different fingerprint must be rejected by that gateway.
 `D1RateLimitStore` shares atomic counters across every isolate using the same
 database.
 
-Only actual execution consumes budget. Denials, dry runs, stored replays, and
-same-isolate in-flight joins do not increment it. A rate-store failure denies
-execution rather than allowing an unbudgeted call.
+The wrapper increments the counter for fresh execution attempts. Earlier
+policy denials, dry runs, stored replays, and same-isolate in-flight joins
+skip the increment. The increment that detects an exceeded limit still counts.
 
-Rate-limit counts must be safe integers from 1 through
-`Number.MAX_SAFE_INTEGER`. `D1RateLimitStore` batches the increment and expired
-window cleanup in one D1 transaction. A cleanup failure therefore rejects
-before quota commits, and a retry starts at the correct count.
+On a `RATE_LIMIT_EXCEEDED` denial, `details.retryAfterMs` gives the milliseconds
+from the increment's timestamp to the end of its epoch-aligned window.
+
+An increment fails if the store throws or returns a value other than a positive
+safe integer. The default `rateLimitStoreFailure: 'deny'` raises a retryable
+`ConnectorStoreError` with code `STORE_UNAVAILABLE`. With `'allow'`, any
+increment failure admits the call, including failures caused by callers
+loading the store with requests. Keep `'deny'` when the rate limit serves as a
+spend cap.
+
+The required audit logger records one `RATE_LIMIT_STORE_BYPASSED` event per
+bypass with the error class in `detail.errorClass`. An invalid count is
+reported as `InvalidRateLimitCountError`. If the audit sink shares the
+rate-limit store's database, the same outage can cause bypasses and lose their
+audit events.
+
+`D1RateLimitStore` batches the increment and expired-window cleanup in one D1
+transaction. If cleanup fails, the transaction rolls back the increment.
 
 A custom structural `RateLimitDatabase` adapter must provide D1-compatible
 transactional `batch()` behavior. Sequentially executing its statements without
@@ -510,10 +526,9 @@ The store's reach is the budget's reach. Under one Durable Object per run, an
 in-memory limit is effectively per run. Use D1 or another shared implementation
 for a tenant-wide or deployment-wide budget.
 
-Fixed windows are not hard rolling caps. A burst can use one window immediately
-before a boundary and another immediately after it. Implement
-`RateLimitStore` with another algorithm if you require token-bucket or GCRA
-semantics.
+Custom `RateLimitStore` implementations must use epoch-aligned fixed windows.
+A burst can use one window immediately before a boundary and another
+immediately after it.
 
 ## Route all HTTP through the guarded fetch
 
@@ -632,7 +647,7 @@ Use `ConnectorPolicyError.code` for machine handling and keep `policy`/`reason` 
 
 Read the [decision-code catalogue](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/connector-interface.md#connector-decision-codes) for coverage and retry semantics. `CONNECTOR_DECISIONS`, `isConnectorDecisionCode` and `connectorDecisionRetryable` are exported from the SDK and root entries. SDK audit records carry matching `decisionCode`, `policyKind` and `retryable` fields.
 
-Before execution, rate-limit and idempotency store failures throw `ConnectorStoreError` with `STORE_UNAVAILABLE`, the actual operation, and the original exception on native `cause`. Post-effect commit and best-effort release failures remain audited and suppressed; their codes are non-retryable. Evaluator failures use `ConnectorEvaluatorError`. The Agent CLI adapter preserves these classifications while omitting raw causes.
+Before execution, idempotency store failures throw `ConnectorStoreError` with `STORE_UNAVAILABLE`, the actual operation, and the original exception on native `cause`. The default [rate-limit store policy](#use-the-right-rate-limit-store) raises the same error for an increment failure. Post-effect commit and best-effort release failures remain audited and suppressed; their codes are non-retryable. Evaluator failures use `ConnectorEvaluatorError`. The Agent CLI adapter preserves these classifications while omitting raw causes.
 
 Standalone `egressFetch()` emits coded `EgressDeniedError` and redirect `EgressGuardError` values. A custom `denied()` mapper receives the code and owns the error it returns.
 
