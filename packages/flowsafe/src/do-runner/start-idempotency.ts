@@ -28,12 +28,14 @@ import {
 } from './execution-fence.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
+  ABANDONABLE_RESERVATION_SQL,
   admissionReservationFromRow,
   BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   captureReservation,
   decodeStartReservationAdmissionResult,
   isAbandonedReservation,
   isStartTargetKind,
+  LEGACY_RESERVATION_SQL,
   ReservationSchemaError,
   reservationFromRow,
   reservationResultRows,
@@ -53,7 +55,6 @@ import {
   type StartTargetKind,
   sameReservationIdentity,
   UNBOUND_RESERVATION_EXPIRY_MS,
-  UNBOUND_RESERVATION_SQL,
   validateStartReservationAdmissionSchema,
 } from './start-reservation-contract.js';
 import { validateTablePrefix } from './table-prefix.js';
@@ -386,8 +387,14 @@ export type StartIdempotencyWiring = StartIdempotencyStore | 'none';
 
 const BOUND_SETTLEMENT_PAGE_SIZE = 90;
 const BOUND_SETTLEMENT_MAX_PAGES = 4;
-const BOUND_SETTLEMENT_CANDIDATE_SQL = `state = 'started' AND start_token <> ''
-  AND start_workflow_id IS NOT NULL`;
+const SNAPSHOT_TABLE_SUFFIX = 'mastra_workflow_snapshot';
+const SNAPSHOT_NAMESPACE_LIMIT = 64;
+
+function orphanSettlementCandidates(prefixParameter: string): string {
+  return `state = 'started' AND (
+    (start_token <> '' AND start_workflow_id IS NOT NULL AND start_table_prefix IS ${prefixParameter})
+    OR (${LEGACY_RESERVATION_SQL} AND run_id <> ''))`;
+}
 
 /**
  * Position of the bound-reservation settlement pass: the `(updated_at, key)` of the
@@ -1068,7 +1075,7 @@ export class StartIdempotencyStore {
         now - olderThanMs,
         ...(safeKey === undefined ? [] : [safeKey]),
       ],
-      eligibility: `state IN ('reserved', 'started') AND ${UNBOUND_RESERVATION_SQL}
+      eligibility: `state IN ('reserved', 'started') AND ${ABANDONABLE_RESERVATION_SQL}
         ${safeKey === undefined ? '' : 'AND key = ?3'}`,
       audit: (row, observed) => ({
         type: 'start-reservation-abandoned',
@@ -1106,35 +1113,56 @@ export class StartIdempotencyStore {
     if ((await this.#schemaStage()) !== 3) return 0;
     const now = this.#reservationClock('settle-orphaned-bound');
     const cutoff = now - olderThanMs;
-    const snapshotTable = `${prefix}mastra_workflow_snapshot`;
-    const tableExists =
-      "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE";
+    const snapshotTable = `${prefix}${SNAPSHOT_TABLE_SUFFIX}`;
+    const snapshotTablesSql = `SELECT lower(name) AS name FROM sqlite_schema
+      WHERE type IN ('table', 'view') AND lower(name) GLOB '*${SNAPSHOT_TABLE_SUFFIX}'`;
     const { results: tables } = await this.#db
-      .prepare(tableExists)
-      .bind(snapshotTable)
-      .all();
+      .prepare(`${snapshotTablesSql} LIMIT ${SNAPSHOT_NAMESPACE_LIMIT + 1}`)
+      .all<{ name: string }>();
     if (!tables.length && !settleAbsentWorkflowRuns) return 0;
-    const matchingRun = `SELECT 1 FROM "${snapshotTable}" AS s
-      WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id`;
+    if (tables.length > SNAPSHOT_NAMESPACE_LIMIT)
+      throw new Error('reservation settlement namespace overflow');
+    const names = tables.map(({ name }) => {
+      validateTablePrefix(name.slice(0, -SNAPSHOT_TABLE_SUFFIX.length));
+      return name;
+    });
+    let statusParameter = 6;
     const terminal = RUN_TERMINAL_SNAPSHOT_SQL.replace(
       /\bsnapshot\b/g,
       's.snapshot',
+    )
+      .replace(/\s{2,}/g, ' ')
+      .replaceAll('?', () => `?${statusParameter++}`);
+    // Legacy rows have no namespace, so a live snapshot in any prefix vetoes settlement.
+    const legacyRuns = names.map(
+      (name) => `SELECT 1 FROM "${name}" AS s WHERE s.run_id = r.run_id`,
     );
-    const exists = `EXISTS (${matchingRun})`;
+    const boundRun = names.includes(snapshotTable)
+      ? `SELECT 1 FROM "${snapshotTable}" AS s
+        WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id`
+      : undefined;
+    const snapshotExists = (predicate = '') => {
+      const legacy = legacyRuns
+        .map((run) => `EXISTS (${run}${predicate})`)
+        .join(' OR ');
+      const bound = boundRun ? `EXISTS (${boundRun}${predicate})` : '0';
+      return `(CASE WHEN r.start_token IS NULL THEN (${legacy || '0'}) ELSE ${bound} END)`;
+    };
+    const exists = snapshotExists();
     const hasRunOrAbsenceProof = settleAbsentWorkflowRuns
       ? `(${exists} OR r.target_kind = 'workflow')`
       : exists;
-    const eligibleRun = tables.length
-      ? `${hasRunOrAbsenceProof} AND NOT EXISTS (${matchingRun}
-        AND CASE WHEN json_valid(s.snapshot) THEN (${terminal}) IS NOT TRUE ELSE 1 END)`
-      : `r.target_kind = 'workflow' AND NOT EXISTS (${tableExists})`;
+    const liveRun = snapshotExists(
+      ` AND CASE WHEN json_valid(s.snapshot) THEN (${terminal}) IS NOT TRUE ELSE 1 END`,
+    );
+    const eligibleRun = `${hasRunOrAbsenceProof} AND NOT ${liveRun}
+      AND NOT EXISTS (${snapshotTablesSql} EXCEPT SELECT value FROM json_each(?5))`;
 
     let settled = 0;
     for (let page = 0; page < BOUND_SETTLEMENT_MAX_PAGES; page += 1) {
       const result = await this.#db
         .prepare(`SELECT key, updated_at FROM ${START_IDEMPOTENCY_TABLE}
-          WHERE updated_at <= ?1 AND start_table_prefix IS ?2
-          AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
+          WHERE updated_at <= ?1 AND ${orphanSettlementCandidates('?2')}
           ${cursor ? 'AND (updated_at, key) > (?3, ?4)' : ''}
           ORDER BY updated_at, key LIMIT ${BOUND_SETTLEMENT_PAGE_SIZE}`)
         .bind(cutoff, prefix, ...(cursor ? [cursor.updatedAt, cursor.key] : []))
@@ -1159,14 +1187,12 @@ export class StartIdempotencyStore {
           cutoff,
           prefix,
           JSON.stringify(candidates.map(({ key }) => key)),
-          ...(tables.length ? RUN_TERMINAL_STATUSES : [snapshotTable]),
+          JSON.stringify(names),
+          ...(names.length ? RUN_TERMINAL_STATUSES : []),
         ],
         candidateKeysParameter: '?4',
-        eligibility: `start_table_prefix IS ?3 AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
-          AND ${eligibleRun}`,
-        runState: tables.length
-          ? `CASE WHEN ${exists} THEN 'terminal' ELSE 'absent' END`
-          : "'absent'",
+        eligibility: `${orphanSettlementCandidates('?3')} AND ${eligibleRun}`,
+        runState: `CASE WHEN ${exists} THEN 'terminal' ELSE 'absent' END`,
         audit: (row, observed) => ({
           type: 'start-reservation-orphan-settled',
           key: row.key,
@@ -1263,7 +1289,10 @@ export class StartIdempotencyStore {
         );
     }
     for (const raw of rows) {
-      const row = admissionReservationFromRow(raw, 3);
+      const row =
+        raw.run_id === ''
+          ? reservationFromRow(raw, 3)
+          : admissionReservationFromRow(raw, 3);
       const { previous_updated_at, run_state } = raw;
       if (
         typeof previous_updated_at !== 'number' ||

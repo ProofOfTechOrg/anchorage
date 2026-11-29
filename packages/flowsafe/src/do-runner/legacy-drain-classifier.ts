@@ -52,9 +52,11 @@ export function classifyLegacyDrainRow(input: {
     audit.key?.length !== 1 ||
     !detail ||
     typeof detail !== 'object' ||
-    Array.isArray(detail) ||
-    !isId(detail.run_id)
+    Array.isArray(detail)
   )
+    return blocking('Malformed inventory entry');
+  const runId = detail.run_id;
+  if (!isId(runId) && !(category === 'start-reservations' && runId === ''))
     return blocking('Malformed inventory entry');
 
   if (category === 'remote-steps') {
@@ -68,11 +70,17 @@ export function classifyLegacyDrainRow(input: {
         detail.settlement_outcome === 'terminal-not-success')
     )
       return expired('Remote step already settled');
+    const retainedWorkflowResult =
+      detail.status === 'result-retained' &&
+      !Object.hasOwn(detail, 'agent_id') &&
+      !Object.hasOwn(detail, 'thread_id');
     if (
-      (detail.status !== 'pending' && detail.status !== 'dispatched') ||
+      (detail.status !== 'pending' &&
+        detail.status !== 'dispatched' &&
+        !retainedWorkflowResult) ||
       Object.hasOwn(detail, 'settlement_outcome')
     )
-      return blocking('Remote step is not provably open without a result');
+      return blocking('Remote step detail does not prove an eligible status');
   } else if (detail.state !== 'started') {
     return blocking('Start reservation is not started');
   }
@@ -88,7 +96,7 @@ export function classifyLegacyDrainRow(input: {
     typeof liveRuns.runIds?.has !== 'function'
   )
     return blocking('Live runs are required from every prefix');
-  if (liveRuns.runIds.has(detail.run_id) !== false)
+  if (runId !== '' && liveRuns.runIds.has(runId) !== false)
     return blocking('Run is live');
 
   return expired(

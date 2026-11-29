@@ -69,10 +69,10 @@ import {
   REMOTE_STEP_TABLE,
 } from './remote-step-journal.js';
 import {
+  ABANDONABLE_RESERVATION_SQL,
   START_IDEMPOTENCY_TABLE,
   START_RESERVATION_STATES,
   UNBOUND_RESERVATION_EXPIRY_MS,
-  UNBOUND_RESERVATION_SQL,
 } from './start-reservation-contract.js';
 import { validateTablePrefix } from './table-prefix.js';
 
@@ -1019,14 +1019,14 @@ export class DeploymentInventory {
         ...base,
         detail: [...base.detail, 'created_at'],
         where: hasBinding
-          ? `${UNBOUND_RESERVATION_SQL} AND (state = 'terminal' OR updated_at <= ?)`
+          ? `${ABANDONABLE_RESERVATION_SQL} AND (state = 'terminal' OR updated_at <= ?)`
           : '0',
         binds: hasBinding ? [cutoff] : [],
       };
     return hasBinding
       ? {
           ...base,
-          where: `${base.where} AND NOT (${UNBOUND_RESERVATION_SQL} AND updated_at <= ?)`,
+          where: `${base.where} AND NOT (${ABANDONABLE_RESERVATION_SQL} AND updated_at <= ?)`,
           binds: [...base.binds, cutoff],
         }
       : base;

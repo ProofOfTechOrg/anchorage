@@ -166,6 +166,23 @@ async function fixture() {
     return claim.runId;
   }
 
+  function legacyReservation(key: string, runId: string, threadId?: string) {
+    sqlite
+      .prepare(`INSERT INTO ${START_IDEMPOTENCY_TABLE}
+        (key, owner_kind, owner_id, target_kind, target_id, run_id, thread_id,
+         state, created_at, updated_at)
+        VALUES (?, 'human', 'operator', ?, ?, ?, ?, 'started', ?, ?)`)
+      .run(
+        key,
+        threadId === undefined ? 'workflow' : 'agent',
+        threadId === undefined ? 'workflow' : 'agent',
+        runId,
+        threadId ?? null,
+        OLD - 1,
+        OLD,
+      );
+  }
+
   function legacyRows(
     category: LegacyCategory,
     journalVersion = 5,
@@ -240,6 +257,7 @@ async function fixture() {
     step,
     snapshot,
     reservation,
+    legacyReservation,
     legacyRows,
     legacyRow,
     inventory,
@@ -326,33 +344,34 @@ describe('classifyLegacyDrainRow', () => {
     ).toBe('blocking');
   });
 
-  it('blocks an expired step whose run is live', async () => {
-    const h = await fixture();
-    h.step('live-step');
-    h.snapshot('live-step', 'suspended');
-    const row = h.legacyRow(REMOTE_STEPS, 'live-step');
-    expect(
-      classifyLegacyDrainRow({
-        ...input(REMOTE_STEPS, row),
-        liveRuns: await h.readLiveRuns(),
-      }).classification,
-    ).toBe('blocking');
-  });
+  it.each(['pending', 'result-retained'] as const)(
+    'blocks an expired %s step whose run is live',
+    async (status) => {
+      const h = await fixture();
+      h.step('live-step', { status, consumed: status === 'result-retained' });
+      h.snapshot('live-step', 'suspended');
+      const row = h.legacyRow(REMOTE_STEPS, 'live-step');
+      expect(
+        classifyLegacyDrainRow({
+          ...input(REMOTE_STEPS, row),
+          liveRuns: await h.readLiveRuns(),
+        }).classification,
+      ).toBe('blocking');
+    },
+  );
 
-  it('blocks a late retained result and leaves it as work after expiry maintenance', async () => {
+  it('blocks a retained result whose detail identifies an agent step', async () => {
     const h = await fixture();
-    h.snapshot('late-result', 'failed');
     h.step('late-result', { status: 'result-retained', consumed: true });
     const row = h.legacyRow(REMOTE_STEPS, 'late-result');
     expect(
-      classifyLegacyDrainRow(input(REMOTE_STEPS, row)).classification,
+      classifyLegacyDrainRow(
+        input(REMOTE_STEPS, {
+          ...row,
+          detail: { ...row.detail, agent_id: 'agent', thread_id: 'thread' },
+        }),
+      ).classification,
     ).toBe('blocking');
-    await createRemoteStepExpirySweep({ journal: h.journal })();
-    expect(await h.inventory().read(REMOTE_STEPS)).toMatchObject({
-      entries: [
-        { key: ['late-result'], detail: { status: 'result-retained' } },
-      ],
-    });
   });
 
   it('blocks a settled-outcome step with an operation state', async () => {
@@ -419,18 +438,35 @@ describe('classifyLegacyDrainRow', () => {
     ).toBe('blocking');
   });
 
-  it('blocks a reservation bound to a live run in another prefix', async () => {
-    const h = await fixture();
-    const runId = await h.reservation('live-reservation', OTHER_PREFIX);
-    h.snapshot(runId, 'suspended', OTHER_PREFIX);
-    const row = h.legacyRow(START_RESERVATIONS, 'live-reservation');
-    expect(
-      classifyLegacyDrainRow({
-        ...input(START_RESERVATIONS, row),
-        liveRuns: await h.readLiveRuns(),
-      }).classification,
-    ).toBe('blocking');
-  });
+  it.each(['bound', 'legacy'] as const)(
+    'keeps a %s reservation for a live run in another prefix as work',
+    async (binding) => {
+      const h = await fixture();
+      const key = 'live-reservation';
+      const runId =
+        binding === 'bound'
+          ? await h.reservation(key, OTHER_PREFIX)
+          : 'legacy-live-run';
+      if (binding === 'legacy') h.legacyReservation(key, runId);
+      h.snapshot(runId, 'suspended', OTHER_PREFIX);
+      expect(
+        classifyLegacyDrainRow({
+          ...input(START_RESERVATIONS, h.legacyRow(START_RESERVATIONS, key)),
+          liveRuns: await h.readLiveRuns(),
+        }).classification,
+      ).toBe('blocking');
+      const store = new StartIdempotencyStore(h.db, { now: () => NOW });
+      await store.settleOrphanedBoundReservations({
+        tablePrefix: PREFIX,
+        olderThanMs: MARGIN,
+        fence: h.fence,
+        settleAbsentWorkflowRuns: true,
+      });
+      expect(await h.inventory().read(START_RESERVATIONS)).toMatchObject({
+        entries: [{ key: [key], detail: { state: 'started' } }],
+      });
+    },
+  );
 
   it.each([
     REMOTE_STEPS,
@@ -511,8 +547,10 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
   const h = await fixture();
   h.snapshot('pending', 'failed');
   h.snapshot('consumed', 'failed');
+  h.snapshot('late-result', 'failed');
   h.step('pending');
   h.step('consumed', { status: 'dispatched', consumed: true });
+  h.step('late-result', { status: 'result-retained', consumed: true });
   h.step('rollback-expired', {
     status: 'failed',
     outcome: 'deadline-expired',
@@ -527,6 +565,10 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
   const terminalRunId = await h.reservation('bound-terminal', PREFIX);
   h.snapshot(terminalRunId, 'success');
   await h.reservation('bound-absent', OTHER_PREFIX);
+  h.legacyReservation('legacy-no-run', '');
+  h.legacyReservation('legacy-absent', 'legacy-absent-run');
+  h.legacyReservation('legacy-terminal', 'legacy-terminal-run', 'thread');
+  h.snapshot('legacy-terminal-run', 'success', OTHER_PREFIX);
 
   await h.fence.transition({ expected: 'open', next: 'draining' });
   await h.fence.transition({ expected: 'draining', next: 'migration-locked' });
@@ -534,9 +576,25 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
   for (const [category, keys] of [
     [
       REMOTE_STEPS,
-      ['consumed', 'pending', 'rollback-expired', 'rollback-terminal'],
+      [
+        'consumed',
+        'late-result',
+        'pending',
+        'rollback-expired',
+        'rollback-terminal',
+      ],
     ],
-    [START_RESERVATIONS, ['bound-absent', 'bound-terminal', 'unbound']],
+    [
+      START_RESERVATIONS,
+      [
+        'bound-absent',
+        'bound-terminal',
+        'legacy-absent',
+        'legacy-no-run',
+        'legacy-terminal',
+        'unbound',
+      ],
+    ],
   ] as const) {
     expect(
       h
@@ -551,6 +609,15 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
       })),
     );
   }
+  expect(
+    await h.inventory().read('abandoned-start-reservations'),
+  ).toMatchObject({
+    class: 'informational',
+    entries: [
+      { key: ['legacy-no-run'], detail: { state: 'started' } },
+      { key: ['unbound'], detail: { state: 'started' } },
+    ],
+  });
 
   const unused = () => {
     throw new Error('Unexpected Durable Object call');
@@ -602,6 +669,13 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
         detail: { status: 'failed', settlement_outcome: 'deadline-expired' },
       },
       {
+        key: ['late-result'],
+        detail: {
+          status: 'failed',
+          settlement_outcome: 'terminal-not-success',
+        },
+      },
+      {
         key: ['pending'],
         detail: { status: 'failed', settlement_outcome: 'deadline-expired' },
       },
@@ -619,7 +693,14 @@ it('settles the rows passed by the legacy drain on the first maintenance pass af
     ],
   });
   const store = new StartIdempotencyStore(h.db);
-  for (const key of ['bound-absent', 'bound-terminal', 'unbound']) {
+  for (const key of [
+    'bound-absent',
+    'bound-terminal',
+    'legacy-absent',
+    'legacy-no-run',
+    'legacy-terminal',
+    'unbound',
+  ]) {
     await expect(store.read(key)).resolves.toMatchObject({ state: 'terminal' });
   }
   for (const prefix of [PREFIX, OTHER_PREFIX]) {
