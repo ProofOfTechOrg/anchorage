@@ -1,6 +1,6 @@
 # Proposal: durable result gate
 
-> Status: design proposal; not implemented. Shipped behavior is documented in [Durable agents](../durable-agents.md), [Breakwater architecture](../breakwater-architecture.md), and [Policy engine design](../policy-engine-design.md).
+> Status: partially implemented. Breakwater implements producer-owned final release for [guarded structured output](../../packages/breakwater/README.md#structured-output). The same gate defines the release boundary for the companion Flowsafe structured-output workflow. The text-output gate for the durable agent loop remains a proposal. Its scope includes thread saves, memory withholding, result projection, snapshots, topic history, replay refusal, and the probes below. See [Durable agents](../durable-agents.md) for the durable agent loop.
 
 FlowSafe needs a producer-owned output decision before Mastra persists or returns a durable agent’s result. Breakwater’s current result processor throws on denial, but Mastra’s durable finalizer catches that exception and continues. This proposal compares interception points, recommends an incremental finalization gate, and defines the additional producer changes needed for a guarantee covering persistence and replay.
 

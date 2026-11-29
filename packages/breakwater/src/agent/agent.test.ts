@@ -15,6 +15,7 @@ import type {
   ProcessOutputStreamArgs,
 } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
+import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -111,7 +112,7 @@ function testModel(
 }
 
 async function collectStreamed(
-  output: Awaited<ReturnType<GuardedAgentHandle['stream']>>,
+  output: MastraModelOutput<undefined>,
   source: 'fullStream' | 'textStream' = 'fullStream',
 ) {
   const chunks: string[] = [];
@@ -413,9 +414,7 @@ describe('createGuardedAgent direct execution', () => {
       });
       expect(output.finishReason).toBe('other');
     } else {
-      const streamed = output as Awaited<
-        ReturnType<GuardedAgentHandle['stream']>
-      >;
+      const streamed = output as MastraModelOutput<undefined>;
       const { text, result } = await collectStreamed(streamed);
       expect(text).toBe('clean p');
       await expect(streamed.text).resolves.toBe('clean p');
@@ -454,11 +453,8 @@ describe('createGuardedAgent direct execution', () => {
     const result =
       method === 'generate'
         ? output
-        : (
-            await collectStreamed(
-              output as Awaited<ReturnType<GuardedAgentHandle['stream']>>,
-            )
-          ).result;
+        : (await collectStreamed(output as MastraModelOutput<undefined>))
+            .result;
 
     expect(result.tripwire?.reason).not.toContain(marker);
     expect(result.tripwire?.reason).toBe(
@@ -512,9 +508,7 @@ describe('createGuardedAgent direct execution', () => {
       });
       expect(output.finishReason).toBe('other');
     } else {
-      const streamed = output as Awaited<
-        ReturnType<GuardedAgentHandle['stream']>
-      >;
+      const streamed = output as MastraModelOutput<undefined>;
       const { text, result } = await collectStreamed(streamed, 'textStream');
       expect(text).toBe('clean answer');
       await expect(streamed.text).resolves.toBe('clean answer');
@@ -1791,9 +1785,8 @@ describe('guarded call-option boundary', () => {
       });
       const text =
         method === 'generate'
-          ? (output as Awaited<ReturnType<GuardedAgentHandle['generate']>>).text
-          : await (output as Awaited<ReturnType<GuardedAgentHandle['stream']>>)
-              .text;
+          ? (output as FullOutput<undefined>).text
+          : await (output as MastraModelOutput<undefined>).text;
 
       // #then
       expect(text).toBe('generated');
@@ -2047,9 +2040,8 @@ describe('guarded construction and processor validation', () => {
     });
     const text =
       method === 'generate'
-        ? (output as Awaited<ReturnType<GuardedAgentHandle['generate']>>).text
-        : await (output as Awaited<ReturnType<GuardedAgentHandle['stream']>>)
-            .text;
+        ? (output as FullOutput<undefined>).text
+        : await (output as MastraModelOutput<undefined>).text;
 
     expect(text).toBe('generated');
     expect(modelCall).toHaveBeenCalledTimes(1);
@@ -3200,7 +3192,10 @@ describe('createGuardedAgent structured output boundary', () => {
     ).toThrow(/structuredOutput.*applicationOutputProcessors/);
   });
 
-  it('refuses per-call structured options other than schema', async () => {
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s refuses per-call structured options other than schema', async (method) => {
     const modelCall = vi.fn();
     const agent = guarded({
       structuredOutput: {},
@@ -3213,24 +3208,9 @@ describe('createGuardedAgent structured output boundary', () => {
         maxRepairs: 3,
       },
     };
-    await expect(agent.generate('hello', options)).rejects.toThrow(
+    await expect(agent[method]('hello', options)).rejects.toThrow(
       /maxRepairs.*not allowed/,
     );
-    expect(modelCall).not.toHaveBeenCalled();
-  });
-
-  it('refuses structured stream options on an opted-in agent', async () => {
-    const modelCall = vi.fn();
-    const agent = guarded({
-      structuredOutput: {},
-      model: testModel('unreachable', modelCall),
-    });
-    await expect(
-      agent.stream('hello', {
-        requestContext: actorContext(),
-        structuredOutput: { schema: z.object({ answer: z.string() }) },
-      }),
-    ).rejects.toThrow(/structuredOutput.*not allowed/);
     expect(modelCall).not.toHaveBeenCalled();
   });
 

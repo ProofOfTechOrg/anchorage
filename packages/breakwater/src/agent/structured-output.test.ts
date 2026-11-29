@@ -68,8 +68,17 @@ function fixture(
   return { agent, generate, sink, requestContext };
 }
 
-describe('guarded structured generate', () => {
-  it('denies an object before any memory write, trace, or raw audit disclosure', async () => {
+async function collectParts<T>(stream: ReadableStream<T>): Promise<T[]> {
+  const parts: T[] = [];
+  for await (const part of stream) parts.push(part);
+  return parts;
+}
+
+describe('guarded structured output', () => {
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s denies an object before memory, tracing, audit, or stream disclosure', async (method) => {
     const marker = 'unique-refused-value';
     const storage = new InMemoryStore();
     const store = await storage.getStore('memory');
@@ -97,13 +106,24 @@ describe('guarded structured generate', () => {
       },
     );
 
-    await expect(
-      agent.generate('question', {
-        requestContext,
-        structuredOutput: { schema },
-        memory: binding,
-      }),
-    ).rejects.toBeInstanceOf(GuardedStructuredOutputRefusedError);
+    const options = {
+      requestContext,
+      structuredOutput: { schema },
+      memory: binding,
+    };
+    if (method === 'generate') {
+      await expect(agent.generate('question', options)).rejects.toBeInstanceOf(
+        GuardedStructuredOutputRefusedError,
+      );
+    } else {
+      const { fullStream, object } = await agent.stream('question', options);
+      expect(await collectParts(fullStream)).toEqual([
+        { type: 'error', error: { code: 'STRUCTURED_OUTPUT_REFUSED' } },
+      ]);
+      await expect(object).rejects.toBeInstanceOf(
+        GuardedStructuredOutputRefusedError,
+      );
+    }
 
     expect(save).not.toHaveBeenCalled();
     expect(createThread).not.toHaveBeenCalled();
@@ -475,5 +495,98 @@ describe('guarded structured generate', () => {
     ).rejects.toBeInstanceOf(GuardedStructuredOutputInvalidError);
     expect(generate).toHaveBeenCalledTimes(1);
     expect(output).not.toHaveBeenCalled();
+  });
+});
+
+describe('guarded structured stream', () => {
+  it('saves one approved exchange before releasing either result surface', async () => {
+    const snapshot = '{"answer":"approved-stream-value"}';
+    const memory = new MockMemory();
+    const saveMessages = memory.saveMessages.bind(memory);
+    const resolveMemory = vi.fn(async () => memory);
+    const order: string[] = [];
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const save = vi
+      .spyOn(memory, 'saveMessages')
+      .mockImplementation(async (args) => {
+        await saveGate;
+        const saved = await saveMessages(args);
+        order.push('saved');
+        return saved;
+      });
+    const { agent, generate, requestContext } = fixture([snapshot], {
+      memory: resolveMemory,
+    });
+
+    const stream = await agent.stream('question', {
+      requestContext,
+      structuredOutput: { schema },
+      memory: binding,
+    });
+    const reader = stream.fullStream.getReader();
+    const firstPart = reader.read().then((part) => {
+      order.push('event');
+      return part;
+    });
+    const result = stream.object.then((object) => {
+      order.push('object');
+      return object;
+    });
+    releaseSave();
+
+    const object = await result;
+    expect(object).toEqual({ answer: 'approved-stream-value' });
+    object.answer = 'consumer edit';
+    expect(await firstPart).toEqual({
+      done: false,
+      value: {
+        type: 'object-result',
+        object: { answer: 'approved-stream-value' },
+      },
+    });
+    expect(await reader.read()).toEqual({
+      done: false,
+      value: { type: 'finish' },
+    });
+    expect((await reader.read()).done).toBe(true);
+    expect(order[0]).toBe('saved');
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(resolveMemory).toHaveBeenCalledWith(
+      expect.objectContaining({ requestContext }),
+    );
+    expect(save).toHaveBeenCalledTimes(1);
+    const saved = await memory.recall({ threadId: binding.thread });
+    expect(
+      saved.messages.map(({ role, content }) => [role, content.parts]),
+    ).toEqual([
+      ['user', [{ type: 'text', text: 'question' }]],
+      ['assistant', [{ type: 'text', text: snapshot }]],
+    ]);
+  });
+
+  it('emits a coded error without releasing invalid model output', async () => {
+    const { agent, requestContext, sink } = fixture(
+      ['invalid-private-output'],
+      {
+        structuredOutput: { maxRepairs: 0 },
+      },
+    );
+    const { object, fullStream } = await agent.stream('question', {
+      requestContext,
+      structuredOutput: { schema },
+    });
+
+    expect(await collectParts(fullStream)).toEqual([
+      { type: 'error', error: { code: 'STRUCTURED_OUTPUT_INVALID' } },
+    ]);
+    await expect(object).rejects.toBeInstanceOf(
+      GuardedStructuredOutputInvalidError,
+    );
+    expect(JSON.stringify(sink.mock.calls)).not.toContain(
+      'invalid-private-output',
+    );
   });
 });

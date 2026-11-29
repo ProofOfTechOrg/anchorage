@@ -46,6 +46,18 @@ export interface GuardedObjectOutput<T> {
   usage?: GuardedObjectUsage;
 }
 
+/** Events for the final value or a failed structured call. */
+export type GuardedObjectStreamPart<T> =
+  | { type: 'object-result'; object: T }
+  | { type: 'finish' }
+  | { type: 'error'; error: { code: string } };
+
+/** Two ways to receive the result of the same guarded structured call. */
+export interface GuardedObjectStream<T> {
+  object: Promise<T>;
+  fullStream: ReadableStream<GuardedObjectStreamPart<T>>;
+}
+
 /** A policy denied the validated value. */
 export class GuardedStructuredOutputRefusedError extends Error {
   constructor(
@@ -590,6 +602,44 @@ export async function generateGuardedObject({
     };
   }
   throw new GuardedStructuredOutputInvalidError(['$']);
+}
+
+export function streamGuardedObject(
+  call: StructuredCall,
+): GuardedObjectStream<unknown> {
+  const object = generateGuardedObject(call).then((result) => result.object);
+  let cancelled = false;
+  const fullStream = new ReadableStream<GuardedObjectStreamPart<unknown>>({
+    start(controller) {
+      return object.then(
+        (value) => {
+          if (cancelled) return;
+          // The promise and stream can have different consumers.
+          controller.enqueue({
+            type: 'object-result',
+            object: structuredClone(value),
+          });
+          controller.enqueue({ type: 'finish' });
+          controller.close();
+        },
+        (error: unknown) => {
+          if (cancelled) return;
+          let code = 'STRUCTURED_OUTPUT_FAILED';
+          if (error instanceof GuardedStructuredOutputRefusedError) {
+            code = 'STRUCTURED_OUTPUT_REFUSED';
+          } else if (error instanceof GuardedStructuredOutputInvalidError) {
+            code = 'STRUCTURED_OUTPUT_INVALID';
+          }
+          controller.enqueue({ type: 'error', error: { code } });
+          controller.close();
+        },
+      );
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { object, fullStream };
 }
 
 async function saveExchange(

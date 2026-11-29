@@ -49,6 +49,7 @@ import {
 } from '../processor-additions.js';
 import { authorizeActor } from '../rbac/authorize.js';
 import {
+  type Actor,
   actorFromRequestContext,
   RBACMiddleware,
   type Role,
@@ -62,9 +63,11 @@ import {
 } from './client-tool-output.js';
 import {
   type GuardedObjectOutput,
+  type GuardedObjectStream,
   type GuardedStructuredOutputOptions,
   generateGuardedObject,
   readStructuredOutputBounds,
+  streamGuardedObject,
 } from './structured-output.js';
 
 export {
@@ -484,7 +487,7 @@ export interface GuardedAgentCallOptions<T = unknown> {
   };
   /** Optional caller cancellation signal. */
   abortSignal?: AbortSignal;
-  /** Schema for a structured generate call on an opted-in agent. */
+  /** Schema for a structured call on an opted-in agent. */
   structuredOutput?: { readonly schema: z.ZodType<T> };
 }
 
@@ -526,11 +529,24 @@ export interface GuardedAgentHandle {
     options: GuardedAgentCallOptions,
   ): Promise<FullOutput<undefined> | GuardedObjectOutput<unknown>>;
 
+  /** Stream the final policy-approved value using the supplied schema. */
+  stream<T>(
+    messages: MessageListInput,
+    options: GuardedAgentCallOptions<T> & {
+      structuredOutput: { readonly schema: z.ZodType<T> };
+    },
+  ): Promise<GuardedObjectStream<T>>;
+
   /** Stream one unstructured result through all mandatory gates. */
   stream(
     messages: MessageListInput,
-    options: GuardedAgentCallOptions,
+    options: GuardedAgentCallOptions & { structuredOutput?: undefined },
   ): Promise<MastraModelOutput<undefined>>;
+
+  stream<T>(
+    messages: MessageListInput,
+    options: GuardedAgentCallOptions<T>,
+  ): Promise<MastraModelOutput<undefined> | GuardedObjectStream<T>>;
 }
 
 const guardedAgentHandles = new WeakSet<object>();
@@ -1508,23 +1524,14 @@ class GuardedAgent<
     assertNoGuardedSystemMessages(messages);
     const actor = this.#preauthorize(options.requestContext);
     if (bounds && options.structuredOutput) {
-      const validation = await this.requestContextSchema?.[
-        '~standard'
-      ].validate(options.requestContext.all);
-      if (validation?.issues) {
-        throw new TypeError('GuardedAgent: request context validation failed');
-      }
-      await this.requireAgentExecutionFGA(options);
-      const result = await generateGuardedObject({
+      const call = await this.#prepareStructuredCall(
         messages,
         options,
-        schema: options.structuredOutput.schema,
+        options.structuredOutput.schema,
         bounds,
         actor,
-        agent: this,
-        policy: this.#policy,
-        audit: this.#audit,
-      });
+      );
+      const result = await generateGuardedObject(call);
       return result as unknown as FullOutput<unknown>;
     }
     this.#assertUnstructuredCallAllowed();
@@ -1535,11 +1542,22 @@ class GuardedAgent<
   override async stream(
     messages: MessageListInput,
     rawOptions?: unknown,
-    // biome-ignore lint/suspicious/noExplicitAny: the protected subclass must remain override-compatible with every inherited structured-output overload; runtime validation rejects structured output and the factory narrows the public handle to undefined.
+    // biome-ignore lint/suspicious/noExplicitAny: the subclass must match Mastra's inherited overloads. The factory publishes the guarded call's result type.
   ): Promise<MastraModelOutput<any>> {
-    const options = guardedCallOptions(rawOptions);
+    const bounds = this.#structuredOutput;
+    const options = guardedCallOptions(rawOptions, bounds !== undefined);
     assertNoGuardedSystemMessages(messages);
-    this.#preauthorize(options.requestContext);
+    const actor = this.#preauthorize(options.requestContext);
+    if (bounds && options.structuredOutput) {
+      const call = await this.#prepareStructuredCall(
+        messages,
+        options,
+        options.structuredOutput.schema,
+        bounds,
+        actor,
+      );
+      return streamGuardedObject(call) as unknown as MastraModelOutput<unknown>;
+    }
     this.#assertUnstructuredCallAllowed();
     await this.#assertResolvedMemoryTitleDisabled(options.requestContext);
     return super.stream(messages, this.#executionOptions(options));
@@ -1603,6 +1621,32 @@ class GuardedAgent<
         'GuardedAgent: object-only policies require a structuredOutput call',
       );
     }
+  }
+
+  async #prepareStructuredCall(
+    messages: MessageListInput,
+    options: GuardedAgentCallOptions,
+    schema: z.ZodType,
+    bounds: ReturnType<typeof readStructuredOutputBounds>,
+    actor: Actor,
+  ) {
+    const validation = await this.requestContextSchema?.['~standard'].validate(
+      options.requestContext.all,
+    );
+    if (validation?.issues) {
+      throw new TypeError('GuardedAgent: request context validation failed');
+    }
+    await this.requireAgentExecutionFGA(options);
+    return {
+      messages,
+      options,
+      schema,
+      bounds,
+      actor,
+      agent: this,
+      policy: this.#policy,
+      audit: this.#audit,
+    };
   }
 
   #preauthorize(requestContext: RequestContext) {

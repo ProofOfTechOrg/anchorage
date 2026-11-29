@@ -116,7 +116,7 @@ const result = await agent.generate('Summarize the account.', {
 });
 ```
 
-The handle exposes `generate()` and `stream()`. Each call requires `requestContext` and accepts optional `runId`, `memory`, and `abortSignal`. Opted-in agents also accept a schema on [structured `generate()` calls](#structured-output). The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor and model overrides. It rejects unknown construction fields so misspelled options cannot reach Mastra unread.
+The handle exposes `generate()` and `stream()`. Each call requires `requestContext` and accepts optional `runId`, `memory`, and `abortSignal`. Opted-in agents also accept a schema on [structured calls](#structured-output). The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor and model overrides. It rejects unknown construction fields so misspelled options cannot reach Mastra unread.
 
 `allowedRoles` is an exact allowlist with no role hierarchy.
 
@@ -158,9 +158,11 @@ A resumed durable leg runs the check before each step, so a thread whose history
 
 ### Structured output
 
-Set `structuredOutput: {}` when you construct a guarded agent, then pass `structuredOutput: { schema }` to `generate()`. Use a Zod 4 schema defined in trusted host code. The result contains the validated `object`, SHA-256 digests of the schema and object, the number of repairs, and any provider token counts for the accepted attempt.
+Set `structuredOutput: {}` when you construct a guarded agent, then pass `structuredOutput: { schema }` to `generate()` or `stream()`. Use a Zod 4 schema defined in trusted host code. `generate()` returns the validated `object`, SHA-256 digests of the schema and object, the number of repairs, and any provider token counts for the accepted attempt.
 
 Breakwater authorizes the call and evaluates the input before calling the model directly. Validation failures can trigger repairs. Each repair adds a message with issue paths and codes, then passes through the input policies. Breakwater evaluates the validated value on the `object` and `answer` channels before returning it or saving the exchange to an explicitly named memory thread. A refusal throws `GuardedStructuredOutputRefusedError`. Exhausted repairs throw `GuardedStructuredOutputInvalidError` with issue paths. The structured audit event records digests and token counts.
+
+On `stream()`, await `object` for the approved value or read `fullStream` for one `object-result` event followed by `finish`. Both wait for any requested memory save. Once you have the stream, an execution failure rejects `object` and emits one coded `error` event on `fullStream`. Use `abortSignal` to cancel the call.
 
 | Construction option | Default | Ceiling |
 | --- | ---: | ---: |
@@ -171,7 +173,7 @@ Breakwater authorizes the call and evaluates the input before calling the model 
 
 The limits count UTF-8 bytes and levels of the generated JSON Schema. The structured path accepts text-only messages and makes one model call per attempt. It runs without tools, memory recall, or a Mastra trace span. Use an AI SDK v5 or later model with native JSON response format support. A provider that ignores the response format may exhaust the repair budget.
 
-Opted-in agents publish host protocol version 2 and refuse application input or output processors at construction. Object-only policies require a structured call. Structured call options on `stream()` are refused.
+Opted-in agents publish host protocol version 2 and refuse application input or output processors at construction. Object-only policies require a structured call.
 
 ### Durable host input checks
 
