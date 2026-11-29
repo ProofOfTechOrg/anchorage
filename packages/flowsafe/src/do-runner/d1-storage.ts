@@ -251,7 +251,8 @@ function validateUnreadableDeadlineCursor(
 ): void {
   if (
     cursor !== undefined &&
-    (typeof cursor?.workflowId !== 'string' || typeof cursor?.runId !== 'string')
+    (typeof cursor?.workflowId !== 'string' ||
+      typeof cursor?.runId !== 'string')
   ) {
     throw new Error('unreadable deadline cursor is malformed');
   }

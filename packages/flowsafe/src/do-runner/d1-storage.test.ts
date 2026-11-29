@@ -518,7 +518,12 @@ describe('sweepExpiredRunDeadlines', () => {
     await expect(pass(NOW + 1)).resolves.toBe(1);
     expect(transition.mock.calls).toEqual([
       [
-        { workflowId: 'wf', runId: 'legacy-00', revision: 1, deadlineAt: NOW + 1 },
+        {
+          workflowId: 'wf',
+          runId: 'legacy-00',
+          revision: 1,
+          deadlineAt: NOW + 1,
+        },
         NOW + 1,
       ],
     ]);
@@ -853,7 +858,9 @@ describe('countUnreadableExpiredRunDeadlines', () => {
         cursor: first.nextCursor,
       }),
     ).resolves.toEqual({ count: 1 });
-    expect(db.prepare('SELECT total_changes() AS changes').get()).toEqual(before);
+    expect(db.prepare('SELECT total_changes() AS changes').get()).toEqual(
+      before,
+    );
   });
 });
 
