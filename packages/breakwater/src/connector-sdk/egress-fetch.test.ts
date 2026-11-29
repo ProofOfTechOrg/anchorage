@@ -577,7 +577,11 @@ describe('egressFetch redirect following', () => {
     const guarded = egressFetch(['api.example.com', 'other.example.com'], {
       credentialHeaders: ['X-API-Key', 'X-Registry-Token', 'x-api-key'],
       fetch: (url: string, init?: EgressRequestInit) => {
-        observedHeaders.push(new Headers(init?.headers as HeadersInit));
+        observedHeaders.push(
+          new Headers(
+            init?.headers as ConstructorParameters<typeof Headers>[0],
+          ),
+        );
         return fn(url, init);
       },
     });
