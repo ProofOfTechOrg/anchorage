@@ -28,6 +28,10 @@ import {
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
 import type { QuestionRecord } from '../do-runner/questions.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
+import {
+  encodeRunRequester,
+  RUN_REQUESTER_HEADER,
+} from '../do-runner/run-requester.js';
 import type { PersistedStartResult } from '../do-runner/start-idempotency.js';
 import { captureReservation } from '../do-runner/start-reservation-contract.js';
 import {
@@ -278,6 +282,7 @@ export function createDoRunTopology<Id>(
       requestContext,
       initialState,
       principal,
+      runRequester,
       mutationEpoch,
       scheduleId,
       dispatchId,
@@ -311,6 +316,8 @@ export function createDoRunTopology<Id>(
         'content-type': 'application/json',
         [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
       });
+      if (runRequester !== undefined && scheduleId === undefined)
+        headers.set(RUN_REQUESTER_HEADER, encodeRunRequester(runRequester));
       stampMutationEpoch(headers, mutationEpoch);
       return doSummary(
         await stub(workflowId, runId).fetch('http://do/runs', {

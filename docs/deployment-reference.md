@@ -282,14 +282,16 @@ Other route factories accept a `basePath` when the exact public prefix is host-s
 
 Use the exported router and topology factories rather than recreating their gate order.
 
-The start policy receives the validated application context:
+The start policy receives the validated application context. The requester resolver receives the request and the parsed workflow target.
 
-| Composition | Hook signature |
-| --- | --- |
-| Direct router | `beforeStart(context, workflowId, inputData, requestContext)` |
-| Composed Worker | `beforeStart(context, env, workflowId, inputData, requestContext)` |
+| Composition | Start policy | Requester resolver |
+| --- | --- | --- |
+| Direct router | `beforeStart(context, workflowId, inputData, requestContext)` | `resolveRunRequester(context, request, target)` |
+| Composed Worker | `beforeStart(context, env, workflowId, inputData, requestContext)` | `resolveRunRequester(context, env, request, target)` |
 
 Omitted context arrives as `undefined`. Existing hooks with fewer parameters remain compatible. The hook returns `Promise<void>`; reject a start by throwing a caller-safe `RunRouteError`. Its return value does not supply context. Apply business attribution rules here before the router chooses a new start or keyed replay.
+
+Set `runRequesterRoles` on either configuration to choose which roles may start with a resolved requester. See [Start a run on behalf of a human](approval-system.md#start-a-run-on-behalf-of-a-human).
 
 ## Alarm-driven maintenance
 

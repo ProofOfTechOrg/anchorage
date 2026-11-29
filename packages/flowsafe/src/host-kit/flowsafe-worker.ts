@@ -7,6 +7,7 @@ import type {
   ApprovalAuditEvent,
   ApprovalDatabase,
   ApprovalNotificationSink,
+  ApprovalRole,
   ApprovalService,
   ApprovalStore,
   ApprovalStreamSink,
@@ -131,7 +132,7 @@ import {
   verifyAsymmetricMaintenanceCapability,
   verifyMaintenanceCapability,
 } from './maintenance-capability.js';
-import { createRunRouter } from './run-router.js';
+import { createRunRouter, type RunRequesterResolver } from './run-router.js';
 import {
   type StateEgressBinding,
   type StateEgressEnv,
@@ -510,6 +511,15 @@ export interface FlowsafeWorkerConfig<Env extends FlowsafeWorkerEnv>
       ) => Promise<ActorContext | undefined>;
     },
   ) => Promise<Response | null>;
+  /** Derive the requester from host-authenticated identity in the current Worker environment. */
+  resolveRunRequester?: (
+    context: ActorContext,
+    env: Env,
+    request: Request,
+    target: { readonly workflowId: string },
+  ) => ReturnType<RunRequesterResolver>;
+  /** Roles that may start with a resolved requester. Defaults to admin and operator. */
+  runRequesterRoles?: readonly ApprovalRole[];
   /** Host policy immediately before a validated start reaches the run DO. */
   beforeStart?: (
     context: ActorContext,
@@ -2169,6 +2179,7 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         );
         if (approvalResponse) return approvalResponse;
 
+        const resolveRunRequester = config.resolveRunRequester;
         const beforeStart = config.beforeStart;
         const beforeResume = config.beforeResume;
         const authorizeAnswer = config.authorizeAnswer;
@@ -2196,6 +2207,16 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
             persistedStart: topology.persistedStart,
             executionFence: executionFenceForEnv(env),
           },
+          resolveRunRequester: resolveRunRequester
+            ? (resolveContext, startRequest, startTarget) =>
+                resolveRunRequester(
+                  resolveContext,
+                  env,
+                  startRequest,
+                  startTarget,
+                )
+            : undefined,
+          runRequesterRoles: config.runRequesterRoles,
           beforeStart: beforeStart
             ? (context, workflowId, inputData, requestContext) =>
                 beforeStart(context, env, workflowId, inputData, requestContext)

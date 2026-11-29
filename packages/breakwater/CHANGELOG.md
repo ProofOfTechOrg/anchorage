@@ -1,5 +1,28 @@
 # @proofoftech/breakwater
 
+## 0.19.0
+
+### Minor Changes
+
+- b96fd5f: **Breaking change.** Breakwater’s RBAC gates deny requests with `RBAC_ACTOR_MISSING` when an actor ID contains surrounding whitespace or C0/C1 control characters. These gates run in `RBACMiddleware` and guarded agents, including when a guarded durable run resumes with a stored actor.
+
+  Before upgrading, use the exported `isNormalizedActorId(id)` to check the IDs your actor lookup can return. Also check principal IDs stored by Flowsafe, including run owners, approval requesters, and approval deciders. Flowsafe accepts some IDs that Breakwater’s RBAC gates reject. Correct the affected IDs and rerun or terminate in-flight runs that carry them.
+
+  `RBACMiddleware` and guarded agents accept an optional synchronous `authorize` evaluator. The gate calls it once per call after the principal kind and role checks and denies access if it throws or returns a non-boolean.
+
+- e559fe7: Breaking changes affect guarded-agent abort reasons, direct-call errors, and audit decision codes.
+
+  - RBAC and principal-kind aborts use `<CODE>: <fixed message>`. The audit record retains the allowed roles or kinds where applicable.
+  - Content policy denials abort with `POLICY_CONTENT_DENIED: policy '<name>' denied the <phase>`. Use `policyDenialReason(policyName, phase)` to match the reason.
+  - Policy evaluator failures replace `policy evaluation failed` with `POLICY_EVALUATION_FAILED: a content policy could not be evaluated` in the tripwire reason and final-result error message.
+  - If no structured value reaches an object-only policy, the final-result abort reason is `POLICY_OUTPUT_UNCOVERED: no structured value reached the content policy`.
+  - Direct guarded-agent calls throw authorization errors with the message `GuardedAgent authorization denied: <CODE>: <fixed message>`.
+  - `AuditEvent.decisionCode` also accepts codes from `AGENT_DECISIONS`. Use `isConnectorDecisionCode(event.decisionCode)` before treating a record as a connector decision.
+
+- d7007c9: Add `AuditLogger.stats()` for buffer retention and sink delivery, optional durability counters through `MetricsRecorder`, and `auditDurabilityHealth()` for deployments that monitor or require an external audit sink. Audit export and metrics failures remain isolated from guarded operations.
+- 1fb527c: `connectorInventory()` lists each connector's side-effect class, egress, approval, idempotency, dry-run, rate-limit and isolation posture.
+- a0ba915: `validateConnectorPosture()` fails on declared security invariants and warns on advisory gaps; `connectorPolicyDrift()` reports egress outside an organisation allowlist.
+
 ## 0.18.0
 
 ### Minor Changes

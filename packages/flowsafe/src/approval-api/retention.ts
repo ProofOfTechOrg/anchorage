@@ -33,14 +33,12 @@
 // The next status() read of that run re-files a FRESH approval bound to the
 // CURRENT suspension fingerprint, requiring a NEW decision — deliberately:
 // an approval that aged past retention should not silently re-arm the grant
-// it already spent. One separation-of-duties relaxation applies only in this
-// recovery path: the purge removed an approved record from the run's approved
-// history, so the cross-gate check no longer counts that approval, and the
-// reviewer who made it MAY decide the replacement unless another approved
-// record of the run bars them. The replacement's requestedBy is the run's
-// recorded requester, so that requester stays barred. Operators should still
-// set APPROVAL_RETENTION_DAYS well beyond any expected resume-retry window: a
-// re-decision is real reviewer work, not a free retry.
+// it already spent. Purging an approval or rejection removes that decision
+// from the cross-gate check for any later gate, including a replacement.
+// A retained decision can still bar the reviewer. The human requester and
+// onBehalfOf principal remain barred on the later gate unless exempt.
+// Set APPROVAL_RETENTION_DAYS beyond the expected resume-retry window to
+// avoid requiring a new reviewer decision for a retry.
 //
 // reconcileApprovalsForSummary's healing is not limited to this purge-then-
 // retry trigger (2026-07-11 audit, follow-up): it also SUPERSEDES a

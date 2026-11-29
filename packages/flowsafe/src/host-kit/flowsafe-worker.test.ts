@@ -31,6 +31,10 @@ import {
   startIdempotencyFor,
 } from '../do-runner/index.js';
 import {
+  decodeRunRequester,
+  RUN_REQUESTER_HEADER,
+} from '../do-runner/run-requester.js';
+import {
   createScheduleRouter,
   createScheduleTargetPolicy,
   D1SchedulesStorage,
@@ -1403,6 +1407,52 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(forwarded.requestContext).toEqual(requestContext);
     expect(Object.hasOwn(forwarded, 'requestContext')).toBe(
       requestContext !== undefined,
+    );
+  });
+
+  it('records a resolved requester on a composed Worker start for a configured role', async () => {
+    const { env, ctx, flush } = makeEnv();
+    const resolveRunRequester = vi.fn<
+      NonNullable<
+        FlowsafeWorkerConfig<FlowsafeWorkerEnv>['resolveRunRequester']
+      >
+    >(() => ({ id: 'human-1', kind: 'human' }));
+    const worker = makeWorker({
+      buildVerifier: () =>
+        staticTokenVerifier(
+          new Map([['tok-ada', { id: 'ada', role: 'builder' } as const]]),
+        ),
+      resolveRunRequester,
+      runRequesterRoles: ['builder'],
+    });
+    const transport: RunnerStubLike['fetch'] = async (_url, init) => {
+      const { runId } = JSON.parse(init?.body ?? '{}') as { runId: string };
+      const runRequester = decodeRunRequester(
+        init?.headers?.[RUN_REQUESTER_HEADER] ?? '',
+      );
+      return Response.json({ ...successSummary(runId), runRequester });
+    };
+    env.RUNNER = {
+      idFromName: (name) => name,
+      get: () => ({ fetch: transport }),
+    };
+    const request = authed('http://host/runs', {
+      method: 'POST',
+      body: JSON.stringify({ workflowId: 'wf' }),
+    });
+
+    const response = await worker.fetch(request, env, ctx);
+    await flush();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      runRequester: { id: 'human-1', kind: 'human' },
+    });
+    expect(resolveRunRequester).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ actor: { id: 'ada', role: 'builder' } }),
+      env,
+      request,
+      { workflowId: 'wf' },
     );
   });
 
@@ -4728,6 +4778,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
       env,
     );
     const runId = 'run-timeout-ended';
+    const runRequester = { id: 'human-1', kind: 'human' } as const;
     await lifecycle.reconcileApprovals?.('wf', {
       runId,
       status: 'suspended',
@@ -4735,6 +4786,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
       suspendedAt: { gate: 1 },
       requestedBy: 'alice',
       requestedByKind: 'human',
+      runRequester,
     });
 
     // #when the gate's timeout resume leaves the run suspended at the next gate
@@ -4747,6 +4799,7 @@ describe('createFlowsafeRunnerLifecycle', () => {
         suspendedAt: { next: 2 },
         requestedBy: 'alice',
         requestedByKind: 'human',
+        runRequester,
       },
       { step: 'gate', suspendedAt: 1, resumeCount: 0 },
     );
@@ -4760,12 +4813,12 @@ describe('createFlowsafeRunnerLifecycle', () => {
       Object.fromEntries(
         records.map((record) => [
           record.stepPath?.join('.'),
-          [record.status, record.decidedBy],
+          [record.status, record.decidedBy, record.onBehalfOf],
         ]),
       ),
     ).toEqual({
-      gate: ['rejected', 'flowsafe-system'],
-      next: ['pending', undefined],
+      gate: ['rejected', 'flowsafe-system', 'human-1'],
+      next: ['pending', undefined, 'human-1'],
     });
   });
 });
