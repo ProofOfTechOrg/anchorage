@@ -292,7 +292,7 @@ register('./graph-loader.mjs', import.meta.url);
         engines: rootManifest.engines,
         dependencies: {
           '@mastra/core': corePeer,
-          zod: sourceManifest.devDependencies.zod,
+          zod: sourceManifest.dependencies.zod,
           '@proofoftech/breakwater': `file:${breakwaterArchive}`,
           '@proofoftech/flowsafe': `file:${archive}`,
         },

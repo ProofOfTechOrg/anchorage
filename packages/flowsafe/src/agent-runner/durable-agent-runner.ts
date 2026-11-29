@@ -478,7 +478,7 @@ const GUARDED_REENTRY_REASON =
 const GUARDED_DURABLE_CALL_OPTIONS = {
   structuredOutput: {
     kind: 'refused',
-    why: 'Mastra parses and releases the structured object outside the output policies',
+    why: 'Mastra parses and releases the structured object outside the output policies. Use createGuardedObjectWorkflow',
   },
   errorProcessors: {
     kind: 'refused',

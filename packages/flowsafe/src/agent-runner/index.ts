@@ -42,3 +42,4 @@ export {
   isRuntimeDrivenAgent,
   RUNTIME_DRIVEN_AGENT,
 } from './durable-agent-runner.js';
+export { createGuardedObjectWorkflow } from './guarded-object-workflow.js';

@@ -98,7 +98,7 @@
   },
   "peerDependencies": {
     "@mastra/core": "1.73.0",
-    "@proofoftech/breakwater": ">=0.17.0 <1.0.0",
+    "@proofoftech/breakwater": ">=0.20.0 <1.0.0",
     "react": ">=18 <20",
     "react-dom": ">=18 <20"
   },
@@ -125,8 +125,7 @@
     "types-react-18": "npm:@types/react@^18.3.31",
     "types-react-dom-18": "npm:@types/react-dom@^18.3.7",
     "typescript": "^5.6",
-    "vitest": "^4.1.8",
-    "zod": "4.4.3"
+    "vitest": "^4.1.8"
   },
   "keywords": [
     "mastra",
@@ -139,6 +138,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@mastra/cloudflare-d1": "1.4.0",
-    "jose": "6.2.8"
+    "jose": "6.2.8",
+    "zod": "4.4.3"
   }
 }
