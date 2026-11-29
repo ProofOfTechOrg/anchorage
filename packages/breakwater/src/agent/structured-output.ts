@@ -576,7 +576,7 @@ export async function generateGuardedObject({
       abortSignal?.throwIfAborted();
       const inputMessages = attempts.map(({ role, content }) => {
         // Mastra's core-message adapter keeps empty text as a placeholder.
-        const nonempty = content.filter(({ text }) => text !== '');
+        const nonempty = content.filter((part) => part.text !== '');
         return textDBMessage({
           role,
           content: nonempty.length > 0 ? nonempty : content,
