@@ -144,11 +144,15 @@ The `memory` call option takes only `thread`, a non-empty id or an object whose 
 
 ### Model providers and endpoint hosts
 
-Set `allowedProviders: ['openai']` to restrict provider IDs. Set `allowedModelHosts: ['api.openai.com']` to restrict endpoint hostnames. Set both to require both matches. Each list uses exact entries. Hostnames are case-insensitive and take no scheme, port, path, or wildcard. An empty list refuses every model.
+Set `allowedProviders: ['openai']` to restrict provider IDs. Set `allowedModelHosts: ['api.openai.com']` to restrict endpoint hostnames. Set both to require both matches. An empty list refuses every model.
 
-Breakwater checks the model, fallback entries, and configured sub-agent, scorer, memory and workflow model slots when it constructs the guarded agent. It resolves routed model IDs through Mastra and checks explicit endpoint URLs when supplied. An SDK model needs an explicit `baseURL` for host validation. A dynamic or unreadable slot raises a `TypeError` that names the slot. This includes raw Mastra sub-agents and workflow agents whose nested configuration Breakwater cannot inspect.
+Host entries are case-insensitive. Use a bare hostname to allow any port, or include a port such as `models.example:8443` to require it. Endpoint URLs require HTTPS, and WebSocket URLs require WSS.
 
-Omit both lists to keep Mastra’s existing model resolution behavior. Keep network egress controls in place for redirects and requests that host code makes directly.
+Breakwater checks configured model slots at construction and rechecks them with the currently registered gateways when a guarded call starts or prepares a durable run. A disallowed, dynamic, or unreadable slot raises a `TypeError` that names the slot. Breakwater inspects Mastra agents stored in application processor fields and refuses raw agents whose nested configuration it cannot inspect. It also refuses workflow steps that hide the processor.
+
+For host validation, use a routed model ID or a router config with a URL. Breakwater refuses SDK model objects when `allowedModelHosts` is set because their endpoint cannot be verified. With `allowedProviders` alone, the SDK model's provider ID is self-declared by its factory.
+
+Omit both lists to keep Mastra’s existing model resolution behavior. Processor code that makes its own network calls without a Mastra model is outside the allowlist checks. Keep network egress controls in place for redirects and requests that host code makes directly.
 
 ### Input asset origins
 

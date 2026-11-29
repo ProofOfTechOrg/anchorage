@@ -4,21 +4,28 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 import { Agent, createSignal } from '@mastra/core/agent';
+import { prepareForDurableExecution } from '@mastra/core/agent/durable';
 import { MessageList } from '@mastra/core/agent/message-list';
 import { createScorer } from '@mastra/core/evals';
-import type { MastraModelConfig } from '@mastra/core/llm';
-import { MockMemory } from '@mastra/core/memory';
 import type {
-  InputProcessor,
-  ProcessInputArgs,
-  ProcessOutputResultArgs,
-  ProcessOutputStepArgs,
-  ProcessOutputStreamArgs,
+  MastraModelConfig,
+  MastraModelGatewayInterface,
+} from '@mastra/core/llm';
+import { Mastra } from '@mastra/core/mastra';
+import { MockMemory } from '@mastra/core/memory';
+import {
+  type InputProcessor,
+  type ProcessInputArgs,
+  type ProcessOutputResultArgs,
+  type ProcessOutputStepArgs,
+  type ProcessOutputStreamArgs,
+  PromptInjectionDetector,
+  SystemPromptScrubber,
 } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
-import { createWorkflow } from '@mastra/core/workflows';
+import { createStep, createWorkflow } from '@mastra/core/workflows';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -2333,6 +2340,27 @@ const GUARDED_CONFIG_FIELDS = [
 ].join(', ');
 
 describe('guarded model allowlists', () => {
+  function mastraAgent(value: unknown): Agent {
+    if (!(value instanceof Agent)) {
+      throw new TypeError('Expected a Mastra Agent');
+    }
+    return value;
+  }
+
+  function testGateway() {
+    return {
+      id: 'test-gateway',
+      name: 'Test gateway',
+      handlesModel: (id) => id === 'openai/gpt-5',
+      fetchProviders: async () => ({}),
+      buildUrl: () => undefined,
+      getApiKey: async () => '',
+      resolveLanguageModel: vi.fn(() => {
+        throw new Error('Unexpected model resolution');
+      }),
+    } satisfies MastraModelGatewayInterface;
+  }
+
   function expectModelRefusal(
     config: Partial<GuardedAgentConfig<'writer'>>,
     message: RegExp,
@@ -2355,15 +2383,20 @@ describe('guarded model allowlists', () => {
     expect(isGuardedAgentHandle(agent)).toBe(true);
   });
 
-  it('constructs with an SDK model that declares a listed base URL', () => {
+  it('refuses an SDK model even with a listed base URL label', () => {
     const model: MastraModelConfig = Object.assign(testModel(), {
       baseURL: 'https://models.example/v1',
     });
 
+    expectModelRefusal(
+      { model, allowedModelHosts: ['models.example'] },
+      /model .*model host/,
+    );
+  });
+
+  it('constructs with an SDK model whose declared provider is listed', () => {
     const agent = guarded({
-      model,
       allowedProviders: ['breakwater-test'],
-      allowedModelHosts: ['models.example'],
     });
 
     expect(isGuardedAgentHandle(agent)).toBe(true);
@@ -2384,6 +2417,53 @@ describe('guarded model allowlists', () => {
         allowedModelHosts: ['api.openai.com'],
       },
       /model .*allowedModelHosts/,
+    );
+  });
+
+  it.each([
+    ['http://models.example/v1', 'models.example'],
+    ['https://models.example:8443/v1', 'models.example:9443'],
+    ['https://models.example:8443/v1', 'models.example:443'],
+  ])('refuses endpoint %s with host entry %s', (url, host) => {
+    expectModelRefusal(
+      {
+        model: { id: 'openai/gpt-5', url },
+        allowedModelHosts: [host],
+      },
+      /model .*model host|model .*allowedModelHosts/,
+    );
+  });
+
+  it.each([
+    ['https://models.example:8443/v1', 'MODELS.EXAMPLE:8443'],
+    ['https://models.example/v1', 'models.example:443'],
+    ['https://models.example:8443/v1', 'models.example'],
+  ])('accepts endpoint %s with host entry %s', (url, host) => {
+    const agent = guarded({
+      model: { id: 'openai/gpt-5', url },
+      allowedModelHosts: [host],
+    });
+
+    expect(isGuardedAgentHandle(agent)).toBe(true);
+  });
+
+  it('refuses an insecure fallback WebSocket URL on a listed host', () => {
+    expectModelRefusal(
+      {
+        model: [
+          {
+            model: 'openai/gpt-5',
+            providerOptions: {
+              openai: {
+                transport: 'websocket',
+                websocket: { url: 'ws://api.openai.com/v1/responses' },
+              },
+            },
+          },
+        ],
+        allowedModelHosts: ['api.openai.com'],
+      },
+      /model\[0\]\.providerOptions\.openai\.websocket .*model host/,
     );
   });
 
@@ -2514,6 +2594,169 @@ describe('guarded model allowlists', () => {
       },
       /workflows\["edit"\]\.steps\["editor"\]\.agent\.model .*allowedProviders/,
     );
+  });
+
+  it('refuses an input processor agent on an unlisted provider', () => {
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        allowedProviders: ['openai'],
+        applicationInputProcessors: [
+          new PromptInjectionDetector({ model: 'anthropic/claude-sonnet-4-6' }),
+        ],
+      },
+      /applicationInputProcessors\[0\].*\.model .*allowedProviders/,
+    );
+  });
+
+  it('refuses an output processor agent with unreadable nested slots', () => {
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        allowedProviders: ['openai'],
+        applicationOutputProcessors: [
+          new SystemPromptScrubber({ model: 'openai/gpt-5' }),
+        ],
+      },
+      /applicationOutputProcessors\[0\].*\.detectionAgent .*statically/,
+    );
+  });
+
+  it('refuses a processor model accessor without invoking it', () => {
+    const readModel = vi.fn(() => testModel());
+    const processor: GuardedInputProcessor = {
+      id: 'input-processor',
+      processInput: ({ messages }) => messages,
+    };
+    Object.defineProperty(processor, 'model', { get: readModel });
+
+    expectModelRefusal(
+      {
+        allowedProviders: ['breakwater-test'],
+        applicationInputProcessors: [processor],
+      },
+      /applicationInputProcessors\[0\]\.model .*read/,
+    );
+    expect(readModel).not.toHaveBeenCalled();
+  });
+
+  it('refuses a workflow processor step whose underlying processor is hidden', () => {
+    const step = createStep(
+      new PromptInjectionDetector({ model: 'anthropic/claude-sonnet-4-6' }),
+    );
+    const workflow = createWorkflow({
+      id: 'inspect',
+      inputSchema: step.inputSchema,
+      outputSchema: step.outputSchema,
+    })
+      .then(step)
+      .commit();
+
+    expectModelRefusal(
+      {
+        model: 'openai/gpt-5',
+        allowedProviders: ['openai'],
+        workflows: { inspect: workflow },
+      },
+      /workflows\["inspect"\]\.steps\["processor:prompt-injection-detector"\]\.processor .*read/,
+    );
+  });
+
+  it('refuses a replaced fallback before generating', async () => {
+    const onCall = vi.fn();
+    const model: MastraModelConfig = Object.assign(
+      testModel('answer', onCall),
+      {
+        provider: 'unlisted',
+      },
+    );
+    const agent = guarded({
+      model: [{ id: 'primary', model: testModel() }],
+      allowedProviders: ['breakwater-test'],
+    });
+    mastraAgent(agent).updateModelInModelList({ id: 'primary', model });
+
+    await expect(
+      agent.generate('hello', { requestContext: actorContext() }),
+    ).rejects.toThrow(/model\[0\]\.model .*allowedProviders/);
+    expect(onCall).not.toHaveBeenCalled();
+  });
+
+  it('refuses a replacement memory embedder before streaming', async () => {
+    const memory = new MockMemory();
+    memory.setEmbedder({
+      specificationVersion: 'v2',
+      provider: 'unlisted',
+      modelId: 'test',
+      maxEmbeddingsPerCall: 1,
+      supportsParallelCalls: true,
+      doEmbed: async () => ({ embeddings: [[1]] }),
+    });
+    const agent = guarded({ allowedProviders: ['breakwater-test'] });
+    mastraAgent(agent).__setMemory(memory);
+
+    await expect(
+      agent.stream('hello', { requestContext: actorContext() }),
+    ).rejects.toThrow(/memory\.embedder .*allowedProviders/);
+  });
+
+  it('refuses a replaced model when Mastra prepares a durable run', async () => {
+    const agent = mastraAgent(
+      guarded({ allowedProviders: ['breakwater-test'] }),
+    );
+    const replacement: MastraModelConfig = Object.assign(testModel(), {
+      provider: 'unlisted',
+    });
+    agent.model = replacement;
+
+    await expect(
+      prepareForDurableExecution({
+        agent,
+        messages: 'hello',
+        requestContext: actorContext(),
+      }),
+    ).rejects.toThrow(/model .*allowedProviders/);
+  });
+
+  it('rechecks gateways registered after guarded construction', async () => {
+    const agent = guarded({
+      model: 'openai/gpt-5',
+      allowedModelHosts: ['api.openai.com'],
+    });
+    const mastra = new Mastra({
+      agents: { writer: mastraAgent(agent) },
+      logger: false,
+    });
+    const gateway = testGateway();
+    try {
+      mastra.addGateway(gateway);
+
+      await expect(
+        agent.stream('hello', { requestContext: actorContext() }),
+      ).rejects.toThrow(/model .*model host/);
+      expect(gateway.resolveLanguageModel).not.toHaveBeenCalled();
+    } finally {
+      await mastra.shutdown();
+    }
+  });
+
+  it('checks a nested guarded agent against its own registered gateways', async () => {
+    const child = mastraAgent(guarded({ model: 'openai/gpt-5' }));
+    const mastra = new Mastra({ agents: { child }, logger: false });
+    try {
+      mastra.addGateway(testGateway());
+
+      expectModelRefusal(
+        {
+          model: { id: 'openai/gpt-5', url: 'https://models.example/v1' },
+          allowedModelHosts: ['models.example', 'api.openai.com'],
+          agents: { child },
+        },
+        /agents\["child"\]\.model .*model host/,
+      );
+    } finally {
+      await mastra.shutdown();
+    }
   });
 
   it('keeps accepting dynamic models when neither allowlist is set', () => {
