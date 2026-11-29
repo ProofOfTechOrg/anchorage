@@ -35,6 +35,7 @@ import {
   type StartReservation,
   type StartReservationReading,
 } from '../do-runner/index.js';
+import type { RunRequester } from '../do-runner/run-requester.js';
 import { assertRunInputDepth } from '../do-runner/runtime.js';
 import { readBoundedBody } from '../http-body.js';
 import { internalErrorResponse } from '../internal-error-response.js';
@@ -196,6 +197,8 @@ export interface RunStartInput {
   requestContext?: Record<string, unknown>;
   /** Full trusted identity stamped onto the target Durable Object request. */
   principal: ExecutionPrincipal;
+  /** Human requester supplied by the trusted host. */
+  readonly runRequester?: RunRequester;
   /** Present only for a target-verifiable schedule fire. */
   scheduleId?: string;
   /** Relative deadline measured from the accepted start. */
