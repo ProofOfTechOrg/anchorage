@@ -30,6 +30,15 @@ export {
   providerOptionsCarryContent,
 } from './agent/index.js';
 export type {
+  GuardedObjectOutput,
+  GuardedObjectUsage,
+  GuardedStructuredOutputOptions,
+} from './agent/structured-output.js';
+export {
+  GuardedStructuredOutputInvalidError,
+  GuardedStructuredOutputRefusedError,
+} from './agent/structured-output.js';
+export type {
   AgentCliConnectorOptions,
   AgentCliDefinition,
   AgentCliErrorCode,

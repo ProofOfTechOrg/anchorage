@@ -3152,6 +3152,104 @@ describe('createGuardedAgent structured output boundary', () => {
       }),
     ).toThrowError(/object-only policy.*cannot be enforced/is);
   });
+
+  it('publishes protocol v2 for an opted-in agent with an object-only policy', () => {
+    const agent = guarded({
+      structuredOutput: {},
+      policies: [denyPatterns(['blocked'], { channels: ['object'] })],
+    });
+    expect(agent[GUARDED_AGENT_HOST_PROTOCOL]).toEqual({
+      version: 2,
+      supportsDurableStructuredOutput: true,
+    });
+  });
+
+  it('preserves the protocol of a default guarded agent', () => {
+    expect(guarded()[GUARDED_AGENT_HOST_PROTOCOL]).toEqual({
+      version: 1,
+      supportsDurableStructuredOutput: false,
+    });
+  });
+
+  it('refuses application input processors on an opted-in agent', () => {
+    expect(() =>
+      guarded({
+        structuredOutput: {},
+        applicationInputProcessors: [
+          {
+            id: 'application-input',
+            processInput: ({ messages }) => messages,
+          },
+        ],
+      }),
+    ).toThrow(/structuredOutput.*applicationInputProcessors/);
+  });
+
+  it('refuses application output processors on an opted-in agent', () => {
+    expect(() =>
+      guarded({
+        structuredOutput: {},
+        applicationOutputProcessors: [
+          {
+            id: 'application-output',
+            processOutputStream: async ({ part }) => part,
+            processOutputResult: async ({ messages }) => messages,
+          },
+        ],
+      }),
+    ).toThrow(/structuredOutput.*applicationOutputProcessors/);
+  });
+
+  it('refuses per-call structured options other than schema', async () => {
+    const modelCall = vi.fn();
+    const agent = guarded({
+      structuredOutput: {},
+      model: testModel('unreachable', modelCall),
+    });
+    const options = {
+      requestContext: actorContext(),
+      structuredOutput: {
+        schema: z.object({ answer: z.string() }),
+        maxRepairs: 3,
+      },
+    };
+    await expect(agent.generate('hello', options)).rejects.toThrow(
+      /maxRepairs.*not allowed/,
+    );
+    expect(modelCall).not.toHaveBeenCalled();
+  });
+
+  it('refuses structured stream options on an opted-in agent', async () => {
+    const modelCall = vi.fn();
+    const agent = guarded({
+      structuredOutput: {},
+      model: testModel('unreachable', modelCall),
+    });
+    await expect(
+      agent.stream('hello', {
+        requestContext: actorContext(),
+        structuredOutput: { schema: z.object({ answer: z.string() }) },
+      }),
+    ).rejects.toThrow(/structuredOutput.*not allowed/);
+    expect(modelCall).not.toHaveBeenCalled();
+  });
+
+  it('refuses unstructured calls when a policy requires the object channel', async () => {
+    const modelCall = vi.fn();
+    const agent = guarded({
+      structuredOutput: {},
+      policies: [denyPatterns(['blocked'], { channels: ['object'] })],
+      model: testModel('unreachable', modelCall),
+    });
+    const options = { requestContext: actorContext() };
+    await expect(agent.generate('hello', options)).rejects.toThrow(
+      /object-only policies/,
+    );
+    await expect(agent.stream('hello', options)).rejects.toThrow(
+      /object-only policies/,
+    );
+    expect(modelCall).not.toHaveBeenCalled();
+  });
 });
 
 function compileTimeSurface(
@@ -3163,10 +3261,14 @@ function compileTimeSurface(
     const options: GuardedAgentCallOptions = { requestContext };
     void handle.generate('hello', options);
     void handle.stream('hello', options);
-    // @ts-expect-error Structured output is unavailable on the handle.
+    // @ts-expect-error A structured call requires a schema.
     void handle.generate('hello', { requestContext, structuredOutput: {} });
-    // @ts-expect-error Structured output is unavailable on the handle.
+    // @ts-expect-error A structured option requires a schema.
     void handle.stream('hello', { requestContext, structuredOutput: {} });
+    // @ts-expect-error Raw model access is unavailable on the handle.
+    void handle.getModel({ requestContext });
+    // @ts-expect-error Raw processor access is unavailable on the handle.
+    void handle.listOutputProcessors(requestContext);
     void handle[GUARDED_AGENT_HOST_PROTOCOL].supportsDurableStructuredOutput;
     // @ts-expect-error Raw resume is unavailable on the handle.
     void handle.resumeStream({}, { requestContext });

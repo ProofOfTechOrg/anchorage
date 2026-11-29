@@ -22,14 +22,10 @@ export type PolicyPhase = 'input' | 'output';
  * under); 'reasoning' is the model's reasoning trace; 'object' is structured
  * output, gated as the canonical JSON latest snapshot.
  *
- * Under the supported `@mastra/core` peer, the engine sees the `object`
- * channel only for object chunks that flow through the processor chain
- * (model-native streaming). A `generate()` result's parsed object and core's
- * `StructuredOutputProcessor` chunks never pass through the chain.
- * `createGuardedAgent` rejects structured output because a wrapper gate would
- * run only after Mastra had exposed the parsed value. An object-only policy
- * still requires an audit sink so a standalone engine records a fail-closed
- * result-phase coverage error.
+ * Guarded structured generation evaluates the value through
+ * `PolicyEngine.evaluateOutputValue()` before release. A standalone processor
+ * sees the `object` channel only through processor-visible object chunks. An
+ * object-only policy requires an audit sink for result-phase coverage errors.
  */
 export type OutputChannel = 'answer' | 'reasoning' | 'object';
 
@@ -50,7 +46,7 @@ export interface PolicyContext {
    * outside the call's input is excluded. Empty during streaming output —
    * processOutputStream exposes no discrete messages — and empty at a
    * standalone `createContentPolicyGate` boundary, which has only the
-   * rendered text.
+   * rendered text. Also empty during evaluation of a guarded structured value.
    */
   messages: MastraDBMessage[];
   /**

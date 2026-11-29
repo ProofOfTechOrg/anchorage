@@ -748,7 +748,8 @@ function streamEvaluatedPoliciesOf(
   return evaluated;
 }
 
-function canonicalJsonValue(value: unknown): CanonicalJsonValue {
+/** @internal */
+export function canonicalJsonValue(value: unknown): CanonicalJsonValue {
   const parsed = JSON_VALUE_SCHEMA.parse(value);
   const snapshot = JSON.stringify(parsed);
   return {
@@ -993,7 +994,7 @@ const NON_STRING_OUTPUT_TEXT = 'output text is not a string';
 
 type OrderedPolicyEvaluation =
   | { outcome: 'allowed'; evaluated: string[] }
-  | { outcome: 'denied'; reason: string }
+  | { outcome: 'denied'; policy: string; reason: string }
   | { outcome: 'error' };
 
 interface OrderedPolicyEvaluationOptions {
@@ -1103,6 +1104,7 @@ async function evaluatePoliciesInOrder(
       });
       return {
         outcome: 'denied',
+        policy: policy.name,
         reason: policyDenialReason(policy.name, phase),
       };
     }
@@ -1430,6 +1432,62 @@ export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
     );
     this.#recordAllowed('input', actor, evaluated, args.requestContext);
     return args.messages;
+  }
+
+  /** Evaluate a JSON value at the structured-object release boundary. */
+  async evaluateOutputValue({
+    value,
+    requestContext,
+    actor,
+  }: {
+    value: unknown;
+    requestContext?: RequestContext;
+    actor: Actor | null;
+  }): Promise<
+    | { outcome: 'allowed' }
+    | { outcome: 'denied'; policy: string; channel: 'object' | 'answer' }
+    | { outcome: 'error' }
+  > {
+    this.#recordMalformedAuditContext(requestContext, actor);
+    let text: string;
+    try {
+      text = canonicalJsonValue(value).snapshot;
+    } catch {
+      this.#audit?.record({
+        actor,
+        action: 'agent.output.policy',
+        resource: this.#resource,
+        decision: 'error',
+        reason: 'output value is not JSON',
+        detail: agentAuditDetail(requestContext, { channel: 'object' }),
+      });
+      return { outcome: 'error' };
+    }
+    const evaluated: string[] = [];
+    const channels: OutputChannel[] = [];
+    for (const channel of ['object', 'answer'] as const) {
+      const result = await evaluatePoliciesInOrder({
+        policies: this.#policies,
+        context: {
+          phase: 'output',
+          channel,
+          messages: [],
+          text,
+          requestContext,
+        },
+        actor,
+        audit: this.#audit,
+        resource: this.#resource,
+      });
+      if (result.outcome === 'error') return result;
+      if (result.outcome === 'denied') {
+        return { outcome: 'denied', policy: result.policy, channel };
+      }
+      if (result.evaluated.length > 0) channels.push(channel);
+      evaluated.push(...result.evaluated);
+    }
+    this.#recordAllowed('output', actor, evaluated, requestContext, channels);
+    return { outcome: 'allowed' };
   }
 
   async processOutputResult(
@@ -1851,9 +1909,8 @@ export class PolicyEngine implements Processor<'breakwater-policy-engine'> {
  * case-insensitive substrings; RegExps match as-is. Gates ALL output
  * channels by default (answer, reasoning, object) — leak prevention is its
  * purpose, and a secret is no less leaked through a reasoning trace; narrow
- * with `options.channels` when a channel must stay ungated. The 'object'
- * channel is enforced only for object chunks that reach this processor; see
- * {@link OutputChannel} for the guarded structured-output limitation.
+ * with `options.channels` when a channel must stay ungated. See
+ * {@link OutputChannel} for how structured values reach an object policy.
  *
  * Substring matching is plain toLowerCase — no Unicode folding or
  * normalization — so alternate spellings evade it (e.g. 'strasse' does not

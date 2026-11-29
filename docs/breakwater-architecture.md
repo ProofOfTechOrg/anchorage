@@ -134,7 +134,9 @@ processors. The host supplies the exact model-visible text and trusted request
 context, then must stop before model, persistence, wake, or run-start side
 effects on denial or evaluator failure.
 
-Under the supported Mastra version, structured objects parsed by `generate()` and the chunks core's `StructuredOutputProcessor` emits never pass through the agent's output processors. Mastra also copies a parsed value into messages and may send it to persistence and observability hooks before `generate()` returns. A post-generation wrapper gate is therefore not a containment boundary. The guarded agent rejects structured output before execution and rejects object-only policies at construction. A standalone `PolicyEngine` validates processor-visible object chunks as JSON, evaluates their canonical snapshots, forwards the same canonical clones, and aborts at the result boundary when an object-only policy saw no such chunk.
+Mastra's structured-output path can write parsed values into message metadata and trace inputs before the agent's output policies see them. For opted-in agents, Breakwater handles [structured generation](../packages/breakwater/README.md#structured-output) through a direct provider call. It buffers the response privately and validates and evaluates the object before returning it or saving the exchange to memory.
+
+`PolicyEngine.evaluateOutputValue()` applies the same ordered evaluators used by the processor chain. The call records an `agent.output.object` decision with digests and token counts. It opens no Mastra span and performs no memory recall.
 
 Mastra's thread title model call also bypasses input and output processing. A guarded agent therefore refuses `Memory` configuration that enables title generation, at construction for a `Memory` instance and whenever the agent resolves a `Memory`, including function-valued and inherited memory. The guarded agent never generates a thread title, even when a host starts the durable loop with call-level `memory.options.generateTitle`.
 

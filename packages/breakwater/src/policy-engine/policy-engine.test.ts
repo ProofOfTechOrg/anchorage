@@ -33,6 +33,79 @@ import {
   policyDenialReason,
 } from './index.js';
 
+describe('PolicyEngine.evaluateOutputValue', () => {
+  it('gates canonical JSON on object and then answer in policy order', async () => {
+    const seen: string[] = [];
+    const audit = new AuditLogger();
+    const actor: Actor = { id: 'actor-1', role: 'operator' };
+    const engine = new PolicyEngine({
+      audit,
+      policies: [
+        {
+          name: 'answer-policy',
+          channels: ['answer'],
+          evaluate: ({ channel, text }) => {
+            seen.push(`${channel} ${text}`);
+            return { allowed: false };
+          },
+        },
+        {
+          name: 'object-policy',
+          channels: ['object'],
+          evaluate: ({ channel, text }) => {
+            seen.push(`${channel} ${text}`);
+            return { allowed: true };
+          },
+        },
+      ],
+    });
+    await expect(
+      engine.evaluateOutputValue({ value: { value: 12 }, actor }),
+    ).resolves.toEqual({
+      outcome: 'denied',
+      policy: 'answer-policy',
+      channel: 'answer',
+    });
+    expect(seen).toEqual(['object {"value":12}', 'answer {"value":12}']);
+    expect(audit.events()).toContainEqual(
+      expect.objectContaining({
+        action: 'agent.output.policy',
+        decision: 'denied',
+        actor,
+        detail: { policy: 'answer-policy', channel: 'answer' },
+      }),
+    );
+  });
+
+  it('fails closed without surfacing exception text from an output evaluator', async () => {
+    const audit = new AuditLogger();
+    const engine = new PolicyEngine({
+      audit,
+      policies: [
+        {
+          name: 'broken-policy',
+          evaluate: ({ text }) => {
+            throw new Error(text);
+          },
+        },
+      ],
+    });
+    await expect(
+      engine.evaluateOutputValue({
+        value: { value: 'private-data' },
+        actor: null,
+      }),
+    ).resolves.toEqual({ outcome: 'error' });
+    expect(audit.events()).toContainEqual(
+      expect.objectContaining({
+        decision: 'error',
+        detail: { policy: 'broken-policy', channel: 'answer' },
+      }),
+    );
+    expect(JSON.stringify(audit.events())).not.toContain('private-data');
+  });
+});
+
 class Tripwire extends Error {}
 
 class PrivateFieldPolicy implements PolicyEvaluator {

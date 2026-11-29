@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import {
+  type Agent,
+  aiV5ModelMessageToV2PromptMessage,
+} from '@mastra/core/agent';
+import {
+  type MastraDBMessage,
+  MessageList,
+  type MessageListInput,
+} from '@mastra/core/agent/message-list';
+import {
+  MASTRA_RESOURCE_ID_KEY,
+  MASTRA_THREAD_ID_KEY,
+  type RequestContext,
+} from '@mastra/core/request-context';
+import type { LanguageModelUsage } from '@mastra/core/stream';
+import { z } from 'zod';
+
+import { type AuditLogger, agentAuditDetail } from '../audit/index.js';
+import { assertKnownFields, readNumberInRange } from '../host-input.js';
+import {
+  canonicalJsonValue,
+  type PolicyEngine,
+} from '../policy-engine/index.js';
+import type { Actor } from '../rbac/index.js';
+import type { GuardedAgentCallOptions } from './index.js';
+
+/** Construction-time bounds for guarded structured generation. */
+export interface GuardedStructuredOutputOptions {
+  maxSchemaBytes?: number;
+  maxSchemaDepth?: number;
+  maxObjectBytes?: number;
+  maxRepairs?: number;
+}
+
+/** Usage reported by the provider for the accepted attempt, as token counts. */
+export type GuardedObjectUsage = Omit<LanguageModelUsage, 'raw'>;
+
+/** The validated value released by the guarded generate path. */
+export interface GuardedObjectOutput<T> {
+  object: T;
+  schemaDigest: string;
+  objectDigest: string;
+  repairs: number;
+  usage?: GuardedObjectUsage;
+}
+
+/** A policy denied the validated value. */
+export class GuardedStructuredOutputRefusedError extends Error {
+  constructor(
+    readonly policy: string,
+    readonly channel: 'object' | 'answer',
+  ) {
+    super(
+      `Guarded structured output refused by policy '${policy}' on '${channel}'`,
+    );
+    this.name = 'GuardedStructuredOutputRefusedError';
+  }
+}
+
+/** The provider did not produce a valid value within the configured bounds. */
+export class GuardedStructuredOutputInvalidError extends Error {
+  constructor(readonly issuePaths: string[]) {
+    super('Guarded structured output is invalid');
+    this.name = 'GuardedStructuredOutputInvalidError';
+  }
+}
+
+const BOUNDS = {
+  maxSchemaBytes: { defaultValue: 16_384, min: 1, max: 65_536 },
+  maxSchemaDepth: { defaultValue: 8, min: 1, max: 16 },
+  maxObjectBytes: { defaultValue: 65_536, min: 1, max: 1_048_576 },
+  maxRepairs: { defaultValue: 1, min: 0, max: 3 },
+} satisfies Record<keyof GuardedStructuredOutputOptions, object>;
+
+const BOUND_KEYS = {
+  maxSchemaBytes: true,
+  maxSchemaDepth: true,
+  maxObjectBytes: true,
+  maxRepairs: true,
+} satisfies Record<keyof GuardedStructuredOutputOptions, true>;
+
+type Bounds = Readonly<Required<GuardedStructuredOutputOptions>>;
+
+export function readStructuredOutputBounds(
+  options: GuardedStructuredOutputOptions,
+): Bounds {
+  assertKnownFields(
+    'createGuardedAgent: structuredOutput',
+    options,
+    BOUND_KEYS,
+  );
+  function read(key: keyof Bounds): number {
+    const { defaultValue, min, max } = BOUNDS[key];
+    const value = options[key];
+    if (value === undefined) return defaultValue;
+    return readNumberInRange(
+      `createGuardedAgent: structuredOutput.${key}`,
+      value,
+      (number) =>
+        Number.isSafeInteger(number) && number >= min && number <= max,
+      `an integer from ${min} to ${max}`,
+    );
+  }
+  return Object.freeze({
+    maxSchemaBytes: read('maxSchemaBytes'),
+    maxSchemaDepth: read('maxSchemaDepth'),
+    maxObjectBytes: read('maxObjectBytes'),
+    maxRepairs: read('maxRepairs'),
+  });
+}
+
+const UTF8 = new TextEncoder();
+
+function withinBytes(value: string, maxBytes: number): boolean {
+  return value.length <= maxBytes && UTF8.encode(value).byteLength <= maxBytes;
+}
+
+async function digest(snapshot: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', UTF8.encode(snapshot));
+  return Array.from(new Uint8Array(bytes), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+function freezeSchema(
+  node: unknown,
+  depth: number,
+  maxDepth: number,
+  propertyNames: Set<string>,
+): void {
+  if (node === null || typeof node !== 'object') return;
+  if (depth > maxDepth) {
+    throw new TypeError(
+      'GuardedAgent: structuredOutput schema exceeds maxSchemaDepth',
+    );
+  }
+  if (
+    'properties' in node &&
+    node.properties &&
+    typeof node.properties === 'object'
+  ) {
+    for (const key of Object.keys(node.properties)) propertyNames.add(key);
+  }
+  for (const value of Object.values(node)) {
+    freezeSchema(value, depth + 1, maxDepth, propertyNames);
+  }
+  Object.freeze(node);
+}
+
+function compileSchema(schema: z.ZodType, bounds: Bounds) {
+  let canonical: ReturnType<typeof canonicalJsonValue>;
+  try {
+    canonical = canonicalJsonValue(
+      z.toJSONSchema(schema, { cycles: 'throw', target: 'draft-07' }),
+    );
+  } catch {
+    throw new TypeError(
+      'GuardedAgent: structuredOutput schema must be representable as JSON Schema',
+    );
+  }
+  const propertyNames = new Set<string>();
+  const { value, snapshot } = canonical;
+  freezeSchema(value, 1, bounds.maxSchemaDepth, propertyNames);
+  if (!withinBytes(snapshot, bounds.maxSchemaBytes)) {
+    throw new TypeError(
+      'GuardedAgent: structuredOutput schema exceeds maxSchemaBytes',
+    );
+  }
+  return {
+    jsonSchema: value as unknown as ModelJsonSchema,
+    snapshot,
+    propertyNames,
+  };
+}
+
+type TextPart = { type: 'text'; text: string };
+type TextMessage = { role: 'user' | 'assistant'; content: TextPart[] };
+
+const TEXT_ONLY = 'GuardedAgent: structuredOutput requires text-only messages';
+
+function textParts(parts: readonly unknown[]): TextPart[] {
+  return parts.map((part) => {
+    if (
+      !part ||
+      typeof part !== 'object' ||
+      !('type' in part) ||
+      part.type !== 'text' ||
+      !('text' in part) ||
+      typeof part.text !== 'string'
+    ) {
+      throw new TypeError(TEXT_ONLY);
+    }
+    return { type: 'text', text: part.text };
+  });
+}
+
+function textMessages(messages: MessageListInput): TextMessage[] {
+  const entries: unknown[] = Array.isArray(messages)
+    ? messages.flat()
+    : [messages];
+  for (const entry of entries) {
+    if (typeof entry === 'string') continue;
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      !('role' in entry) ||
+      (entry.role !== 'user' && entry.role !== 'assistant')
+    ) {
+      throw new TypeError(TEXT_ONLY);
+    }
+    if ('parts' in entry && Array.isArray(entry.parts)) textParts(entry.parts);
+    if ('content' in entry && Array.isArray(entry.content))
+      textParts(entry.content);
+    if (
+      'experimental_attachments' in entry &&
+      Array.isArray(entry.experimental_attachments) &&
+      entry.experimental_attachments.length > 0
+    ) {
+      throw new TypeError(TEXT_ONLY);
+    }
+    if (
+      'content' in entry &&
+      entry.content &&
+      typeof entry.content === 'object'
+    ) {
+      const content = entry.content;
+      if ('parts' in content && Array.isArray(content.parts))
+        textParts(content.parts);
+      if (
+        'experimental_attachments' in content &&
+        Array.isArray(content.experimental_attachments) &&
+        content.experimental_attachments.length > 0
+      ) {
+        throw new TypeError(TEXT_ONLY);
+      }
+    }
+  }
+  return new MessageList()
+    .add(messages, 'input')
+    .get.all.db()
+    .map((message) => {
+      if (message.role !== 'user' && message.role !== 'assistant') {
+        throw new TypeError(TEXT_ONLY);
+      }
+      return { role: message.role, content: textParts(message.content.parts) };
+    });
+}
+
+function modelPrompt(messageList: MessageList) {
+  return messageList.get.all.aiV5.prompt().map((message) => {
+    const converted = aiV5ModelMessageToV2PromptMessage(message);
+    if (converted.role === 'system') {
+      return { role: converted.role, content: converted.content };
+    }
+    if (converted.role !== 'user' && converted.role !== 'assistant') {
+      throw new TypeError(TEXT_ONLY);
+    }
+    return { role: converted.role, content: textParts(converted.content) };
+  });
+}
+
+type Model = Exclude<
+  Awaited<ReturnType<Agent['getModel']>>,
+  { specificationVersion: 'v1' }
+>;
+type ModelCall = Parameters<Model['doGenerate']>[0];
+type ModelJsonSchema = NonNullable<
+  Extract<ModelCall['responseFormat'], { type: 'json' }>['schema']
+>;
+
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function tokenUsage(value: unknown): GuardedObjectUsage | undefined {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('inputTokens' in value) ||
+    !('outputTokens' in value)
+  )
+    return undefined;
+  const { inputTokens, outputTokens } = value;
+  if (
+    inputTokens &&
+    typeof inputTokens === 'object' &&
+    outputTokens &&
+    typeof outputTokens === 'object'
+  ) {
+    const input = tokenCount(
+      'total' in inputTokens ? inputTokens.total : undefined,
+    );
+    const output = tokenCount(
+      'total' in outputTokens ? outputTokens.total : undefined,
+    );
+    return {
+      inputTokens: input,
+      outputTokens: output,
+      totalTokens:
+        input === undefined || output === undefined
+          ? undefined
+          : input + output,
+      reasoningTokens: tokenCount(
+        'reasoning' in outputTokens ? outputTokens.reasoning : undefined,
+      ),
+      cachedInputTokens: tokenCount(
+        'cacheRead' in inputTokens ? inputTokens.cacheRead : undefined,
+      ),
+      cacheCreationInputTokens: tokenCount(
+        'cacheWrite' in inputTokens ? inputTokens.cacheWrite : undefined,
+      ),
+    };
+  }
+  return {
+    inputTokens: tokenCount(inputTokens),
+    outputTokens: tokenCount(outputTokens),
+    totalTokens: tokenCount(
+      'totalTokens' in value ? value.totalTokens : undefined,
+    ),
+    ...('reasoningTokens' in value
+      ? { reasoningTokens: tokenCount(value.reasoningTokens) }
+      : {}),
+    ...('cachedInputTokens' in value
+      ? { cachedInputTokens: tokenCount(value.cachedInputTokens) }
+      : {}),
+  };
+}
+
+async function generateText(
+  model: Model,
+  prompt: ReturnType<typeof modelPrompt>,
+  schema: ModelJsonSchema,
+  maxBytes: number,
+  abortSignal?: AbortSignal,
+) {
+  const parts: string[] = [];
+  let length = 0;
+  let usage: GuardedObjectUsage | undefined;
+  try {
+    const output = await model.doGenerate({
+      prompt,
+      responseFormat: { type: 'json', schema },
+      abortSignal,
+    });
+    // Resolved Mastra models wrap doGenerate results in a provider event stream.
+    for await (const part of output.stream) {
+      abortSignal?.throwIfAborted();
+      if (part.type === 'text-delta') {
+        length += part.delta.length;
+        if (length > maxBytes) break;
+        parts.push(part.delta);
+      } else if (part.type === 'finish') {
+        usage = tokenUsage(part.usage);
+      } else if (part.type === 'error') {
+        throw new Error('provider generation failed');
+      }
+    }
+  } catch {
+    abortSignal?.throwIfAborted();
+    throw new Error('Guarded structured output model call failed');
+  }
+  abortSignal?.throwIfAborted();
+  if (length > maxBytes) return { usage };
+  const text = parts.join('');
+  return withinBytes(text, maxBytes) ? { text, usage } : { usage };
+}
+
+interface Issue {
+  path: string;
+  code: string;
+}
+
+function validationIssue(
+  issue: z.core.$ZodIssue,
+  propertyNames: ReadonlySet<string>,
+): Issue {
+  // Record keys and custom issue paths can contain content from the model.
+  const segments = issue.path.map((key) =>
+    typeof key === 'string' && propertyNames.has(key) ? key : '*',
+  );
+  return {
+    path:
+      segments.length > 0
+        ? `$/${segments.map((key) => key.replaceAll('~', '~0').replaceAll('/', '~1')).join('/')}`
+        : '$',
+    code: issue.code,
+  };
+}
+
+async function validateObject(
+  text: string,
+  schema: z.ZodType,
+  propertyNames: ReadonlySet<string>,
+): Promise<
+  | { valid: true; canonical: ReturnType<typeof canonicalJsonValue> }
+  | { valid: false; issues: Issue[] }
+> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { valid: false, issues: [{ path: '$', code: 'invalid_json' }] };
+  }
+  try {
+    const result = await schema.safeParseAsync(value);
+    return result.success
+      ? { valid: true, canonical: canonicalJsonValue(result.data) }
+      : {
+          valid: false,
+          issues: result.error.issues.map((issue) =>
+            validationIssue(issue, propertyNames),
+          ),
+        };
+  } catch {
+    return { valid: false, issues: [{ path: '$', code: 'invalid_value' }] };
+  }
+}
+
+interface StructuredCall {
+  messages: MessageListInput;
+  options: GuardedAgentCallOptions;
+  schema: z.ZodType;
+  bounds: Bounds;
+  actor: Actor;
+  agent: {
+    id: string;
+    getInstructions(options: {
+      requestContext: RequestContext;
+    }): ReturnType<Agent['getInstructions']>;
+    getMemory(options: {
+      requestContext: RequestContext;
+    }): ReturnType<Agent['getMemory']>;
+    getModel(options: {
+      requestContext: RequestContext;
+    }): ReturnType<Agent['getModel']>;
+  };
+  policy: PolicyEngine;
+  audit: AuditLogger;
+}
+
+export async function generateGuardedObject({
+  messages,
+  options: { requestContext, memory, abortSignal },
+  schema,
+  bounds,
+  actor,
+  agent,
+  policy,
+  audit,
+}: StructuredCall): Promise<GuardedObjectOutput<unknown>> {
+  abortSignal?.throwIfAborted();
+  const { jsonSchema, snapshot, propertyNames } = compileSchema(schema, bounds);
+  const original = textMessages(messages);
+  const schemaDigest = await digest(snapshot);
+  const attempts = [...original];
+  let model: Model | undefined;
+  let instructions: Awaited<ReturnType<Agent['getInstructions']>> | undefined;
+  for (let repairs = 0; repairs <= bounds.maxRepairs; repairs++) {
+    abortSignal?.throwIfAborted();
+    const messageList = new MessageList().add(attempts, 'input');
+    await policy.processInput({
+      messages: messageList.get.input.db(),
+      messageList,
+      systemMessages: [],
+      requestContext,
+      abortSignal,
+      retryCount: repairs,
+      state: {},
+      abort: (reason) => {
+        throw new Error(reason);
+      },
+    });
+    abortSignal?.throwIfAborted();
+    if (model === undefined) {
+      const resolvedModel = await agent.getModel({ requestContext });
+      if (resolvedModel.specificationVersion === 'v1') {
+        throw new TypeError(
+          'GuardedAgent: structuredOutput requires an AI SDK v5 or later model',
+        );
+      }
+      model = resolvedModel;
+      instructions = await agent.getInstructions({ requestContext });
+    }
+    messageList.addSystem(instructions ?? null);
+    const prompt = modelPrompt(messageList);
+    abortSignal?.throwIfAborted();
+
+    let objectDigest: string | undefined;
+    let usage: GuardedObjectUsage | undefined;
+    const record = (
+      decision: 'allowed' | 'denied' | 'error',
+      channel: 'object' | 'answer' = 'object',
+      policyName?: string,
+    ) =>
+      audit.record({
+        actor,
+        action: 'agent.output.object',
+        decision,
+        resource: `agent:${agent.id}`,
+        detail: agentAuditDetail(requestContext, {
+          channel,
+          schemaDigest,
+          ...(objectDigest !== undefined ? { objectDigest } : {}),
+          repairs,
+          ...(usage !== undefined ? { usage } : {}),
+          ...(policyName !== undefined ? { policy: policyName } : {}),
+        }),
+      });
+
+    const result = await generateText(
+      model,
+      prompt,
+      jsonSchema,
+      bounds.maxObjectBytes,
+      abortSignal,
+    ).catch((error: unknown) => {
+      record('error');
+      throw error;
+    });
+    usage = result.usage;
+    if (result.text === undefined) {
+      record('error');
+      throw new GuardedStructuredOutputInvalidError(['$']);
+    }
+    const validated = await validateObject(result.text, schema, propertyNames);
+    if (!validated.valid) {
+      const { issues } = validated;
+      if (repairs === bounds.maxRepairs) {
+        record('error');
+        throw new GuardedStructuredOutputInvalidError(
+          issues.map(({ path }) => path),
+        );
+      }
+      attempts.push({
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: `Return valid JSON for the original schema. Issues: ${JSON.stringify(issues)}`,
+          },
+        ],
+      });
+      continue;
+    }
+    const { canonical } = validated;
+    if (!withinBytes(canonical.snapshot, bounds.maxObjectBytes)) {
+      record('error');
+      throw new GuardedStructuredOutputInvalidError(['$']);
+    }
+    objectDigest = await digest(canonical.snapshot);
+    abortSignal?.throwIfAborted();
+    const decision = await policy.evaluateOutputValue({
+      value: canonical.value,
+      requestContext,
+      actor,
+    });
+    if (decision.outcome === 'denied') {
+      record('denied', decision.channel, decision.policy);
+      throw new GuardedStructuredOutputRefusedError(
+        decision.policy,
+        decision.channel,
+      );
+    }
+    if (decision.outcome === 'error') {
+      record('error');
+      throw new Error('Guarded structured output policy evaluation failed');
+    }
+    abortSignal?.throwIfAborted();
+    if (memory) {
+      await saveExchange(
+        agent,
+        requestContext,
+        memory,
+        original,
+        canonical.snapshot,
+        abortSignal,
+      );
+    }
+    record('allowed');
+    return {
+      object: canonical.value,
+      schemaDigest,
+      objectDigest,
+      repairs,
+      ...(usage !== undefined ? { usage } : {}),
+    };
+  }
+  throw new GuardedStructuredOutputInvalidError(['$']);
+}
+
+async function saveExchange(
+  agent: Pick<StructuredCall['agent'], 'getMemory'>,
+  requestContext: RequestContext,
+  binding: NonNullable<GuardedAgentCallOptions['memory']>,
+  original: TextMessage[],
+  snapshot: string,
+  abortSignal?: AbortSignal,
+): Promise<void> {
+  const memory = await agent.getMemory({ requestContext });
+  if (!memory) return;
+  const memoryConfig = memory.getMergedThreadConfig();
+  if (memoryConfig.readOnly) return;
+  const threadId =
+    requestContext.get(MASTRA_THREAD_ID_KEY) ??
+    (typeof binding.thread === 'string' ? binding.thread : binding.thread.id);
+  const resourceId =
+    requestContext.get(MASTRA_RESOURCE_ID_KEY) ?? binding.resource;
+  if (
+    typeof threadId !== 'string' ||
+    !threadId ||
+    typeof resourceId !== 'string' ||
+    !resourceId
+  ) {
+    throw new TypeError(
+      'GuardedAgent: invalid memory binding in request context',
+    );
+  }
+  const thread = await memory.getThreadById({ threadId });
+  if (thread?.resourceId && thread.resourceId !== resourceId) {
+    throw new Error(
+      'GuardedAgent: memory thread belongs to a different resource',
+    );
+  }
+  abortSignal?.throwIfAborted();
+  if (!thread)
+    await memory.createThread({ threadId, resourceId, memoryConfig });
+  abortSignal?.throwIfAborted();
+  const messages: TextMessage[] = [
+    ...original,
+    { role: 'assistant', content: [{ type: 'text', text: snapshot }] },
+  ];
+  await memory.saveMessages({
+    memoryConfig,
+    messages: messages.map(
+      ({ role, content }): MastraDBMessage => ({
+        id: crypto.randomUUID(),
+        role,
+        threadId,
+        resourceId,
+        createdAt: new Date(),
+        content: { format: 2, parts: content },
+      }),
+    ),
+  });
+}

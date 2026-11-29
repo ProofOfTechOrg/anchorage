@@ -16,7 +16,7 @@ Mastra's `Agent` class handles model routing, provider normalization, and tool c
 
 | Policy | Status | Description |
 |---|---|---|
-| Output schema validation | Planned | Guarded `generate()` and `stream()` reject structured output because Mastra exposes parsed values before a wrapper gate can contain them; support requires a verified pre-persistence seam |
+| Output schema validation | Shipped | Opted-in guarded agents validate and evaluate structured `generate()` results before saving or returning them |
 | Content moderation | Partial | `PolicyEngine`, `piiSecrets()`, and `classifierPolicy()` ship; default prompt-injection and toxicity policies do not |
 | Quality scoring | Planned | Mastra construction-time scorers can pass through, but Anchorage adds no scoring policy or post-gate contract |
 
