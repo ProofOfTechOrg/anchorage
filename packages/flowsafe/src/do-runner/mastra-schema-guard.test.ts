@@ -564,7 +564,15 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
         `${descriptor.category} declares table ${descriptor.table} but reads something else`,
       ).toBe(true);
       // #then — and the table it declares is one the census accounts for.
-      expect(CENSUS.map((entry) => entry.table)).toContain(descriptor.table);
+      const accounting = CENSUS.find(
+        (entry) => entry.table === descriptor.table,
+      )?.accounting;
+      expect(accounting).toBeDefined();
+      expect(descriptor.class === 'informational').toBe(
+        accounting !== undefined &&
+          'category' in accounting &&
+          accounting.informational?.includes(descriptor.category) === true,
+      );
     }
   });
 

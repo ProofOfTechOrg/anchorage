@@ -187,17 +187,22 @@ Retries use these outcomes:
 
 - A matching nonpending generation returns its observed result without executing again
 - A modern-unbound `reserved` row with no snapshot can claim the same reserved run ID after the owning liveness probe confirms it is not live
-- A live `reserved` or `started` row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
-- A non-live `started` row with no snapshot returns `IDEMPOTENT_START_UNRESOLVABLE`
-- A `terminal` row whose snapshot expired returns `IDEMPOTENT_START_ALREADY_SETTLED`
+- A live `reserved`, `started`, or abandoned row with no snapshot returns `IDEMPOTENT_START_PENDING` and `pendingSince`
+- A non-live, unbound claim with no snapshot can reclaim its original run ID after five minutes or after maintenance abandons it
+- A non-live `started` row with no snapshot that cannot be reclaimed returns `IDEMPOTENT_START_UNRESOLVABLE`
+- A spent bound or legacy `terminal` row whose snapshot expired returns `IDEMPOTENT_START_ALREADY_SETTLED`
 
 Bound reservations compare namespace, workflow, run and execution token before classifying a snapshot as pending or a result. A replacement generation never supplies a replay or liveness answer for the original one. Valid pending snapshots are nonreplayable. Legacy nonterminal reservations remain unresolved; legacy terminal reservations stay spent. An unbound alias can bind a result observed in one authoritative read even if that snapshot disappears afterward; it returns that original value.
 
-`IDEMPOTENT_START_UNRESOLVABLE` is a point-in-time probe. A read can occur between the Worker-side claim and the run object learning that execution started, so re-probe before investigating or choosing a fresh key. For an agent start, [keep re-probing](durable-agents.md#use-the-lower-level-durable-wrapper) for at least seven minutes after its last activity. Flowsafe never starts another run automatically. A replayed suspended start returns the persisted `RunSummary` without the start response's `approval` and `approvals` fields; read `GET /runs/:workflowId/:runId` to reconcile approval state.
+`IDEMPOTENT_START_UNRESOLVABLE` is a point-in-time probe. A read can occur between the Worker-side claim and the run object learning that execution started, so re-probe before investigating or choosing a fresh key. For an agent start, [keep re-probing](durable-agents.md#use-the-lower-level-durable-wrapper) for at least seven minutes after its last activity. A replayed suspended start returns the persisted `RunSummary` without the start response's `approval` and `approvals` fields; read `GET /runs/:workflowId/:runId` to reconcile approval state.
 
 An agent stream can remain registered while Core finishes cleanup after a refused start. During that interval, retrying a released key returns pending without claiming it again. An unreadable liveness response returns `503` and leaves the reservation unchanged; it does not establish that the run is absent.
 
-The reservation remains valid for its retention horizon. Once the terminal reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
+Pass `{ signal }` as the sixth argument to `beginIdempotentStart` to cancel reservation admission. The workflow router uses the request signal, and trusted agent callers can pass `AgentThreadStartInput.signal`. When admission observes an abort, it releases any claim it acquired and returns `503` with `IDEMPOTENT_START_ABORTED`.
+
+An unbound reservation expires five minutes after its last update. Maintenance marks expired unbound reservations `terminal` in `open` and `draining`. The reservation reading exposes that shape as `abandoned`. A later claim must match the current reservation timestamp, so an expired caller cannot bind a claim that another caller reclaimed.
+
+The reservation remains valid for its retention horizon. Once a spent reservation is purged, the same key is fresh and can start another run. Keep the horizon at least as long as callers can retry.
 
 ## Durable state
 

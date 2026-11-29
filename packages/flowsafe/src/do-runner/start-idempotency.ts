@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A missing result cannot establish whether a claimed start had effects.
 
+import { EXECUTION_FENCE_TABLE } from '#deployment-identity-protocol';
 import {
   isExecutionPrincipalId,
   isExecutionPrincipalKind,
@@ -8,6 +9,7 @@ import {
 import { missingTableReadsEmpty } from './cause-chain.js';
 import { DoStatusError } from './do-status-error.js';
 import {
+  ExecutionFenceUnreadableError,
   InvalidExecutionIdentityError,
   normalizeMutationEpoch,
   normalizeStartExecutionIdentity,
@@ -15,12 +17,22 @@ import {
   RunAdmissionConflictError,
   type StartExecutionIdentity,
 } from './execution-admission.js';
-import type { ExecutionFenceWiring } from './execution-fence.js';
+import {
+  admitsDrainableExecution,
+  captureExecutionFenceAdmissionSchema,
+  ExecutionFencedError,
+  type ExecutionFenceStore,
+  type ExecutionFenceWiring,
+  executionFenceAdmissionSql,
+  executionFenceAdmissionValues,
+} from './execution-fence.js';
 import { isPathSafeId } from './path-safe-id.js';
 import {
   admissionReservationFromRow,
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   captureReservation,
   decodeStartReservationAdmissionResult,
+  isAbandonedReservation,
   isStartTargetKind,
   ReservationSchemaError,
   reservationFromRow,
@@ -40,11 +52,20 @@ import {
   type StartReservationState,
   type StartTargetKind,
   sameReservationIdentity,
+  UNBOUND_RESERVATION_EXPIRY_MS,
+  UNBOUND_RESERVATION_SQL,
   validateStartReservationAdmissionSchema,
 } from './start-reservation-contract.js';
+import { validateTablePrefix } from './table-prefix.js';
+import {
+  RUN_TERMINAL_SNAPSHOT_SQL,
+  RUN_TERMINAL_STATUSES,
+} from './workflow-snapshot-row.js';
 
 export {
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   decodeStartReservationAdmissionResult,
+  isAbandonedReservation,
   START_IDEMPOTENCY_DDL,
   START_IDEMPOTENCY_RUN_INDEX_DDL,
   START_IDEMPOTENCY_STATE_INDEX_DDL,
@@ -57,6 +78,7 @@ export {
   type StartReservationReading,
   type StartReservationState,
   type StartTargetKind,
+  UNBOUND_RESERVATION_EXPIRY_MS,
   validateStartReservationAdmissionSchema,
 } from './start-reservation-contract.js';
 
@@ -209,6 +231,16 @@ export class IdempotentStartPendingError extends DoStatusError {
   }
 }
 
+export class IdempotentStartAbortedError extends DoStatusError {
+  readonly status = 503;
+  readonly reason = { code: 'IDEMPOTENT_START_ABORTED' } as const;
+
+  constructor() {
+    super('idempotent start admission was aborted');
+    this.name = 'IdempotentStartAbortedError';
+  }
+}
+
 /**
  * The claim was taken, nothing persisted, and nothing is running.
  *
@@ -301,6 +333,7 @@ export class StartIdempotencyUnsupportedError extends DoStatusError {
 export type StartReservationRefusal =
   | StartReservationOwnerMismatchError
   | StartReservationTargetMismatchError
+  | IdempotentStartAbortedError
   | IdempotentStartPendingError
   | IdempotentStartUnresolvableError
   | IdempotentStartAlreadySettledError
@@ -308,18 +341,6 @@ export type StartReservationRefusal =
   | InvalidStartIdempotencyRequestError;
 
 /**
- * Recognize the five reservation-decision refusals:
- *
- * - `IDEMPOTENT_START_OWNER_MISMATCH` (403)
- * - `IDEMPOTENT_START_TARGET_MISMATCH` (409)
- * - `IDEMPOTENT_START_PENDING` (503)
- * - `IDEMPOTENT_START_UNRESOLVABLE` (409)
- * - `IDEMPOTENT_START_ALREADY_SETTLED` (409)
- *
- * The guard also recognizes `IDEMPOTENT_START_UNSUPPORTED` keyed admission
- * (503) and malformed reservation input (400,
- * `INVALID_START_IDEMPOTENCY_REQUEST`).
- *
  * Unsupported wiring remains in this guard because the keyed request is
  * intentionally refused at admission instead of being executed without its
  * exactly-once guarantee. `StartReservationUnreadableError` is deliberately
@@ -335,6 +356,7 @@ export function isStartReservationRefusal(
   return (
     error instanceof StartReservationOwnerMismatchError ||
     error instanceof StartReservationTargetMismatchError ||
+    error instanceof IdempotentStartAbortedError ||
     error instanceof IdempotentStartPendingError ||
     error instanceof IdempotentStartUnresolvableError ||
     error instanceof IdempotentStartAlreadySettledError ||
@@ -361,6 +383,20 @@ export interface StartIdempotencyStatement {
 
 /** How a surface is wired to the reservation store, or the typed opt-out. */
 export type StartIdempotencyWiring = StartIdempotencyStore | 'none';
+
+const BOUND_SETTLEMENT_PAGE_SIZE = 90;
+const BOUND_SETTLEMENT_MAX_PAGES = 4;
+const BOUND_SETTLEMENT_CANDIDATE_SQL = `state = 'started' AND start_token <> ''
+  AND start_workflow_id IS NOT NULL`;
+
+/**
+ * Position of the bound-reservation settlement pass: the `(updated_at, key)` of the
+ * last candidate it examined, which maintenance stores between passes.
+ */
+export interface BoundReservationSettlementCursor {
+  readonly updatedAt: number;
+  readonly key: string;
+}
 
 /**
  * Rows affected by a write, read from D1's `{ meta: { changes } }` envelope.
@@ -434,6 +470,13 @@ export class StartReservationUnreadableError extends DoStatusError {
  */
 function isMissingReservationTable(error: unknown): boolean {
   return missingTableReadsEmpty(error, START_IDEMPOTENCY_TABLE);
+}
+
+function assertSettlementAge(age: number, minimum: number): void {
+  if (!Number.isSafeInteger(age) || age < minimum)
+    throw new TypeError(
+      `olderThanMs must be a safe integer of at least ${minimum}`,
+    );
 }
 
 function assertKey(key: unknown): string {
@@ -704,7 +747,50 @@ export class StartIdempotencyStore {
   async releaseReservation(
     observed: StartReservationReading,
   ): Promise<boolean> {
-    const reservation = captureReservation(observed, 'started');
+    return (
+      (await this.#resetUnboundReservation(
+        captureReservation(observed, 'started'),
+      )) !== undefined
+    );
+  }
+
+  isExpiredUnboundReservation(reservation: StartReservationReading): boolean {
+    return (
+      reservation.binding.kind === 'unbound' &&
+      reservation.state !== 'terminal' &&
+      reservation.updatedAt <=
+        this.#reservationClock(reservation.key) - UNBOUND_RESERVATION_EXPIRY_MS
+    );
+  }
+
+  async reviveUnboundReservation(
+    observed: StartReservationReading,
+  ): Promise<StartReservationReading | undefined> {
+    const reservation = captureReservation(
+      observed,
+      observed.state === 'terminal' ? 'terminal' : 'nonterminal',
+    );
+    if (
+      !isAbandonedReservation(reservation) &&
+      !this.isExpiredUnboundReservation(reservation)
+    )
+      return undefined;
+    const revived = await this.#resetUnboundReservation(reservation);
+    if (revived) {
+      console.log(
+        JSON.stringify({
+          type: 'start-reservation-revived',
+          key: revived.key,
+          runId: revived.runId,
+        }),
+      );
+    }
+    return revived;
+  }
+
+  async #resetUnboundReservation(
+    reservation: StartReservationReading,
+  ): Promise<StartReservationReading | undefined> {
     const next = this.#nextReservationStamp(reservation);
     await this.#requireReservationSchema(reservation.key);
     let result: unknown;
@@ -716,7 +802,6 @@ export class StartIdempotencyStore {
            AND owner_kind = ? AND owner_id = ?
            AND target_kind = ? AND target_id = ? AND thread_id IS ?
            AND created_at = ? AND updated_at = ? AND state = ?
-           AND state = 'started'
            AND start_token = '' AND start_table_prefix IS NULL AND start_workflow_id IS NULL
          RETURNING *`,
         )
@@ -740,10 +825,7 @@ export class StartIdempotencyStore {
       });
     }
     try {
-      return (
-        reservationMutationResult(result, reservation, 'reserved', next) !==
-        undefined
-      );
+      return reservationMutationResult(result, reservation, 'reserved', next);
     } catch (error) {
       throw new StartReservationUnreadableError(reservation.key, {
         cause: error,
@@ -963,6 +1045,243 @@ export class StartIdempotencyStore {
         cause: error,
       });
     }
+  }
+
+  async abandonUnboundReservations({
+    olderThanMs,
+    key,
+    fence,
+    principal = 'maintenance',
+  }: {
+    olderThanMs: number;
+    key?: string;
+    fence: ExecutionFenceStore;
+    principal?: string;
+  }): Promise<number> {
+    assertSettlementAge(olderThanMs, UNBOUND_RESERVATION_EXPIRY_MS);
+    const safeKey = key === undefined ? undefined : assertKey(key);
+    if ((await this.#schemaStage()) !== 3) return 0;
+    const now = this.#reservationClock(safeKey ?? 'abandon-unbound');
+    return this.#settleExpiredReservations(fence, {
+      bindings: [
+        now,
+        now - olderThanMs,
+        ...(safeKey === undefined ? [] : [safeKey]),
+      ],
+      eligibility: `state IN ('reserved', 'started') AND ${UNBOUND_RESERVATION_SQL}
+        ${safeKey === undefined ? '' : 'AND key = ?3'}`,
+      audit: (row, observed) => ({
+        type: 'start-reservation-abandoned',
+        key: row.key,
+        ownerKind: row.owner.kind,
+        ownerId: row.owner.id,
+        targetKind: row.targetKind,
+        targetId: row.targetId,
+        ageMs: now - observed.updated_at,
+        principal,
+      }),
+    });
+  }
+
+  async settleOrphanedBoundReservations({
+    tablePrefix,
+    olderThanMs,
+    fence,
+    settleAbsentWorkflowRuns = false,
+    cursor,
+    onPage,
+  }: {
+    tablePrefix?: string;
+    olderThanMs: number;
+    fence: ExecutionFenceStore;
+    settleAbsentWorkflowRuns?: boolean;
+    cursor?: BoundReservationSettlementCursor;
+    onPage?: (
+      settled: number,
+      next: BoundReservationSettlementCursor | undefined,
+    ) => void | Promise<void>;
+  }): Promise<number> {
+    assertSettlementAge(olderThanMs, BOUND_RESERVATION_SETTLEMENT_AGE_MS);
+    const prefix = validateTablePrefix(tablePrefix)?.toLowerCase() ?? '';
+    if ((await this.#schemaStage()) !== 3) return 0;
+    const now = this.#reservationClock('settle-orphaned-bound');
+    const cutoff = now - olderThanMs;
+    const snapshotTable = `${prefix}mastra_workflow_snapshot`;
+    const tableExists =
+      "SELECT 1 FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ? COLLATE NOCASE";
+    const { results: tables } = await this.#db
+      .prepare(tableExists)
+      .bind(snapshotTable)
+      .all();
+    if (!tables.length && !settleAbsentWorkflowRuns) return 0;
+    const matchingRun = `SELECT 1 FROM "${snapshotTable}" AS s
+      WHERE s.workflow_name = r.start_workflow_id AND s.run_id = r.run_id`;
+    const terminal = RUN_TERMINAL_SNAPSHOT_SQL.replace(
+      /\bsnapshot\b/g,
+      's.snapshot',
+    );
+    const exists = `EXISTS (${matchingRun})`;
+    const hasRunOrAbsenceProof = settleAbsentWorkflowRuns
+      ? `(${exists} OR r.target_kind = 'workflow')`
+      : exists;
+    const eligibleRun = tables.length
+      ? `${hasRunOrAbsenceProof} AND NOT EXISTS (${matchingRun}
+        AND CASE WHEN json_valid(s.snapshot) THEN (${terminal}) IS NOT TRUE ELSE 1 END)`
+      : `r.target_kind = 'workflow' AND NOT EXISTS (${tableExists})`;
+
+    let settled = 0;
+    for (let page = 0; page < BOUND_SETTLEMENT_MAX_PAGES; page += 1) {
+      const result = await this.#db
+        .prepare(`SELECT key, updated_at FROM ${START_IDEMPOTENCY_TABLE}
+          WHERE updated_at <= ?1 AND start_table_prefix IS ?2
+          AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
+          ${cursor ? 'AND (updated_at, key) > (?3, ?4)' : ''}
+          ORDER BY updated_at, key LIMIT ${BOUND_SETTLEMENT_PAGE_SIZE}`)
+        .bind(cutoff, prefix, ...(cursor ? [cursor.updatedAt, cursor.key] : []))
+        .all();
+      const candidates = reservationResultRows(result).map((row) => {
+        if (
+          !isPathSafeId(row.key) ||
+          typeof row.updated_at !== 'number' ||
+          !Number.isFinite(row.updated_at)
+        )
+          throw new Error('bound settlement candidate is malformed');
+        return { key: row.key, updatedAt: row.updated_at };
+      });
+      const last = candidates.at(-1);
+      if (last === undefined) {
+        if (cursor) await onPage?.(0, undefined);
+        break;
+      }
+      const count = await this.#settleExpiredReservations(fence, {
+        bindings: [
+          now,
+          cutoff,
+          prefix,
+          JSON.stringify(candidates.map(({ key }) => key)),
+          ...(tables.length ? RUN_TERMINAL_STATUSES : [snapshotTable]),
+        ],
+        candidateKeysParameter: '?4',
+        eligibility: `start_table_prefix IS ?3 AND ${BOUND_SETTLEMENT_CANDIDATE_SQL}
+          AND ${eligibleRun}`,
+        runState: tables.length
+          ? `CASE WHEN ${exists} THEN 'terminal' ELSE 'absent' END`
+          : "'absent'",
+        audit: (row, observed) => ({
+          type: 'start-reservation-orphan-settled',
+          key: row.key,
+          runId: row.runId,
+          runState: observed.run_state,
+          ageMs: now - observed.updated_at,
+        }),
+      });
+      settled += count;
+      cursor =
+        candidates.length === BOUND_SETTLEMENT_PAGE_SIZE ? last : undefined;
+      await onPage?.(count, cursor);
+      if (!cursor) break;
+    }
+    return settled;
+  }
+
+  async #settleExpiredReservations(
+    fence: ExecutionFenceStore,
+    {
+      bindings,
+      eligibility,
+      candidateKeysParameter,
+      runState = 'NULL',
+      audit,
+    }: {
+      bindings: readonly unknown[];
+      eligibility: string;
+      candidateKeysParameter?: string;
+      runState?: string;
+      audit: (
+        row: StartReservationReading,
+        observed: {
+          updated_at: number;
+          run_state: 'terminal' | 'absent' | null;
+        },
+      ) => object;
+    },
+  ): Promise<number> {
+    if (!fence.usesDatabase(this.#db))
+      throw new ExecutionFenceUnreadableError(
+        'reservation settlement fence uses a different database',
+      );
+    const observed = await fence.readForAdmission();
+    if (!admitsDrainableExecution(observed.reading))
+      throw new ExecutionFencedError(observed.reading.state);
+    const schema = await captureExecutionFenceAdmissionSchema(
+      await this.#db
+        .prepare(`PRAGMA table_xinfo(${EXECUTION_FENCE_TABLE})`)
+        .all(),
+    );
+    const semantic = executionFenceAdmissionValues(observed);
+    const values = [...bindings];
+    const bind = (value: unknown) => {
+      values.push(value);
+      return `?${values.length}`;
+    };
+    const gate = executionFenceAdmissionSql({
+      callerEpoch: bind(observed.reading.mutationEpoch),
+      semantic: semantic.map(bind),
+      schema: bind(schema),
+      statePredicate: "f.state IN ('open', 'draining')",
+    });
+    // CROSS JOIN makes the bounded list drive the snapshot checks.
+    const candidates = candidateKeysParameter
+      ? `json_each(${candidateKeysParameter}) AS candidates
+          CROSS JOIN ${START_IDEMPOTENCY_TABLE} AS r ON r.key = candidates.value`
+      : `${START_IDEMPOTENCY_TABLE} AS r`;
+    // Materialize the pre-write timestamps for the audit in the same statement as the CAS.
+    const result = await this.#db
+      .prepare(`WITH eligible AS MATERIALIZED (
+      SELECT r.key, r.updated_at, ${runState} AS run_state FROM ${candidates}
+      WHERE updated_at <= ?2 AND ${eligibility} AND ${gate}
+    )
+    UPDATE ${START_IDEMPOTENCY_TABLE} SET state = 'terminal', updated_at = ?1
+    WHERE key IN (SELECT key FROM eligible)
+    RETURNING *,
+      (SELECT updated_at FROM eligible WHERE eligible.key = ${START_IDEMPOTENCY_TABLE}.key) AS previous_updated_at,
+      (SELECT run_state FROM eligible WHERE eligible.key = ${START_IDEMPOTENCY_TABLE}.key) AS run_state`)
+      .bind(...values)
+      .all();
+    const rows = reservationResultRows(result);
+    if (rows.length === 0) {
+      const after = await fence.readForAdmission();
+      if (!admitsDrainableExecution(after.reading))
+        throw new ExecutionFencedError(after.reading.state);
+      if (
+        executionFenceAdmissionValues(after).some(
+          (value, index) => value !== semantic[index],
+        )
+      )
+        throw new ExecutionFenceUnreadableError(
+          'execution fence changed during reservation settlement',
+        );
+    }
+    for (const raw of rows) {
+      const row = admissionReservationFromRow(raw, 3);
+      const { previous_updated_at, run_state } = raw;
+      if (
+        typeof previous_updated_at !== 'number' ||
+        !Number.isFinite(previous_updated_at) ||
+        (run_state !== null &&
+          run_state !== 'terminal' &&
+          run_state !== 'absent')
+      )
+        throw new Error(
+          'reservation settlement returned an invalid observation',
+        );
+      console.log(
+        JSON.stringify(
+          audit(row, { updated_at: previous_updated_at, run_state }),
+        ),
+      );
+    }
+    return rows.length;
   }
 
   #reservationClock(key: string): number {
@@ -1215,13 +1534,19 @@ export type IdempotentStartDecision<T> =
   | { kind: 'start'; reservation: StartReservationReading }
   | { kind: 'replay'; reservation: StartReservationReading; persisted: T };
 
+function throwIfStartAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new IdempotentStartAbortedError();
+}
+
 export async function beginIdempotentStart<T>(
   store: StartIdempotencyStore,
   request: StartReservationRequest,
   surface: IdempotentStartSurface<T>,
   fence?: ExecutionFenceWiring,
   mutationEpoch?: number,
+  options?: { signal?: AbortSignal },
 ): Promise<IdempotentStartDecision<T>> {
+  const signal = options?.signal;
   const capturedRequest = captureStartRequest(request);
   const epoch = normalizeMutationEpoch(mutationEpoch);
   const { persisted, live } = surface;
@@ -1246,7 +1571,9 @@ export async function beginIdempotentStart<T>(
       /* A failed observation cannot authorize nomination. */
     }
   }
+  throwIfStartAborted(signal);
   const { reservation, created } = await store.reserve(capturedRequest);
+  throwIfStartAborted(signal);
   let decision: IdempotentStartDecision<T>;
   // A creator can read back another caller's released reservation.
   if (
@@ -1256,15 +1583,22 @@ export async function beginIdempotentStart<T>(
     reservation.updatedAt === reservation.createdAt
   ) {
     const claimed = await store.claimReservation(reservation);
-    if (claimed !== undefined) return { kind: 'start', reservation: claimed };
-    decision = await resolveLostClaim(store, reservation, capturedSurface);
+    decision =
+      claimed === undefined
+        ? await resolveLostClaim(store, reservation, capturedSurface, signal)
+        : { kind: 'start', reservation: claimed };
   } else
     decision = await resolveExistingReservation(
       store,
       reservation,
       capturedSurface,
       true,
+      signal,
     );
+  if (decision.kind === 'start' && signal?.aborted) {
+    await store.releaseReservation(decision.reservation);
+    throw new IdempotentStartAbortedError();
+  }
   if (
     decision.kind === 'replay' &&
     proof !== undefined &&
@@ -1359,6 +1693,7 @@ async function resolveExistingReservation<T>(
   observed: StartReservationReading,
   surface: IdempotentStartSurface<T>,
   mayClaim: boolean,
+  signal: AbortSignal | undefined,
 ): Promise<IdempotentStartDecision<T>> {
   if (observed.binding.kind === 'legacy') {
     if (observed.state === 'terminal')
@@ -1368,6 +1703,8 @@ async function resolveExistingReservation<T>(
   const value = await surface.persisted(observed);
   if (value !== undefined) {
     const persisted = decodePersistedStart(value, observed);
+    if (isAbandonedReservation(observed))
+      throw new IdempotentStartPendingError(observed);
     if (
       observed.binding.kind === 'bound' &&
       !sameReservationExecution(observed, persisted.execution)
@@ -1383,24 +1720,33 @@ async function resolveExistingReservation<T>(
           reservation: observed,
           persisted: persisted.value,
         };
-      if (observed.state === 'terminal')
-        throw new IdempotentStartAlreadySettledError(observed);
       const reservation = await store.associateReservation(
         observed,
         persisted.execution,
       );
       return { kind: 'replay', reservation, persisted: persisted.value };
     }
-  } else if (
-    mayClaim &&
-    observed.state === 'reserved' &&
-    observed.binding.kind === 'unbound'
-  ) {
-    if (await surface.live(observed))
-      throw new IdempotentStartPendingError(observed);
-    const claimed = await store.claimReservation(observed);
-    if (claimed !== undefined) return { kind: 'start', reservation: claimed };
-    return resolveLostClaim(store, observed, surface);
+  } else if (observed.binding.kind === 'unbound') {
+    const revive =
+      isAbandonedReservation(observed) ||
+      store.isExpiredUnboundReservation(observed);
+    if (revive || (mayClaim && observed.state === 'reserved')) {
+      if (await surface.live(observed))
+        throw new IdempotentStartPendingError(observed);
+      throwIfStartAborted(signal);
+      const candidate = revive
+        ? await store.reviveUnboundReservation(observed)
+        : observed;
+      if (!mayClaim)
+        throw new IdempotentStartUnresolvableError(candidate ?? observed);
+      if (candidate !== undefined) {
+        throwIfStartAborted(signal);
+        const claimed = await store.claimReservation(candidate);
+        if (claimed !== undefined)
+          return { kind: 'start', reservation: claimed };
+      }
+      return resolveLostClaim(store, observed, surface, signal);
+    }
   }
   if (observed.state === 'terminal')
     throw new IdempotentStartAlreadySettledError(observed);
@@ -1413,11 +1759,12 @@ async function resolveLostClaim<T>(
   store: StartIdempotencyStore,
   observed: StartReservationReading,
   surface: IdempotentStartSurface<T>,
+  signal: AbortSignal | undefined,
 ): Promise<IdempotentStartDecision<T>> {
   const current = await store.readForAdmission(observed.key);
   if (current === undefined || !sameReservationIdentity(current, observed))
     throw new StartReservationUnreadableError(observed.key);
-  return resolveExistingReservation(store, current, surface, false);
+  return resolveExistingReservation(store, current, surface, false, signal);
 }
 
 /**

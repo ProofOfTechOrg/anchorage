@@ -3920,6 +3920,165 @@ describe('createFlowsafeWorker drain inventory', () => {
   });
 });
 
+describe('unprogressable settlement', () => {
+  const ADMIN_SECRET = 'maintenance-admin-secret-0000000002';
+  const NOW = 1_800_000_000_000;
+
+  function request(body?: object, authorized = true): Request {
+    return new Request('http://host/admin/settle-unprogressable', {
+      method: 'POST',
+      headers: authorized ? { authorization: `Bearer ${ADMIN_SECRET}` } : {},
+      body: body === undefined ? null : JSON.stringify(body),
+    });
+  }
+
+  async function settlementFixture() {
+    const { env, ctx } = makeEnv();
+    env.MAINTENANCE_ADMIN_SECRET = ADMIN_SECRET;
+    const fence = executionFenceFor(env.DB);
+    await fence.seed('open');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW - 901_000);
+    const store = startIdempotencyFor(env.DB);
+    for (const key of ['abandoned', 'other', 'bound']) {
+      const { reservation } = await store.reserve({
+        key,
+        owner: { kind: 'human', id: 'operator' },
+        targetKind: 'workflow',
+        targetId: 'wf',
+        mintRunId: () => key,
+      });
+      const claim = await store.claimReservation(reservation);
+      if (!claim) throw new Error('missing fixture claim');
+      if (key === 'bound')
+        await store.bindPreparedStart(claim, {
+          tablePrefix: '',
+          workflowId: 'wf',
+          runId: key,
+          startToken: 'generation',
+          owner: claim.owner,
+          target: { kind: 'workflow', id: 'wf' },
+        });
+    }
+    await env.DB.prepare(`CREATE TABLE mastra_workflow_snapshot (
+      workflow_name TEXT, run_id TEXT, resourceId TEXT, snapshot TEXT, createdAt TEXT, updatedAt TEXT
+    )`).run();
+    clock.mockReturnValue(NOW);
+    return { env, ctx, store, fence, clock };
+  }
+
+  it('authenticates before settling reservations and running a remote expiry pass', async () => {
+    const { env, ctx, store, fence } = await settlementFixture();
+    const tick = vi.fn(async () => ({ settled: 2 }));
+    const worker = makeWorker({ remoteStepExpiryTick: () => tick });
+    const unauthenticated = await worker.fetch(
+      request(undefined, false),
+      env,
+      ctx,
+    );
+    expect(unauthenticated.status).toBe(401);
+    expect(await unauthenticated.json()).toEqual({
+      error: 'authentication required',
+    });
+    expect(await store.read('abandoned')).toMatchObject({ state: 'started' });
+    expect(tick).not.toHaveBeenCalled();
+
+    await fence.transition({ expected: 'open', next: 'draining' });
+    const response = await worker.fetch(
+      request({ key: 'abandoned', olderThanMs: 300_000 }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      abandoned: 1,
+      settledBound: 1,
+      remoteSteps: { settled: 2 },
+    });
+    expect(await store.read('abandoned')).toMatchObject({
+      state: 'terminal',
+      abandoned: true,
+    });
+    expect(await store.read('bound')).toMatchObject({
+      state: 'terminal',
+      abandoned: false,
+    });
+    expect(await store.read('other')).toMatchObject({ state: 'started' });
+    expect(tick).toHaveBeenCalledOnce();
+
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    const locked = await worker.fetch(request(), env, ctx);
+    expect(locked.status).toBe(503);
+    expect(await locked.json()).toMatchObject({
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await store.read('other')).toMatchObject({ state: 'started' });
+    expect(tick).toHaveBeenCalledOnce();
+  });
+
+  it('reports committed abandonment when the bound settlement is fenced', async () => {
+    const { env, ctx, store, fence } = await settlementFixture();
+    await fence.transition({ expected: 'open', next: 'draining' });
+    const abandon = store.abandonUnboundReservations.bind(store);
+    vi.spyOn(store, 'abandonUnboundReservations').mockImplementationOnce(
+      async (options) => {
+        const count = await abandon(options);
+        await fence.transition({
+          expected: 'draining',
+          next: 'migration-locked',
+        });
+        return count;
+      },
+    );
+    const response = await makeWorker().fetch(
+      request({ key: 'abandoned' }),
+      env,
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      abandoned: 1,
+      settledBound: 0,
+      reason: { code: 'EXECUTION_FENCED', state: 'migration-locked' },
+    });
+    expect(await store.read('abandoned')).toMatchObject({ abandoned: true });
+    expect(await store.read('bound')).toMatchObject({ state: 'started' });
+  });
+
+  it('settles in the purge duty and retains abandoned keys for the configured horizon', async () => {
+    const { env, store, fence, clock } = await settlementFixture();
+    env.RUN_RETENTION_DAYS = '0';
+    env.START_IDEMPOTENCY_RETENTION_DAYS = '1';
+    const worker = makeWorker();
+    const context = retentionContext();
+
+    await fence.transition({ expected: 'open', next: 'draining' });
+    await fence.transition({ expected: 'draining', next: 'migration-locked' });
+    await expect(
+      worker.runMaintenanceDuty('purge', env, context),
+    ).resolves.toMatchObject({ ok: true });
+    expect(await store.read('abandoned')).toMatchObject({ state: 'started' });
+
+    await fence.transition({ expected: 'migration-locked', next: 'open' });
+    await expect(
+      worker.runMaintenanceDuty('purge', env, context),
+    ).resolves.toMatchObject({ ok: true });
+    expect(await store.read('abandoned')).toMatchObject({
+      state: 'terminal',
+      abandoned: true,
+      updatedAt: NOW,
+    });
+    expect(await store.read('bound')).toMatchObject({
+      state: 'terminal',
+      abandoned: false,
+    });
+    clock.mockReturnValue(NOW + 86_400_001);
+    await expect(
+      worker.runMaintenanceDuty('purge', env, context),
+    ).resolves.toMatchObject({ ok: true });
+    expect(await store.read('abandoned')).toBeUndefined();
+  });
+});
+
 describe('proof activation Worker composition', () => {
   it.each([
     '',

@@ -323,6 +323,7 @@ async function startIdempotently(
   workflowId: string,
   body: StartBody,
   rawKey: unknown,
+  signal: AbortSignal,
 ): Promise<IdempotentStartResult> {
   const wiring = options.startIdempotency;
   if (wiring === 'none') throw new StartIdempotencyUnsupportedError();
@@ -351,6 +352,7 @@ async function startIdempotently(
     },
     wiring.executionFence,
     mutationEpoch,
+    { signal },
   );
   if (decision.kind === 'replay') {
     return { summary: decision.persisted, replayed: true };
@@ -540,6 +542,7 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
                 startTarget,
                 body,
                 body.idempotencyKey,
+                request.signal,
               );
         if (summary.status !== 'suspended') return json(summary);
         if (replayed) {

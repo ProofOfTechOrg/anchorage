@@ -71,7 +71,9 @@ import {
 import {
   START_IDEMPOTENCY_TABLE,
   START_RESERVATION_STATES,
-} from './start-idempotency.js';
+  UNBOUND_RESERVATION_EXPIRY_MS,
+  UNBOUND_RESERVATION_SQL,
+} from './start-reservation-contract.js';
 import { validateTablePrefix } from './table-prefix.js';
 
 /**
@@ -130,6 +132,7 @@ export const INVENTORY_CATEGORIES = [
   'schedules',
   'signal-subscriptions',
   'expired-remote-steps',
+  'abandoned-start-reservations',
 ] as const;
 
 /** One inventory category's name. */
@@ -374,7 +377,10 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
   {
     table: START_IDEMPOTENCY_TABLE,
     purpose: 'owner-bound start reservations — one row per idempotency key',
-    accounting: { category: 'start-reservations' },
+    accounting: {
+      category: 'start-reservations',
+      informational: ['abandoned-start-reservations'],
+    },
   },
 ];
 
@@ -587,6 +593,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: REMOTE_STEP_TABLE,
       holds:
         'remote invocations closed without an applied result or expired, unconsumed invocations whose runs are terminal or gone',
+    },
+    {
+      category: 'abandoned-start-reservations',
+      class: 'informational',
+      table: START_IDEMPOTENCY_TABLE,
+      holds: 'an expired or abandoned reservation awaiting a run binding',
     },
   ];
 
@@ -918,7 +930,10 @@ export class DeploymentInventory {
     const query =
       category === 'remote-steps' || category === 'expired-remote-steps'
         ? await this.#remoteStepQuery(category)
-        : this.#queryFor(category);
+        : category === 'start-reservations' ||
+            category === 'abandoned-start-reservations'
+          ? await this.#startReservationQuery(category)
+          : this.#queryFor(category);
     const table = this.#tableFor(descriptor);
     const cursor = parseCursor(options.cursor, category, query.key.length);
     const limit = clampLimit(options.limit);
@@ -982,6 +997,39 @@ export class DeploymentInventory {
     return descriptor.table.startsWith('mastra_')
       ? `${this.#prefix}${descriptor.table}`
       : descriptor.table;
+  }
+
+  async #startReservationQuery(
+    category: 'start-reservations' | 'abandoned-start-reservations',
+  ): Promise<CategoryQuery> {
+    const base = this.#queryFor('start-reservations');
+    const { results } = await this.#db
+      .prepare('SELECT name FROM pragma_table_xinfo(?)')
+      .bind(START_IDEMPOTENCY_TABLE)
+      .all<{ name: unknown }>();
+    const columns = new Set(results.map(({ name }) => name));
+    const hasBinding = [
+      'start_token',
+      'start_table_prefix',
+      'start_workflow_id',
+    ].every((column) => columns.has(column));
+    const cutoff = this.#now() - UNBOUND_RESERVATION_EXPIRY_MS;
+    if (category === 'abandoned-start-reservations')
+      return {
+        ...base,
+        detail: [...base.detail, 'created_at'],
+        where: hasBinding
+          ? `${UNBOUND_RESERVATION_SQL} AND (state = 'terminal' OR updated_at <= ?)`
+          : '0',
+        binds: hasBinding ? [cutoff] : [],
+      };
+    return hasBinding
+      ? {
+          ...base,
+          where: `${base.where} AND NOT (${UNBOUND_RESERVATION_SQL} AND updated_at <= ?)`,
+          binds: [...base.binds, cutoff],
+        }
+      : base;
   }
 
   async #remoteStepQuery(
@@ -1231,6 +1279,7 @@ export class DeploymentInventory {
           where: 'reservation_token IS NOT NULL',
           binds: [],
         };
+      case 'abandoned-start-reservations':
       case 'start-reservations': {
         // Everything except 'terminal' — derived from the reservation state
         // list rather than spelled, so a new state joins this category by

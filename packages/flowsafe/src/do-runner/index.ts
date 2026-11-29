@@ -35,6 +35,7 @@ export {
   createD1Storage,
   d1Changes,
   NOTIFICATION_TTL_PURGE_TABLES,
+  purgeAbandonedStartReservations,
   purgeExpiredBackgroundTasks,
   purgeExpiredNotifications,
   purgeExpiredScheduleTriggers,
@@ -301,6 +302,7 @@ export { resolveScheduleStartOwner } from './schedule-source.js';
 // with them because — unlike the fence's — this table is created by the store
 // itself, so there is only ever one definition of it to import.
 export type {
+  BoundReservationSettlementCursor,
   IdempotentStartDecision,
   IdempotentStartSurface,
   PersistedStartResult,
@@ -319,11 +321,14 @@ export type {
   StartTargetKind,
 } from './start-idempotency.js';
 export {
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   beginIdempotentStart,
+  IdempotentStartAbortedError,
   IdempotentStartAlreadySettledError,
   IdempotentStartPendingError,
   IdempotentStartUnresolvableError,
   InvalidStartIdempotencyRequestError,
+  isAbandonedReservation,
   isStartReservationRefusal,
   requireStartIdempotency,
   START_IDEMPOTENCY_DDL,
@@ -341,6 +346,7 @@ export {
   // reasoning as executionFenceFor: two stores over two bindings are two tables
   // answering the same key.
   startIdempotencyFor,
+  UNBOUND_RESERVATION_EXPIRY_MS,
 } from './start-idempotency.js';
 export type {
   RejectedSuspensionDeadline,

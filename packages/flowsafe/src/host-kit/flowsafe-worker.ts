@@ -31,7 +31,10 @@ import {
   type InfrastructureAuditEnvelope,
 } from '../audit-export/index.js';
 import { parseRunRetentionCursor } from '../do-runner/d1-storage.js';
-import { credentialsMatch } from '../do-runner/deployment-identity.js';
+import {
+  credentialsMatch,
+  isDatabaseBinding,
+} from '../do-runner/deployment-identity.js';
 import { isRefusalStatus, refusalBody } from '../do-runner/do-status-error.js';
 import type { DurableObjectRunLifecycleHooks } from '../do-runner/durable-object.js';
 import {
@@ -51,16 +54,20 @@ import type {
 import {
   admitsDrainableExecution,
   assertExecutionFenceState,
+  BOUND_RESERVATION_SETTLEMENT_AGE_MS,
   DEPLOYMENT_IDENTITY_HEADER,
   DeploymentIdentityError,
   DeploymentInventory,
   DoStatusError,
   deploymentIdentityHeaders,
+  ExecutionFencedError,
   ensureDeploymentIdentityBindings,
   executionFenceFor,
   executionFenceReadingPayload,
   InvalidInventoryRequestError,
+  isExecutionFenceRefusal,
   isInventoryCategory,
+  purgeAbandonedStartReservations,
   purgeExpiredBackgroundTasks,
   purgeExpiredNotifications,
   purgeExpiredScheduleTriggers,
@@ -70,10 +77,12 @@ import {
   START_IDEMPOTENCY_TABLE,
   startIdempotencyFor,
   sweepExpiredRunDeadlines,
+  UNBOUND_RESERVATION_EXPIRY_MS,
   verifyDurableObjectDeploymentIdentity,
   verifyDurableObjectDeploymentRequest,
 } from '../do-runner/index.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import type { BoundReservationSettlementCursor } from '../do-runner/start-idempotency.js';
 import { validateTablePrefix } from '../do-runner/table-prefix.js';
 import { readBoundedBody } from '../http-body.js';
 import {
@@ -843,6 +852,10 @@ export interface MaintenanceDutyContext {
  */
 export interface MaintenancePurgeDutyContext extends MaintenanceDutyContext {
   advanceRetentionCursor(cursor: RunRetentionCursor): Promise<void>;
+  boundReservationCursor?: BoundReservationSettlementCursor;
+  advanceBoundReservationCursor?(
+    cursor: BoundReservationSettlementCursor | undefined,
+  ): Promise<void>;
 }
 
 const RETENTION_CURSOR_SEAM_REASON =
@@ -1281,6 +1294,138 @@ async function inventoryAdminResponse<Env extends FlowsafeWorkerEnv>(
   }
 }
 
+const SETTLE_UNPROGRESSABLE_PATH = '/admin/settle-unprogressable';
+const SETTLE_UNPROGRESSABLE_SURFACE = 'unprogressable settlement';
+
+interface StartReservationSettlementCounts {
+  abandoned: number;
+  settledBound: number;
+}
+
+async function settleStartReservations(
+  env: FlowsafeWorkerEnv,
+  tablePrefix: string | undefined,
+  options: { olderThanMs: number; key?: string; principal?: string },
+  counts: StartReservationSettlementCounts,
+  cursor: BoundReservationSettlementCursor | undefined,
+  advanceCursor: (
+    cursor: BoundReservationSettlementCursor | undefined,
+  ) => void | Promise<void>,
+): Promise<void> {
+  const store = startIdempotencyForEnv(env);
+  const fence = executionFenceForEnv(env);
+  counts.abandoned = await store.abandonUnboundReservations({
+    ...options,
+    fence,
+  });
+  await store.settleOrphanedBoundReservations({
+    fence,
+    tablePrefix,
+    // The workflow DO requires a fenced runtime when it verifies its D1
+    // binding. Custom thread runtimes need separate evidence.
+    settleAbsentWorkflowRuns: isDatabaseBinding(env.DB),
+    cursor,
+    onPage: (settled, next) => {
+      counts.settledBound += settled;
+      return advanceCursor(next);
+    },
+    olderThanMs: Math.max(
+      options.olderThanMs,
+      BOUND_RESERVATION_SETTLEMENT_AGE_MS,
+    ),
+  });
+}
+
+async function settlementAdminResponse<Env extends FlowsafeWorkerEnv>(
+  request: Request,
+  env: Env,
+  tablePrefix: string | undefined,
+  remoteStepExpiryTick: FlowsafeWorkerConfig<Env>['remoteStepExpiryTick'],
+  cursors: WeakMap<Env['DB'], BoundReservationSettlementCursor>,
+): Promise<Response | null> {
+  if (new URL(request.url).pathname !== SETTLE_UNPROGRESSABLE_PATH) return null;
+  if (request.method !== 'POST')
+    return json({ error: 'method not allowed' }, 405);
+  const gate = await authorizeAdminCredential(request, env, {
+    surface: SETTLE_UNPROGRESSABLE_SURFACE,
+    delegateCapability: false,
+  });
+  if (!gate.authorized) return gate.response;
+
+  const raw = await readBoundedBody(request, 4_096);
+  if (!raw.ok)
+    return json(
+      { error: 'a JSON object body is required' },
+      raw.reason === 'payload-too-large' ? 413 : 400,
+    );
+  let parsed: unknown;
+  try {
+    parsed = raw.text === '' ? {} : JSON.parse(raw.text);
+  } catch {
+    return json({ error: 'a JSON object body is required' }, 400);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+    return json({ error: 'a JSON object body is required' }, 400);
+  const { olderThanMs = UNBOUND_RESERVATION_EXPIRY_MS, key } = parsed as {
+    olderThanMs?: unknown;
+    key?: unknown;
+  };
+  if (
+    typeof olderThanMs !== 'number' ||
+    !Number.isSafeInteger(olderThanMs) ||
+    olderThanMs < UNBOUND_RESERVATION_EXPIRY_MS
+  )
+    return json(
+      {
+        error: `olderThanMs must be a safe integer of at least ${UNBOUND_RESERVATION_EXPIRY_MS}`,
+      },
+      400,
+    );
+  if (key !== undefined && !isPathSafeId(key))
+    return json({ error: 'key must be a URL-path-safe identifier' }, 400);
+
+  const counts = { abandoned: 0, settledBound: 0 };
+  try {
+    const fence = executionFenceForEnv(env);
+    const reading = await fence.read();
+    if (!admitsDrainableExecution(reading))
+      throw new ExecutionFencedError(reading.state);
+    await settleStartReservations(
+      env,
+      tablePrefix,
+      { olderThanMs, key, principal: SETTLE_UNPROGRESSABLE_SURFACE },
+      counts,
+      cursors.get(env.DB),
+      (next) => {
+        if (next) cursors.set(env.DB, next);
+        else cursors.delete(env.DB);
+      },
+    );
+    if (!remoteStepExpiryTick) return json(counts);
+
+    const after = await fence.read();
+    if (!admitsDrainableExecution(after))
+      throw new ExecutionFencedError(after.state);
+    return json({ ...counts, remoteSteps: await remoteStepExpiryTick(env)() });
+  } catch (error) {
+    if (isExecutionFenceRefusal(error)) {
+      const refusal = refusalBody(error.message, error.reason);
+      return counts.abandoned > 0 || counts.settledBound > 0
+        ? json({ ...counts, ...refusal })
+        : json(refusal, error.status);
+    }
+    if (error instanceof DoStatusError && isRefusalStatus(error.status))
+      return json(refusalBody(error.message, error.reason), error.status);
+    console.error(
+      JSON.stringify({
+        type: 'unprogressable-settlement-admin-error',
+        reason: hostErrorText(error, true),
+      }),
+    );
+    return json({ error: 'unprogressable settlement failed' }, 500);
+  }
+}
+
 export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
   config: FlowsafeWorkerConfig<Env>,
 ): FlowsafeWorker<Env> {
@@ -1290,6 +1435,10 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
     config.storageTablePrefix,
     'storageTablePrefix',
   );
+  const adminSettlementCursors = new WeakMap<
+    Env['DB'],
+    BoundReservationSettlementCursor
+  >();
   // Authenticate before constructing request-scoped services.
   const buildContexts = (
     env: Env,
@@ -1379,6 +1528,49 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         }),
       );
     };
+    const settlements = { abandoned: 0, settledBound: 0 };
+    try {
+      await settleStartReservations(
+        env,
+        storageTablePrefix,
+        {
+          olderThanMs: UNBOUND_RESERVATION_EXPIRY_MS,
+        },
+        settlements,
+        context.advanceBoundReservationCursor
+          ? context.boundReservationCursor
+          : undefined,
+        (next) => context.advanceBoundReservationCursor?.(next),
+      );
+    } catch (error) {
+      if (isExecutionFenceRefusal(error)) {
+        console.log(
+          JSON.stringify({
+            type: 'maintenance-idle',
+            surface: 'start-reservation-abandon',
+            trigger,
+            reason: error.reason,
+          }),
+        );
+      } else recordFailure('start-reservation-abandon', error);
+    }
+    const dayMs = 24 * 60 * 60 * 1_000;
+    const ttlMs =
+      numberVar(env.RUN_RETENTION_DAYS, 30, 'RUN_RETENTION_DAYS', {
+        allowZero: true,
+      }) * dayMs;
+    const startIdempotencyTtlMs =
+      env.START_IDEMPOTENCY_RETENTION_DAYS === undefined
+        ? undefined
+        : numberVar(
+            env.START_IDEMPOTENCY_RETENTION_DAYS,
+            30,
+            'START_IDEMPOTENCY_RETENTION_DAYS',
+            {
+              allowZero: true,
+            },
+          ) * dayMs;
+    const now = Date.now();
     let purged: number | undefined;
     try {
       const advanceCursor = context.advanceRetentionCursor;
@@ -1409,37 +1601,28 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
       purged = await purgeExpiredWorkflowRuns(retentionDb, {
         cursor,
         advanceCursor,
-        // allowZero: RUN_RETENTION_DAYS=0 means "purge terminal runs now".
-        ttlMs:
-          numberVar(env.RUN_RETENTION_DAYS, 30, 'RUN_RETENTION_DAYS', {
-            allowZero: true,
-          }) *
-          24 *
-          60 *
-          60 *
-          1000,
+        ttlMs,
+        now: () => now,
         artifactStore,
         tablePrefix: storageTablePrefix,
         resourceOwnerTable: RESOURCE_OWNERSHIP_TABLE,
         startIdempotencyTable: START_IDEMPOTENCY_TABLE,
-        ...(env.START_IDEMPOTENCY_RETENTION_DAYS === undefined
-          ? {}
-          : {
-              startIdempotencyTtlMs:
-                numberVar(
-                  env.START_IDEMPOTENCY_RETENTION_DAYS,
-                  30,
-                  'START_IDEMPOTENCY_RETENTION_DAYS',
-                  { allowZero: true },
-                ) *
-                24 *
-                60 *
-                60 *
-                1000,
-            }),
+        startIdempotencyTtlMs,
       });
     } catch (error) {
       recordFailure('retention-purge', error);
+    }
+    let abandonedStartReservationsPurged: number | undefined;
+    try {
+      abandonedStartReservationsPurged = await purgeAbandonedStartReservations(
+        env.DB,
+        {
+          table: START_IDEMPOTENCY_TABLE,
+          keyCutoff: now - Math.max(ttlMs, startIdempotencyTtlMs ?? ttlMs),
+        },
+      );
+    } catch (error) {
+      recordFailure('start-reservation-abandoned-purge', error);
     }
     const approvalPurge = await runApprovalRetentionPurge({
       store: approvalStoreFactoryFor(env.DB, storageTablePrefix).store(),
@@ -1548,6 +1731,9 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
         trigger,
         purged,
         approvalsPurged,
+        abandonedStartReservations: settlements.abandoned,
+        settledBoundStartReservations: settlements.settledBound,
+        abandonedStartReservationsPurged,
         threadsPurged,
         threadMessagesPurged,
         backgroundTasksCompletedPurged: backgroundTasksPurged?.completed,
@@ -1697,6 +1883,15 @@ export function createFlowsafeWorker<Env extends FlowsafeWorkerEnv>(
           storageTablePrefix,
         );
         if (inventoryAdmin) return inventoryAdmin;
+
+        const settlementAdmin = await settlementAdminResponse(
+          request,
+          env,
+          storageTablePrefix,
+          config.remoteStepExpiryTick,
+          adminSettlementCursors,
+        );
+        if (settlementAdmin) return settlementAdmin;
 
         const waitUntil = (promise: Promise<unknown>): void =>
           ctx.waitUntil(promise);
@@ -2001,6 +2196,8 @@ const MAINTENANCE_DEADLINE_CURSOR_KEY =
   'flowsafe:maintenance-deadline-cursor:v1';
 const MAINTENANCE_RUN_RETENTION_CURSOR_KEY =
   'flowsafe:maintenance-run-retention-cursor:v1';
+const MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY =
+  'flowsafe:maintenance-bound-reservation-cursor:v1';
 const DUTY_ORDER = [
   'deadline',
   'sweep',
@@ -2055,6 +2252,7 @@ export function createFlowsafeMaintenanceDurableObject<
     }
   }
   const worker = createFlowsafeWorker(config);
+  const boundReservationCursorKey = `${MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY}:${config.storageTablePrefix?.toLowerCase() ?? ''}`;
 
   return class FlowsafeMaintenanceDurableObject {
     readonly #state: MaintenanceDurableObjectState;
@@ -2357,12 +2555,21 @@ export function createFlowsafeMaintenanceDurableObject<
             }),
         });
       } else if (duty === 'purge') {
-        const retentionCursor =
-          await this.#state.storage.get<RunRetentionCursor>(
+        const [retentionCursor, boundReservationCursor] = await Promise.all([
+          this.#state.storage.get<RunRetentionCursor>(
             MAINTENANCE_RUN_RETENTION_CURSOR_KEY,
-          );
+          ),
+          this.#state.storage.get<BoundReservationSettlementCursor | null>(
+            boundReservationCursorKey,
+          ),
+        ]);
         outcome = await worker.runMaintenanceDuty(duty, this.#env, {
           ...(retentionCursor === undefined ? {} : { retentionCursor }),
+          boundReservationCursor: boundReservationCursor ?? undefined,
+          advanceBoundReservationCursor: (cursor) =>
+            this.#state.storage.transaction((transaction) =>
+              transaction.put(boundReservationCursorKey, cursor ?? null),
+            ),
           advanceRetentionCursor: (cursor) =>
             this.#state.storage.transaction(async (transaction) => {
               await transaction.put(
