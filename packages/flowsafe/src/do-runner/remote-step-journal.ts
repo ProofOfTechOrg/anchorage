@@ -165,6 +165,43 @@ const RUN_CAN_USE_RESULT = 'remote step run can still use a result';
 const TERMINAL_SNAPSHOT_SQL = `CASE WHEN json_valid(snapshot)
   THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS TRUE ELSE 0 END`;
 
+const SNAPSHOT_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
+const SNAPSHOT_DEADLINE_PATH = `${SNAPSHOT_LIFECYCLE_PATH}.deadlineAt`;
+// SQLite and the runtime can read different values from duplicate JSON keys.
+const AGENT_RUN_CAN_USE_RESULT_SQL = `CASE WHEN json_valid(snapshot) THEN
+  NOT (${TERMINAL_SNAPSHOT_SQL})
+  AND json_extract(snapshot, '$.status') IN (
+    'running', 'suspended', 'waiting', 'paused', 'waiting_callback', 'waiting_signal',
+    'retry_wait', 'cancelled', 'timed_out'
+  )
+  AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'status') = 1
+  AND (SELECT count(*) FROM json_each(snapshot) WHERE key COLLATE BINARY = 'requestContext') <= 1
+  AND (SELECT count(*) FROM json_each(snapshot, '$.requestContext') WHERE key COLLATE BINARY = '${RUN_LIFECYCLE_CONTEXT_KEY}') <= 1
+  AND (SELECT count(*) FROM json_each(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}') WHERE key COLLATE BINARY = 'deadlineAt') <= 1
+  AND (
+    json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}') IS NULL
+    OR (
+      json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}') = 'object'
+      AND json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.version') = 1
+      AND json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.revision') BETWEEN 1 AND 9007199254740991
+      AND json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.revision') = CAST(
+        json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.revision') AS INTEGER
+      )
+      AND (
+        json_type(snapshot, '${SNAPSHOT_DEADLINE_PATH}') IS NULL
+        OR (
+          json_type(snapshot, '${SNAPSHOT_DEADLINE_PATH}') IN ('integer', 'real')
+          AND json_extract(snapshot, '${SNAPSHOT_DEADLINE_PATH}') > ?
+          AND json_extract(snapshot, '${SNAPSHOT_DEADLINE_PATH}') <= 9007199254740991
+          AND json_extract(snapshot, '${SNAPSHOT_DEADLINE_PATH}') = CAST(
+            json_extract(snapshot, '${SNAPSHOT_DEADLINE_PATH}') AS INTEGER
+          )
+        )
+      )
+    )
+  )
+  ELSE 0 END`;
+
 function remoteStepTableSql(name: string, version: 4 | 5 = 5): string {
   return `CREATE TABLE IF NOT EXISTS ${name} (
         invocation_id TEXT PRIMARY KEY,
@@ -678,6 +715,15 @@ function assertResultCanBeRecorded(row: JournalRow): void {
     (row.status === 'failed' || row.status === 'settled')
   )
     throw new RemoteStepRefusal(409, INVOCATION_SETTLED);
+}
+
+function assertWorkflowResultDeadline(row: JournalRow, now: number): void {
+  if (
+    row.target_kind === 'workflow' &&
+    row.result_json === null &&
+    row.deadline_at <= now
+  )
+    throw new RemoteStepRefusal(409, 'remote step deadline elapsed');
 }
 
 function decodeNotificationOperation(
@@ -1941,14 +1987,15 @@ export class RemoteStepJournal {
           503,
           'remote step run status is unreadable',
         );
-      const workflowWithoutDeadline =
-        stored.target_kind === 'workflow' && summary.deadlineAt === undefined;
       if (
-        !workflowWithoutDeadline &&
+        stored.target_kind === 'agent' &&
         !(summary.deadlineAt !== undefined && summary.deadlineAt <= now)
       )
         throw new RemoteStepRefusal(409, RUN_CAN_USE_RESULT);
-      suspendedRun = workflowWithoutDeadline && summary.status === 'suspended';
+      suspendedRun =
+        stored.target_kind === 'workflow' &&
+        summary.deadlineAt === undefined &&
+        summary.status === 'suspended';
     }
 
     const bindings = [
@@ -2020,6 +2067,7 @@ export class RemoteStepJournal {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new RemoteStepRefusal(400, 'remote step expiry limit is malformed');
     const now = this.#now();
+    const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
     const result: RemoteStepExpirySweepResult = {
       settled: 0,
       replayed: 0,
@@ -2030,13 +2078,25 @@ export class RemoteStepJournal {
     let after: { deadline_at: number; invocation_id: string } | undefined;
     let firstFailure: { error: unknown } | undefined;
     for (let page = 0; page < 10 && result.settled < limit; page += 1) {
-      const bindings = [this.#deploymentId, this.#tablePrefix, now];
+      const bindings = [
+        this.#deploymentId,
+        this.#tablePrefix,
+        now,
+        ...RUN_TERMINAL_STATUSES,
+        now,
+      ];
       const keyset = after ? 'AND (deadline_at, invocation_id) > (?, ?)' : '';
       if (after) bindings.push(after.deadline_at, after.invocation_id);
       const { results: candidates } = await this.#db
-        .prepare(`SELECT deadline_at, invocation_id FROM ${REMOTE_STEP_TABLE}
+        .prepare(`SELECT deadline_at, invocation_id FROM ${REMOTE_STEP_TABLE} AS i
           WHERE deployment_id = ? AND table_prefix = ? AND status IN ('pending', 'dispatched')
-            AND result_json IS NULL AND operation_state IS NULL AND deadline_at <= ? ${keyset}
+            AND result_json IS NULL AND operation_state IS NULL AND deadline_at <= ?
+            AND (target_kind IS NOT 'agent' OR NOT EXISTS (
+              SELECT 1 FROM ${snapshotTable}
+              WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                AND (${AGENT_RUN_CAN_USE_RESULT_SQL})
+            ))
+            ${keyset}
           ORDER BY deadline_at, invocation_id LIMIT ?`)
         .bind(...bindings, limit)
         .all<{ deadline_at: number; invocation_id: string }>()
@@ -2075,10 +2135,7 @@ export class RemoteStepJournal {
             error.message === RUN_CAN_USE_RESULT
           ) {
             result.skippedLiveRun += 1;
-          } else if (
-            error instanceof DoStatusError &&
-            (error.status === 409 || error.status === 503)
-          ) {
+          } else if (error instanceof DoStatusError && error.status === 409) {
             result.refused += 1;
           } else {
             firstFailure ??= { error };
@@ -2325,6 +2382,7 @@ export class RemoteStepJournal {
       return { kind: 'replay' as const, resultJson, resultDigest };
     };
     if (stored.result_json !== null) return replay(stored);
+    assertWorkflowResultDeadline(stored, this.#now());
     if ('targetKind' in invocation) {
       if (!this.#verifyWorkflowCompletion)
         throw new RemoteStepRefusal(
@@ -2345,6 +2403,7 @@ export class RemoteStepJournal {
         evidenceJson,
       });
     }
+    const now = this.#now();
     const result = await this.#db
       .prepare(`UPDATE ${REMOTE_STEP_TABLE}
         SET result_json = ?, result_digest = ?, quiescence_digest = ?,
@@ -2353,14 +2412,16 @@ export class RemoteStepJournal {
         WHERE invocation_id = ? AND permit_digest = ?
           AND permit_consumed_at IS NOT NULL AND result_json IS NULL
           AND status = 'dispatched'
+          AND (target_kind <> 'workflow' OR deadline_at > ?)
         RETURNING *`)
       .bind(
         resultJson,
         resultDigest,
         quiescenceDigest,
-        this.#now(),
+        now,
         invocationId,
         permitDigest,
+        now,
       )
       .all();
     if (rowResult(result))
@@ -2374,6 +2435,7 @@ export class RemoteStepJournal {
     if (!after)
       throw new RemoteStepRefusal(503, 'remote step result is unreadable');
     assertResultCanBeRecorded(after);
+    assertWorkflowResultDeadline(after, now);
     return replay(after);
   }
 
@@ -2841,7 +2903,7 @@ export class RemoteStepJournal {
       invocation.permitEpoch ?? null,
       stored.write_revision,
       stored.write_generation,
-      invocation.deadlineAt,
+      now,
       invocation.workflowId,
       invocation.runId,
       snapshot,
@@ -2857,7 +2919,7 @@ export class RemoteStepJournal {
           AND start_token = ? AND principal_json = ? AND step_path = ?
           AND suspended_at = ? AND resume_count = ? AND request_json = ? AND request_digest = ?
           AND result_digest = ? AND permit_generation = ? AND permit_epoch IS ?
-          AND write_revision = ? AND write_generation = ? AND deadline_at = ?
+          AND write_revision = ? AND write_generation = ? AND deadline_at > ?
           AND status = 'result-retained'
           AND EXISTS (SELECT 1 FROM "${invocation.tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND snapshot = ?

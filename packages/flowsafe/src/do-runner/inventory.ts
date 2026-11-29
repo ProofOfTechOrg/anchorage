@@ -586,7 +586,7 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       class: 'informational',
       table: REMOTE_STEP_TABLE,
       holds:
-        'remote invocations closed without an applied result or expired invocations whose runs are terminal or gone',
+        'remote invocations closed without an applied result or expired, unconsumed invocations whose runs are terminal or gone',
     },
   ];
 
@@ -1016,6 +1016,7 @@ export class DeploymentInventory {
     const expired = `(${hasOperations ? 'operation_state IS NULL AND ' : ''}(
       (status = 'failed' AND settlement_outcome IN ('deadline-expired', 'terminal-not-success'))
       OR (status IN ('pending', 'dispatched') AND result_json IS NULL AND deadline_at <= ?
+        AND permit_consumed_at IS NULL
         AND table_prefix = ? ${noLiveRun}))) IS TRUE`;
     const binds = [
       now,

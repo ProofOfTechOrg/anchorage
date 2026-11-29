@@ -322,11 +322,11 @@ describe('remote step journal dispatch admission', () => {
       setWorkflowNow: (value: number) => {
         now = value;
       },
-      retainWorkflowResult: async () => {
+      retainWorkflowResult: async (deadlineAt = 10_000) => {
         const writer = journal();
         const invocation = await writer.registerWorkflow(
           address,
-          10_000,
+          deadlineAt,
           PRINCIPAL,
         );
         const permit = await writer.issuePermit(invocation.invocationId, 1_000);
@@ -561,81 +561,143 @@ describe('remote step journal dispatch admission', () => {
     expect(readStart).not.toHaveBeenCalled();
   });
 
-  it('keeps accepting and claiming late workflow results until the run deadline', async () => {
+  it('refuses to claim a retained workflow result at the invocation deadline', async () => {
     const h = await workflowFixture();
     const journal = h.journal();
-    const live = { ...h.summary({ query: 'first' }), deadlineAt: 3_000 };
-    h.setSummary(live);
-    const first = await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
-    const permit = await journal.issuePermit(first.invocationId, 500);
-    const consumed = await journal.consumePermit(permit);
-    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    h.setSummary({ ...h.summary({ query: 'first' }), deadlineAt: 3_000 });
+    const invocation = await h.retainWorkflowResult(2_000);
     h.setWorkflowNow(2_000);
     await expect(
-      journal.settleExpiredInvocation(first.invocationId),
-    ).rejects.toMatchObject({
-      status: 409,
-      message: 'remote step run can still use a result',
+      journal.claimWorkflowResume(invocation.invocationId, 100),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await journal.getWorkflow(invocation.invocationId)).toMatchObject({
+      status: 'result-retained',
     });
-    expect(await journal.settleExpiredInvocations({ limit: 1 })).toMatchObject({
-      settled: 0,
-      skippedLiveRun: 1,
-    });
-    expect(
-      await journal.recordResult(
-        first.invocationId,
+  });
+
+  it.each([
+    'before verification',
+    'during verification',
+  ] as const)('refuses a new workflow result when its invocation expires %s and settles the row', async (expiry) => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    h.setSummary({ ...h.summary({ query: 'first' }), deadlineAt: 3_000 });
+    const invocation = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    const permit = await journal.issuePermit(invocation.invocationId, 500);
+    const consumed = await journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    if (expiry === 'before verification') {
+      h.setWorkflowNow(2_000);
+    } else {
+      h.verifyWorkflowCompletion.mockImplementationOnce(async () => {
+        h.setWorkflowNow(2_000);
+      });
+    }
+    await expect(
+      journal.recordResult(
+        invocation.invocationId,
         consumed.rawPermit,
         '{"answer":42}',
         '{"receipt":"verified"}',
       ),
-    ).toMatchObject({ kind: 'recorded' });
-    expect(await journal.claimWorkflowResume(first.invocationId, 100)).toEqual(
-      expect.any(String),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(h.verifyWorkflowCompletion).toHaveBeenCalledTimes(
+      expiry === 'before verification' ? 0 : 1,
     );
-
-    h.setSummary({
-      ...h.summary({ query: 'second' }),
-      deadlineAt: 3_000,
-      suspendedAt: { execute: 2_000 },
-    });
-    const second = await journal.registerWorkflow(h.address, 2_300, PRINCIPAL);
-    h.setWorkflowNow(3_000);
     expect(await journal.settleExpiredInvocations({ limit: 1 })).toMatchObject({
       settled: 1,
       skippedLiveRun: 0,
       suspendedRuns: 0,
     });
-    expect(await journal.getWorkflow(second.invocationId)).toMatchObject({
+    expect(await journal.getWorkflow(invocation.invocationId)).toMatchObject({
       status: 'failed',
       settlementOutcome: 'deadline-expired',
     });
   });
 
-  it('pages past a live agent with no run deadline to settle a later expired candidate', async () => {
+  it.each([
+    undefined,
+    3_000,
+  ])('settles an expired invocation behind eleven live agent rows with run deadline %s', async (deadlineAt) => {
     const h = await fixture();
-    const live = await h.journal.register(ADDRESS, 2_000, PRINCIPAL);
-    const address = { ...ADDRESS, runId: 'orphan-run' };
-    h.sqlite
-      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
-      .run(address.workflowId, address.runId, '{"status":"suspended"}');
     const summary = await h.runtime.authoritativeStatus(
       ADDRESS.workflowId,
       ADDRESS.runId,
     );
     if (!summary) throw new Error('expected a suspended run');
-    h.setSummary({ ...summary, runId: address.runId });
-    const orphan = await h.journal.register(address, 2_100, PRINCIPAL);
+    if (deadlineAt !== undefined) {
+      h.sqlite.prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?').run(
+        JSON.stringify({
+          status: 'suspended',
+          requestContext: {
+            'flowsafe.runLifecycle': { version: 1, revision: 1, deadlineAt },
+          },
+        }),
+      );
+    }
+    const live = [];
+    for (let index = 0; index < 11; index += 1) {
+      h.setSummary({
+        ...summary,
+        ...(deadlineAt === undefined ? {} : { deadlineAt }),
+        suspendedAt: { 'durable-agentic-execution': 500 + index },
+      });
+      live.push(await h.journal.register(ADDRESS, 2_000, PRINCIPAL));
+    }
+    const address = { ...ADDRESS, runId: 'due-run' };
+    const dueSummary = { ...summary, runId: address.runId, deadlineAt: 2_200 };
     h.sqlite
-      .prepare('DELETE FROM mastra_workflow_snapshot WHERE run_id = ?')
-      .run(address.runId);
-    h.setSummary(summary);
-    h.setNow(2_100);
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(
+        address.workflowId,
+        address.runId,
+        JSON.stringify({
+          status: 'suspended',
+          requestContext: {
+            'flowsafe.runLifecycle': {
+              version: 1,
+              revision: 1,
+              deadlineAt: 2_200,
+            },
+          },
+        }),
+      );
+    h.setSummary(dueSummary);
+    const due = await h.journal.register(address, 2_100, PRINCIPAL);
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockImplementation(
+      async (_workflowId, runId) =>
+        runId === address.runId
+          ? dueSummary
+          : { ...summary, ...(deadlineAt === undefined ? {} : { deadlineAt }) },
+    );
+    h.setNow(2_200);
     expect(
       await h.journal.settleExpiredInvocations({ limit: 1 }),
-    ).toMatchObject({ settled: 1, skippedLiveRun: 1 });
-    expect(await h.journal.get(live.invocationId)).toEqual(live);
-    expect(await h.journal.get(orphan.invocationId)).toMatchObject({
+    ).toMatchObject({ settled: 1, skippedLiveRun: 0 });
+    expect(
+      await Promise.all(
+        live.map(({ invocationId }) => h.journal.get(invocationId)),
+      ),
+    ).toEqual(live);
+    expect(await h.journal.get(due.invocationId)).toMatchObject({
       status: 'failed',
+    });
+  });
+
+  it('fails the sweep when an expired invocation has unreadable run status', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockResolvedValue(null);
+    h.setWorkflowNow(2_000);
+    await expect(
+      journal.settleExpiredInvocations({ limit: 1 }),
+    ).rejects.toMatchObject({
+      status: 503,
     });
   });
 

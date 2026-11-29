@@ -596,9 +596,12 @@ describe('deployment drain inventory', () => {
       consumedAt: NOW - 1,
     });
     await h.fence.transition({ expected: 'open', next: 'draining' });
-    expect(
-      await h.journal.settleExpiredInvocations({ limit: 1 }),
-    ).toMatchObject({ settled: 1 });
+    expect(await h.inventory.read('remote-steps')).toMatchObject({
+      entries: [{ key: ['expired'] }],
+    });
+    expect(await h.journal.settleExpiredInvocation('expired')).toMatchObject({
+      kind: 'settled',
+    });
 
     for (const now of [NOW, NOW + 60_000]) {
       h.setNow(now);

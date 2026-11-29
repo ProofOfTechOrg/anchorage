@@ -558,7 +558,7 @@ A valid conditional miss returns `409` with `reason.code: 'FENCE_CAS_CONFLICT'`,
 
 `GET /admin/inventory` returns an index or one keyset-paginated category selected with `?category&cursor&limit`. The index identifies each category as `work`, `standing`, or `informational`. A drain requires work to finish. Standing configuration remains available for reconciliation, and informational records remain available for inspection.
 
-`expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation on a live run remains `remote-steps` work until settlement. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
+`expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open, unconsumed invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation with a consumed permit or a live run remains `remote-steps` work until settlement. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
 
 When expiry settles an invocation for a suspended workflow with no run deadline, the maintenance log records `remote-step-expired-run-suspended`. The workflow still appears under `runs`. Terminate it to clear that remaining work.
 

@@ -196,7 +196,7 @@ Monitor `nextDeadlineAt`, `lastDeadlineAt`, `lastDeadlineAttemptAt`, and `lastDe
 
 ### Settle expired remote steps
 
-Use `RemoteStepJournal.settleExpiredInvocation(invocationId)` for one invocation or `settleExpiredInvocations({ limit })` for a batch. Settlement records `failed` with `settlementOutcome: 'deadline-expired'` and preserves the permit audit. It applies to an expired invocation without a retained result once its run can no longer use a result. A live workflow with a later run deadline can still accept and resume from a late result until that run deadline elapses.
+Use `RemoteStepJournal.settleExpiredInvocation(invocationId)` for one invocation or `settleExpiredInvocations({ limit })` for a batch. Settlement records `failed` with `settlementOutcome: 'deadline-expired'` and preserves the permit audit. An open workflow invocation without a retained result becomes eligible for settlement at its own deadline. At that deadline, the journal refuses new workflow results and resume claims. A live agent run may still use a late result while its run deadline is in the future or unset.
 
 Configure the `remoteStepExpiry` maintenance duty to sweep the journal. See the [maintenance configuration](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/deployment-reference.md#alarm-driven-maintenance) and [drain inventory](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#http-surface-inside-the-object).
 
