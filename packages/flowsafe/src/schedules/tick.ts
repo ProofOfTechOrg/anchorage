@@ -333,6 +333,8 @@ export type ScheduleTickDispatchRef =
 export interface ScheduleTickStatusResult {
   runId?: string;
   status?: string;
+  /** Status in the agent topology's threadless start envelope. */
+  summary?: { status?: string };
   dispatchReceipt?: ScheduleAgentDispatchReceipt;
 }
 
@@ -1058,7 +1060,17 @@ interface ScheduleTickPass {
 export function createScheduleTick(
   options: ScheduleTickOptions,
 ): () => Promise<ScheduleTickResult> {
-  const { store, start, admit } = options;
+  const { store, start, admit, defaultOverlapPolicy } = options;
+  if (
+    defaultOverlapPolicy !== undefined &&
+    defaultOverlapPolicy !== 'allow' &&
+    defaultOverlapPolicy !== 'skip' &&
+    defaultOverlapPolicy !== 'queue_one'
+  ) {
+    throw new RangeError(
+      'defaultOverlapPolicy must be allow, skip, or queue_one',
+    );
+  }
   const now = options.now ?? Date.now;
   const limit = nonnegativeSafeInteger(
     options.limit ?? 100,
@@ -1769,8 +1781,20 @@ export function createScheduleTick(
     if (storedRef === undefined) return false;
     const dispatch = storedDispatchRef(storedRef)?.ref;
     if (!dispatch || dispatch.scheduleId !== scheduleId) return true;
-    const summary = await options.status(dispatch);
-    return summary !== undefined && !isTerminalRunStatus(summary.status);
+    const threadlessAgentStart =
+      dispatch.target === 'agent' && dispatch.mode === 'start';
+    let answer: ScheduleTickStatusResult | undefined;
+    try {
+      answer = await options.status(dispatch);
+    } catch (error) {
+      if (threadlessAgentStart && statusOf(error) === 404) return false;
+      throw error;
+    }
+    if (answer === undefined) return false;
+    const status = threadlessAgentStart
+      ? (answer.summary?.status ?? answer.status)
+      : answer.status;
+    return !isTerminalRunStatus(status);
   };
 
   const fireOne = async (
@@ -1783,15 +1807,15 @@ export function createScheduleTick(
     const storedTarget = schedule.target;
     const targetType = auditTargetOfKind(storedTarget.type);
     const oneOff = schedule.at !== undefined;
-    const heldFireAt =
-      !oneOff && schedule.nextFireAt > at ? schedule.heldFireAt : undefined;
+    const heldOnly =
+      !oneOff && schedule.heldFireAt !== undefined && schedule.nextFireAt > at;
     let plan: ScheduleFirePlan;
     let nextEligibleFireAt: number;
     try {
       plan = planScheduleFire(
-        heldFireAt === undefined
-          ? schedule
-          : { ...schedule, catchUp: undefined, jitterMs: undefined },
+        heldOnly
+          ? { ...schedule, catchUp: undefined, jitterMs: undefined }
+          : schedule,
         at,
       );
       nextEligibleFireAt = plan.fire.nominal;
@@ -1813,15 +1837,6 @@ export function createScheduleTick(
       );
       return;
     }
-    if (plan.catchUpEnumerationCapped) {
-      console.warn(
-        JSON.stringify({
-          type: 'schedule-catch-up-enumeration-capped',
-          scheduleId: schedule.id,
-        }),
-      );
-    }
-
     let creatorRole: ApprovalRole | undefined;
     try {
       creatorRole = scheduleCreatorRole(schedule);
@@ -1829,6 +1844,58 @@ export function createScheduleTick(
       // Legacy rows without a creator role can be claimed for audit.
     }
     const preflight = targetPreflight(schedule.id, storedTarget, creatorRole);
+    const policy =
+      !oneOff &&
+      'target' in preflight &&
+      (preflight.target.type === 'workflow' ||
+        preflight.target.threadId === undefined)
+        ? (schedule.overlapPolicy ?? defaultOverlapPolicy)
+        : undefined;
+    const checkOverlap = policy === 'skip' || policy === 'queue_one';
+    const recordOverlapSkip = async (reason: string): Promise<void> => {
+      result.skipped += 1;
+      await auditOrLog(
+        {
+          scheduleId: schedule.id,
+          target: targetType,
+          outcome: 'skipped',
+          reason,
+        },
+        undefined,
+      );
+    };
+    let previousActive = false;
+    if (checkOverlap) {
+      if (!store.latestDispatchedTrigger) {
+        await recordOverlapSkip('overlap-unsupported');
+        return;
+      }
+      const statusStartedAt = performance.now();
+      if (statusStartedAt >= pass.deadline) return 'budget-spent';
+      const statusDeadline = statusStartedAt + statusTimeoutMs;
+      const deadline = Math.min(statusDeadline, pass.deadline);
+      const active = await withDeadline(
+        () => previousRunActive(schedule.id, deadline),
+        deadline,
+      ).catch(() => true);
+      if (active === DEADLINE_EXPIRED && pass.deadline < statusDeadline) {
+        return 'budget-spent';
+      }
+      previousActive = active !== false;
+      if (previousActive && schedule.nextFireAt > at) return;
+    }
+
+    // Claiming a hold leaves the newer due time armed for the next overlap check.
+    const heldFireAt =
+      !oneOff && !previousActive ? schedule.heldFireAt : undefined;
+    if (heldFireAt === undefined && plan.catchUpEnumerationCapped) {
+      console.warn(
+        JSON.stringify({
+          type: 'schedule-catch-up-enumeration-capped',
+          scheduleId: schedule.id,
+        }),
+      );
+    }
     const owner = await options.ownership?.owner('schedule', schedule.id);
     const scheduleOrigin: ScheduleOrigin = {
       id: schedule.id,
@@ -1846,7 +1913,8 @@ export function createScheduleTick(
       scheduledFireAt: heldFireAt ?? plan.fire.nominal,
       timing: oneOff ? 'at' : 'cron',
     };
-    const { dropped, successor } = plan;
+    const { successor } = plan;
+    const dropped = heldFireAt === undefined ? plan.dropped : undefined;
     if (dropped) {
       if (performance.now() >= pass.deadline) return 'budget-spent';
       const event = { scheduleId: schedule.id, target: targetType };
@@ -1927,81 +1995,42 @@ export function createScheduleTick(
       });
 
     const dispatchId = mintPathSafeId('scheduleTrigger');
-    const policy =
-      !oneOff &&
-      'target' in preflight &&
-      (preflight.target.type === 'workflow' ||
-        preflight.target.threadId === undefined)
-        ? (schedule.overlapPolicy ?? options.defaultOverlapPolicy)
-        : undefined;
-    let expectedLastRunId: string | null | undefined;
-    if (policy === 'skip' || policy === 'queue_one') {
-      const recordOverlapSkip = async (reason: string): Promise<void> => {
-        result.skipped += 1;
-        await auditOrLog(
-          {
-            scheduleId: schedule.id,
-            target: targetType,
-            outcome: 'skipped',
-            reason,
-          },
-          undefined,
-        );
+    if (previousActive) {
+      const overlapAdvance = {
+        ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
+        scheduleId: schedule.id,
+        ...advance,
       };
-      if (!store.latestDispatchedTrigger) {
-        await recordOverlapSkip('overlap-unsupported');
-        return;
-      }
-      const statusStartedAt = performance.now();
-      if (statusStartedAt >= pass.deadline) return 'budget-spent';
-      const statusDeadline = statusStartedAt + statusTimeoutMs;
-      const deadline = Math.min(statusDeadline, pass.deadline);
-      const active = await withDeadline(
-        () => previousRunActive(schedule.id, deadline),
-        deadline,
-      ).catch(() => true);
-      if (active === DEADLINE_EXPIRED && pass.deadline < statusDeadline) {
-        return 'budget-spent';
-      }
-      if (active !== false) {
-        if (heldFireAt !== undefined) return;
-        const overlapAdvance = {
-          ...(mutationEpoch === undefined ? {} : { mutationEpoch }),
-          scheduleId: schedule.id,
-          ...advance,
-        };
-        if (policy === 'queue_one' && schedule.heldFireAt === undefined) {
-          if (!store.holdScheduleFire || !store.listHeldSchedules) {
-            await recordOverlapSkip('overlap-unsupported');
-          } else {
-            const held = await store.holdScheduleFire({
-              ...overlapAdvance,
-              heldFireAt: scheduleOrigin.scheduledFireAt,
-            });
-            if (!held) await recordLostFire(result, schedule.id, targetType);
-          }
-        } else if (!store.skipScheduleFire) {
+      if (policy === 'queue_one' && schedule.heldFireAt === undefined) {
+        if (!store.holdScheduleFire || !store.listHeldSchedules) {
           await recordOverlapSkip('overlap-unsupported');
         } else {
-          const skipped = await store.skipScheduleFire({
+          const held = await store.holdScheduleFire({
             ...overlapAdvance,
-            admissionRefusals: 0,
-            trigger: {
-              id: dispatchId,
-              scheduleId: schedule.id,
-              runId: null,
-              scheduledFireAt: scheduleOrigin.scheduledFireAt,
-              actualFireAt: at,
-              outcome: 'skipped',
-              metadata: fireMetadata({ reason: 'overlap' }),
-            },
+            heldFireAt: scheduleOrigin.scheduledFireAt,
           });
-          if (skipped) await recordOverlapSkip('overlap');
-          else await recordLostFire(result, schedule.id, targetType);
+          if (!held) await recordLostFire(result, schedule.id, targetType);
         }
-        return;
+      } else if (!store.skipScheduleFire) {
+        await recordOverlapSkip('overlap-unsupported');
+      } else {
+        const skipped = await store.skipScheduleFire({
+          ...overlapAdvance,
+          admissionRefusals: 0,
+          trigger: {
+            id: dispatchId,
+            scheduleId: schedule.id,
+            runId: null,
+            scheduledFireAt: scheduleOrigin.scheduledFireAt,
+            actualFireAt: at,
+            outcome: 'skipped',
+            metadata: fireMetadata({ reason: 'overlap' }),
+          },
+        });
+        if (skipped) await recordOverlapSkip('overlap');
+        else await recordLostFire(result, schedule.id, targetType);
       }
-      expectedLastRunId = schedule.lastRunId ?? null;
+      return;
     }
 
     if ('target' in preflight && admit) {
@@ -2082,7 +2111,9 @@ export function createScheduleTick(
       scheduleId: schedule.id,
       ...advance,
       expectedNextFireAt: heldFireAt ?? advance.expectedNextFireAt,
-      ...(expectedLastRunId === undefined ? {} : { expectedLastRunId }),
+      ...(checkOverlap
+        ? { expectedLastRunId: schedule.lastRunId ?? null }
+        : {}),
       ...(oneOff ? { complete: true } : {}),
       ...(heldFireAt === undefined ? {} : { held: true }),
       actualFireAt: at,

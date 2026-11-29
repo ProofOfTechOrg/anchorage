@@ -1797,6 +1797,40 @@ describe('schedule storage extensions', () => {
     ]);
   });
 
+  it('refuses a due claim that would overtake or race a held occurrence', async () => {
+    const { store } = storeOver();
+    const heldFireAt = NOW - 60_000;
+    const schedule = workflowSchedule({ heldFireAt });
+    await store.createSchedule(schedule);
+    const claim = deferredFire({ expectedLastRunId: null });
+
+    await expect(store.claimScheduleFire(claim)).resolves.toBe(false);
+    expect(await store.getSchedule(schedule.id)).toMatchObject({
+      nextFireAt: NOW,
+      heldFireAt,
+    });
+    expect(await store.listTriggers(schedule.id)).toEqual([]);
+
+    await expect(
+      store.claimScheduleFire({
+        ...claim,
+        held: true,
+        expectedNextFireAt: heldFireAt,
+        runId: 'held_run',
+        trigger: {
+          ...claim.trigger,
+          id: 'held_fire',
+          runId: 'held_run',
+          scheduledFireAt: heldFireAt,
+        },
+      }),
+    ).resolves.toBe(true);
+    await expect(store.claimScheduleFire(claim)).resolves.toBe(false);
+    expect(await store.listTriggers(schedule.id)).toMatchObject([
+      { id: 'held_fire', scheduledFireAt: heldFireAt },
+    ]);
+  });
+
   it('advances a refused fire and writes one skipped trigger when the due CAS wins', async () => {
     const { store } = storeOver();
     await store.createSchedule(
