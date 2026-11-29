@@ -241,9 +241,8 @@ describe('createGuardedAgent direct execution', () => {
         [ACTOR_CONTEXT_KEY]: z.object({ id: z.string(), role: z.string() }),
       }),
     });
-    const requestContext = new RequestContext([
-      [ACTOR_CONTEXT_KEY, { id: 'actor-1', role: 'operator' }],
-    ]);
+    const requestContext = new RequestContext();
+    requestContext.set(ACTOR_CONTEXT_KEY, { id: 'actor-1', role: 'operator' });
 
     const result = await agent[method]('hello', { requestContext });
     expect(await result.text).toBe('authorized');
