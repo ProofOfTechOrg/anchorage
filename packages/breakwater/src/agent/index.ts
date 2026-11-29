@@ -478,7 +478,8 @@ export type GuardedAgentConfig<
   structuredOutput?: GuardedStructuredOutputOptions;
 };
 
-type GuardedAgentPolicyOptions = Pick<
+/** The guarded-agent policy fields a policy bundle supplies instead of the agent's own config. */
+export type GuardedAgentPolicyOptions = Pick<
   GuardedAgentConfig,
   | 'allowedRoles'
   | 'allowedPrincipalKinds'

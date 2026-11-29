@@ -18,6 +18,7 @@ export type {
   GuardedAgentConfig,
   GuardedAgentHandle,
   GuardedAgentHostProtocol,
+  GuardedAgentPolicyOptions,
   GuardedInputProcessor,
   GuardedOutputProcessor,
   GuardedToolChoice,
