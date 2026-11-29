@@ -162,19 +162,19 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
       .spyOn(domain, 'persistWorkflowSnapshot')
       .mockImplementation(async (args) => {
         await write(args);
-        const { runId, snapshot } = args;
+        const { runId, snapshot: written } = args;
         if (
           runId !== 'unrequested' ||
-          snapshot.status !== 'running' ||
-          snapshot.context.first?.status !== 'success' ||
-          snapshot.context.second !== undefined
+          written.status !== 'running' ||
+          written.context.first?.status !== 'success' ||
+          written.context.second !== undefined
         )
           return;
         const stored = await capability.readSnapshot({
           workflowId: workflow.id,
           runId,
         });
-        expect(stored?.snapshot).toBe(JSON.stringify(snapshot));
+        expect(stored?.snapshot).toBe(JSON.stringify(written));
         uninterruptedBoundaryWritten = true;
       });
     onTestFinished(() => {
