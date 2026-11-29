@@ -27,5 +27,6 @@ export type GuardedStructuredCallOptions = Omit<
   GuardedAgentCallOptions,
   'structuredOutput'
 > & {
+  /** Schema for a structured call on an opted-in agent. */
   structuredOutput?: { readonly schema: z.ZodType };
 };

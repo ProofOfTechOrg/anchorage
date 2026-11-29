@@ -31,6 +31,8 @@ export {
 } from './agent/index.js';
 export type {
   GuardedObjectOutput,
+  GuardedObjectStream,
+  GuardedObjectStreamPart,
   GuardedObjectUsage,
   GuardedStructuredOutputOptions,
 } from './agent/structured-output.js';

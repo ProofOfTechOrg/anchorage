@@ -49,6 +49,20 @@ export interface GuardedObjectOutput<T> {
   usage?: GuardedObjectUsage;
 }
 
+/** Events for the final value or a failed structured call. */
+export type GuardedObjectStreamPart<T> =
+  | { type: 'object-result'; object: T }
+  | { type: 'finish'; usage?: GuardedObjectUsage }
+  | { type: 'error'; error: { code: string }; usage?: GuardedObjectUsage };
+
+/** Result of a guarded structured stream call. */
+export interface GuardedObjectStream<T> {
+  object: Promise<T>;
+  fullStream: ReadableStream<GuardedObjectStreamPart<T>>;
+  /** Resolves to reported token counts across attempts, including on failure. */
+  usage: Promise<GuardedObjectUsage | undefined>;
+}
+
 /** A policy denied the validated value. */
 export class GuardedStructuredOutputRefusedError extends Error {
   constructor(
@@ -547,17 +561,20 @@ interface StructuredCall {
   audit: AuditLogger;
 }
 
-export async function generateGuardedObject({
-  messages,
-  options: { requestContext, memory, abortSignal },
-  schema,
-  bounds,
-  actor,
-  agent,
-  resolveModel,
-  policy,
-  audit,
-}: StructuredCall): Promise<GuardedObjectOutput<unknown>> {
+export async function generateGuardedObject(
+  {
+    messages,
+    options: { requestContext, memory, abortSignal },
+    schema,
+    bounds,
+    actor,
+    agent,
+    resolveModel,
+    policy,
+    audit,
+  }: StructuredCall,
+  onTotalUsage?: (usage: GuardedObjectUsage) => void,
+): Promise<GuardedObjectOutput<unknown>> {
   abortSignal?.throwIfAborted();
   const { jsonSchema, snapshot, propertyNames } = compileSchema(schema, bounds);
   const original = textMessages(messages);
@@ -649,7 +666,7 @@ export async function generateGuardedObject({
       abortSignal?.throwIfAborted();
 
       const record = (
-        outcome: 'allowed' | 'denied' | 'error',
+        auditOutcome: 'allowed' | 'denied' | 'error',
         detail: {
           channel?: 'object' | 'answer';
           objectDigest?: string;
@@ -659,7 +676,7 @@ export async function generateGuardedObject({
         audit.record({
           actor,
           action: 'agent.output.object',
-          decision: outcome,
+          decision: auditOutcome,
           resource: `agent:${agent.id}`,
           detail: agentAuditDetail(requestContext, {
             channel: 'object',
@@ -771,7 +788,58 @@ export async function generateGuardedObject({
     );
     if (error instanceof Error) failure.name = error.name;
     throw Object.assign(failure, { usage });
+  } finally {
+    if (usage !== undefined) onTotalUsage?.(usage);
   }
+}
+
+export function streamGuardedObject(
+  call: StructuredCall,
+): GuardedObjectStream<unknown> {
+  let totalUsage: GuardedObjectUsage | undefined;
+  const object = generateGuardedObject(call, (attemptUsage) => {
+    totalUsage = { ...attemptUsage };
+  }).then((result) => result.object);
+  const readUsage = () => totalUsage;
+  const usage = object.then(readUsage, readUsage);
+  const usageDetail = () =>
+    totalUsage === undefined ? {} : { usage: { ...totalUsage } };
+  let cancelled = false;
+  const fullStream = new ReadableStream<GuardedObjectStreamPart<unknown>>({
+    start(controller) {
+      return object.then(
+        (value) => {
+          if (cancelled) return;
+          // The promise and stream can have different consumers.
+          controller.enqueue({
+            type: 'object-result',
+            object: structuredClone(value),
+          });
+          controller.enqueue({ type: 'finish', ...usageDetail() });
+          controller.close();
+        },
+        (error: unknown) => {
+          if (cancelled) return;
+          let code = 'STRUCTURED_OUTPUT_FAILED';
+          if (error instanceof GuardedStructuredOutputRefusedError) {
+            code = 'STRUCTURED_OUTPUT_REFUSED';
+          } else if (error instanceof GuardedStructuredOutputInvalidError) {
+            code = 'STRUCTURED_OUTPUT_INVALID';
+          }
+          controller.enqueue({
+            type: 'error',
+            error: { code },
+            ...usageDetail(),
+          });
+          controller.close();
+        },
+      );
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { object, fullStream, usage };
 }
 
 async function saveExchange(
