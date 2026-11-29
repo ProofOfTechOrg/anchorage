@@ -207,6 +207,11 @@ export interface UnreadableRunDeadlineCursor {
   runId: string;
 }
 
+const unreadableDeadlineCursors = new WeakMap<
+  SnapshotDatabase,
+  Map<string, UnreadableRunDeadlineCursor>
+>();
+
 export interface SweepExpiredRunDeadlinesOptions {
   /** Bound for snapshots SQLite can parse. Default 100. */
   limit?: number;
@@ -218,7 +223,7 @@ export interface SweepExpiredRunDeadlinesOptions {
   /** Persists progress after every selected row, including failed rows. */
   advanceCursor?(cursor: RunDeadlineCursor): Promise<void>;
   unreadableCursor?: UnreadableRunDeadlineCursor;
-  /** An undefined cursor restarts the legacy scan at the next pass. */
+  /** Persists the legacy scan position. An undefined cursor restarts the scan. */
   advanceUnreadableCursor?(
     cursor: UnreadableRunDeadlineCursor | undefined,
   ): Promise<void>;
@@ -382,6 +387,8 @@ export async function countUnreadableExpiredRunDeadlines(
 /**
  * Read-only deadline enumeration. Every mutation is delegated to the owner DO;
  * timed-out rows whose terminal cleanup is incomplete remain resumable cursors.
+ * Without a legacy cursor callback, reuse the database binding across calls
+ * to continue the legacy scan within the same isolate.
  */
 export async function sweepExpiredRunDeadlines(
   db: SnapshotDatabase,
@@ -405,8 +412,8 @@ export async function sweepExpiredRunDeadlines(
   ) {
     throw new Error('deadline sweep cursor is malformed');
   }
-  const unreadableCursor = options.unreadableCursor;
-  if (unreadableCursor !== undefined && !options.advanceUnreadableCursor) {
+  const { advanceUnreadableCursor, unreadableCursor } = options;
+  if (unreadableCursor !== undefined && !advanceUnreadableCursor) {
     throw new Error(
       'unreadable deadline cursor requires advanceUnreadableCursor',
     );
@@ -481,11 +488,20 @@ export async function sweepExpiredRunDeadlines(
       );
     }
   }
-  const unreadableRows = await readUnreadableDeadlinePage(
-    db,
-    prefix,
-    unreadableCursor,
-  );
+  const prefixKey = prefix.toLowerCase();
+  const after = advanceUnreadableCursor
+    ? unreadableCursor
+    : unreadableDeadlineCursors.get(db)?.get(prefixKey);
+  let unreadableRows: UnreadableDeadlineRow[];
+  try {
+    unreadableRows = await readUnreadableDeadlinePage(db, prefix, after);
+  } catch (error) {
+    if (failures.length === 0) throw error;
+    throw new Error(
+      `sweepExpiredRunDeadlines: unreadable page: ${errorMessageOf(error)} (${failures.join('; ')})`,
+      { cause: error },
+    );
+  }
   let unreadableLifecycles = 0;
   for (const row of unreadableRows) {
     const address = `${row.workflow_name}/${row.run_id}`;
@@ -502,7 +518,21 @@ export async function sweepExpiredRunDeadlines(
       failures.push(`${address}: unreadable cursor ${errorMessageOf(error)}`);
     }
   }
-  if (unreadableRows.length < UNREADABLE_DEADLINE_PAGE_SIZE) {
+  if (!advanceUnreadableCursor) {
+    const cursors = unreadableDeadlineCursors.get(db);
+    // An overlapping sweep may already have advanced this scan.
+    if (cursors?.get(prefixKey) === after) {
+      const last = unreadableRows.at(-1);
+      if (last && unreadableRows.length === UNREADABLE_DEADLINE_PAGE_SIZE) {
+        const nextCursors =
+          cursors ?? new Map<string, UnreadableRunDeadlineCursor>();
+        nextCursors.set(prefixKey, unreadableDeadlinePosition(last));
+        unreadableDeadlineCursors.set(db, nextCursors);
+      } else {
+        cursors?.delete(prefixKey);
+      }
+    }
+  } else if (unreadableRows.length < UNREADABLE_DEADLINE_PAGE_SIZE) {
     try {
       await options.advanceUnreadableCursor?.(undefined);
     } catch (error) {

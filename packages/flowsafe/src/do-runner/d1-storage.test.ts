@@ -484,6 +484,38 @@ describe('sweepExpiredRunDeadlines', () => {
     );
   });
 
+  it('reaches the second unreadable page without a cursor callback', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    for (let index = 0; index <= 10; index += 1) {
+      seedDeadlineRun(db, {
+        runId: `legacy-${String(index).padStart(2, '0')}`,
+        status: 'running',
+        revision: 1,
+        deadlineAt: index === 10 ? NOW - 1 : NOW + 1,
+        snapshotText: (snapshot) => JSON.stringify(withDeepValue(snapshot)),
+      });
+    }
+    const binding = d1Like(db);
+    const transition = vi.fn(async () => {});
+    const pass = () =>
+      sweepExpiredRunDeadlines(binding, { now: () => NOW, transition });
+
+    await expect(pass()).resolves.toBe(0);
+    await expect(pass()).resolves.toBe(1);
+    expect(transition.mock.calls).toEqual([
+      [
+        {
+          workflowId: 'wf',
+          runId: 'legacy-10',
+          revision: 1,
+          deadlineAt: NOW - 1,
+        },
+        NOW,
+      ],
+    ]);
+  });
+
   it('wraps after a short unreadable page and revisits a deadline that became due', async () => {
     const db = openSqlite();
     createSnapshotTable(db);

@@ -2203,6 +2203,7 @@ const MAINTENANCE_DEADLINE_CURSOR_KEY =
   'flowsafe:maintenance-deadline-cursor:v1';
 const MAINTENANCE_DEADLINE_UNREADABLE_CURSOR_KEY =
   'flowsafe:maintenance-deadline-unreadable-cursor:v1';
+const MAINTENANCE_DEADLINE_COUNT_CACHE_MS = 30_000;
 const MAINTENANCE_RUN_RETENTION_CURSOR_KEY =
   'flowsafe:maintenance-run-retention-cursor:v1';
 const MAINTENANCE_BOUND_RESERVATION_CURSOR_KEY =
@@ -2267,6 +2268,13 @@ export function createFlowsafeMaintenanceDurableObject<
   return class FlowsafeMaintenanceDurableObject {
     readonly #state: MaintenanceDurableObjectState;
     readonly #env: Env;
+    #unreadableDeadlineCountCache?: {
+      expiresAt: number;
+      result: Promise<
+        | Awaited<ReturnType<typeof countUnreadableExpiredRunDeadlines>>
+        | { error: string }
+      >;
+    };
 
     constructor(state: MaintenanceDurableObjectState, env: Env) {
       this.#state = state;
@@ -2464,6 +2472,22 @@ export function createFlowsafeMaintenanceDurableObject<
       return response;
     }
 
+    #readUnreadableDeadlineCount() {
+      const now = Date.now();
+      const cached = this.#unreadableDeadlineCountCache;
+      if (cached && now < cached.expiresAt) return cached.result;
+
+      const result = countUnreadableExpiredRunDeadlines(this.#env.DB, {
+        tablePrefix: storageTablePrefix,
+        now: () => now,
+      }).catch(() => ({ error: 'deadline-count-unavailable' }));
+      this.#unreadableDeadlineCountCache = {
+        expiresAt: now + MAINTENANCE_DEADLINE_COUNT_CACHE_MS,
+        result,
+      };
+      return result;
+    }
+
     async fetch(request: Request): Promise<Response> {
       try {
         this.#assertInstanceName();
@@ -2497,9 +2521,7 @@ export function createFlowsafeMaintenanceDurableObject<
             MAINTENANCE_HEALTH_KEY,
           );
           const unreadableExpiredRunDeadlines =
-            await countUnreadableExpiredRunDeadlines(this.#env.DB, {
-              tablePrefix: storageTablePrefix,
-            });
+            await this.#readUnreadableDeadlineCount();
           return this.#response(
             {
               ...(health ?? {}),
