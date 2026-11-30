@@ -19,11 +19,10 @@ name: Release
 # (id-token: write) for a short-lived publish credential when the package's
 # trusted publisher names this repository, release.yml and the `npm`
 # environment. npm checks no branch, so the `npm` environment's deployment
-# branch policy is what limits publishing to main. When the exchange fails,
-# npm publishes with the NPM_TOKEN secret instead and reports no error;
-# docs/maintainer-guide.md "Release flow" covers both credentials and how to
-# tell which one published. NPM_CONFIG_PROVENANCE below requests provenance on
-# both paths: without it, npm enables provenance for an OIDC publish only after
+# branch policy is what limits publishing to main. No npm token is configured,
+# so a failed exchange fails that package's publish; docs/maintainer-guide.md
+# "Release flow" covers the failure codes. NPM_CONFIG_PROVENANCE below requests
+# provenance: without it, npm enables provenance for an OIDC publish only after
 # a separate visibility lookup succeeds. A refused publish uploads nothing for
 # that package. `showcase` is private and never publishes.
 
@@ -114,7 +113,4 @@ jobs:
           publish: pnpm release:publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Used only when the OIDC exchange fails, such as for a package whose
-          # trusted publisher is missing or expired.
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
