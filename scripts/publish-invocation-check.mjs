@@ -14,11 +14,10 @@
 // immediately. That is what makes it safe to run on every build with no
 // credentials, and it is also the limit: this cannot catch authentication,
 // scope permissions, provenance/OIDC, or an already-published version. Those
-// remain first-run-on-main risks. Each fails loudly except a failed OIDC
-// exchange, after which npm publishes with the release job's fallback token
-// when one is set. npm 11's dry run attempts the OIDC token exchange and reads
-// the registry, refusing a version that is already published, so this check
-// must run on npm 10.
+// remain first-run-on-main risks, and each fails loudly, a failed OIDC exchange
+// included, since the release job passes no npm token. npm 11's dry run
+// attempts the OIDC token exchange and reads the registry, refusing a version
+// that is already published, so this check must run on npm 10.
 //
 // The PR-time check deliberately skips peer-version containment. Between a
 // floor raise and the Version Packages PR, the source tree legitimately has

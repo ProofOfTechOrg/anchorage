@@ -19,8 +19,9 @@ name: Release
 # (id-token: write) for a short-lived publish credential when the package's
 # trusted publisher names this repository, release.yml and the `npm`
 # environment. npm checks no branch, so the `npm` environment's deployment
-# branch policy is what limits publishing to main. No npm token is configured,
-# so a failed exchange fails that package's publish; docs/maintainer-guide.md
+# branch policy is what limits publishing to main. The job passes no npm token
+# (setup-node's .npmrc holds only its placeholder), so a failed exchange fails
+# that package's publish; docs/maintainer-guide.md
 # "Release flow" covers the failure codes. NPM_CONFIG_PROVENANCE below requests
 # provenance: without it, npm enables provenance for an OIDC publish only after
 # a separate visibility lookup succeeds. A refused publish uploads nothing for
