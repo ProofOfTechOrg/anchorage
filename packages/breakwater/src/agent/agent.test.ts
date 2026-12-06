@@ -24,6 +24,7 @@ import {
   SystemPromptScrubber,
 } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
+import { InMemoryStore } from '@mastra/core/storage';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
@@ -2820,6 +2821,50 @@ describe('guarded model allowlists', () => {
 
 describe('guarded durable interop and brand', () => {
   it.each([
+    ['generate', 'default'],
+    ['stream', 'default'],
+    ['generate', 'evented'],
+    ['stream', 'evented'],
+  ] as const)('%s stays non-durable under the host %s execution engine', async (method, executionEngine) => {
+    const storage = new InMemoryStore();
+    const workflows = await storage.getStore('workflows');
+    if (!workflows) throw new Error('missing test workflows store');
+    const persistSnapshot = vi.spyOn(workflows, 'persistWorkflowSnapshot');
+    const modelCall = vi.fn();
+    const agent = guarded({
+      model: testModel('generated', modelCall),
+      memory: new MockMemory({ storage }),
+    });
+    const raw = agent as unknown as Agent;
+    const mastra = new Mastra({
+      agents: { writer: raw },
+      durable: { executionEngine },
+      storage,
+      logger: false,
+    });
+    try {
+      expect(raw.__hasDurableExecution()).toBe(false);
+
+      const output = await agent[method]('hello', {
+        requestContext: actorContext(),
+        memory: { thread: 'thread-1', resource: 'resource-1' },
+      });
+      const text =
+        method === 'generate'
+          ? output.text
+          : (await collectStreamed(output as MastraModelOutput<undefined>))
+              .text;
+
+      expect(text).toBe('generated');
+      expect(modelCall).toHaveBeenCalledTimes(1);
+      expect(persistSnapshot).not.toHaveBeenCalled();
+      expect((await workflows.listWorkflowRuns()).runs).toEqual([]);
+    } finally {
+      await mastra.shutdown();
+    }
+  });
+
+  it.each([
     [
       'without memory',
       undefined,
@@ -3392,6 +3437,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__abortThreadStreamAcrossProcesses',
       '__getEnqueuePendingSignal',
       '__notifyBackgroundTaskFinished',
+      '__registerExecutionEnginePolicy',
       '__runInputProcessors',
       '__runOutputProcessors',
       '__runProcessInputStep',
@@ -3474,7 +3520,6 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__listLLMRequestProcessors',
       '__markStoredVersionApplied',
       '__ownsPlainStreamPublisher',
-      '__registerExecutionEnginePolicy',
       '__registerMastra',
       '__registerPrimitives',
       '__resetToOriginalModel',

@@ -1990,6 +1990,8 @@ class GuardedAgent<
     const inputAssets = inputAssetProcessor(assetCheck);
     super({
       ...agentConfig,
+      // Mastra-level defaults must not enable snapshotting and recovery here.
+      durable: false,
       // Core's default error processors rewrite model requests and retry with
       // a fixed continuation signal after Breakwater's input chain, which the
       // guarded agent keeps closed.
