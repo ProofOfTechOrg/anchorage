@@ -1225,7 +1225,16 @@ function assertRootSummary(
   if (snapshot.status === 'suspended') {
     expect(summary?.suspended).toEqual(keys.map((key) => key.split('.')));
     expect(summary?.suspendPayload).toEqual(
-      project((key) => entry(key)?.suspendPayload),
+      project((key) => {
+        const payload = structuredClone(entry(key)?.suspendPayload);
+        if (payload && typeof payload === 'object') {
+          const meta = (payload as Record<string, Record<string, unknown>>)[
+            MASTRA_WORKFLOW_META_KEY
+          ];
+          if (meta) delete meta.startState;
+        }
+        return payload;
+      }),
     );
     expect(summary?.suspendedAt).toEqual(
       project((key) => entry(key)?.suspendedAt),
@@ -1649,6 +1658,17 @@ describe('summary compatibility', () => {
             rejected: [],
           });
         if (mode === 'nested-1' || mode === 'nested-2') {
+          const step = mode === 'nested-1' ? 'inner' : 'middle';
+          expect(summary?.suspendPayload).toEqual({
+            [step]: {
+              reason: 'nested',
+              [SUSPENSION_DEADLINE_PAYLOAD_KEY]: 900_000,
+              [MASTRA_WORKFLOW_META_KEY]: {
+                path: mode === 'nested-1' ? ['gate'] : ['inner', 'gate'],
+                runId: expect.any(String),
+              },
+            },
+          });
           const deadlines = suspensionDeadlinesOf(summary as RunSummary);
           expect(deadlines.entries).toEqual([]);
           expect(deadlines.rejected).toEqual([

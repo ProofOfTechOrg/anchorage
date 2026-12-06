@@ -2840,6 +2840,7 @@ export class FlowsafeDurableAgent<
         runOwnerGuard: authority.runOwnerGuard,
         startReservation: authority.startReservation,
         ...(legAbort === undefined ? {} : { legAbort }),
+        executionLease: entry?.executionFence,
       });
       start.persisted.resolve();
     } catch (error) {

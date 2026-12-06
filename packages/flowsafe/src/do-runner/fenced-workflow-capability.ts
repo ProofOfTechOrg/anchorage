@@ -173,6 +173,7 @@ export interface FencedWorkflowAdmissionCapability {
       readonly workflowId: string;
       readonly runId: string;
       rowStored: boolean;
+      snapshotForLeg?: (snapshot: WorkflowRunState) => WorkflowRunState;
       onPauseBoundary?: (lifecycle: RunLifecycleState) => void;
       onPauseCommitted?: () => void;
       pauseAbortRevision?: number;

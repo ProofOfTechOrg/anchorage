@@ -1089,6 +1089,14 @@ async function captureAgentSchedule(save) {
   }
   close(h);
   fixture.observedContinuation = await observeApproval(fixture);
+  fixture.observedContinuation.terminalCleanup =
+    await observeAgentScheduleTermination(fixture);
+  await save('schedule-agent-started', fixture);
+}
+
+export async function observeAgentScheduleTermination(fixture) {
+  const address = fixture.address;
+  const dispatch = fixture.expectedContinuation.scheduleDispatch;
   const terminal = await harness(fixture);
   const terminalHost = approvalAgentHost(
     terminal,
@@ -1122,13 +1130,13 @@ async function captureAgentSchedule(save) {
     { effects: 0, modelCalls: 0 },
     'terminated agent ran work',
   );
-  fixture.observedContinuation.terminalCleanup = {
+  const observed = {
     response: result,
     discarded: terminalHost.discarded,
     counters: terminalHost.counters,
   };
   close(terminal);
-  await save('schedule-agent-started', fixture);
+  return observed;
 }
 
 async function captureSignals(save) {

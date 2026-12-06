@@ -1679,6 +1679,9 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
   override async persistWorkflowSnapshot(args: PersistInput): Promise<boolean> {
     if (args.fence !== undefined)
       throw runFencingNotSupportedError('workflows', this.constructor.name);
+    const snapshotForLeg = this.#storedRuns.getStore()?.snapshotForLeg;
+    if (snapshotForLeg)
+      args = { ...args, snapshot: snapshotForLeg(args.snapshot) };
     const scope = this.#scopes.getStore();
     if (!scope) {
       const capability = this.#admission;

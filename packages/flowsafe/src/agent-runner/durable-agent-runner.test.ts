@@ -5148,6 +5148,56 @@ describe('FlowsafeDurableAgent abort of the model and tool calls in flight', () 
     expect(h.observed.modelCalls).toBe(1);
   });
 
+  it('leaves a start leg interrupted on execution lease loss and recovers without executing it again', async () => {
+    const h = await heldToolAgent();
+    let lose: ((error: Error) => void) | undefined;
+    h.start.mockImplementation((workflowId, options) => {
+      const lease = options.executionLease;
+      assert(lease);
+      const listen = lease.onLost.bind(lease);
+      vi.spyOn(lease, 'onLost').mockImplementation((listener) => {
+        lose = listener;
+        return listen(listener);
+      });
+      return RunnerRuntime.prototype.start.call(h.runtime, workflowId, options);
+    });
+    const leg = h.startLeg();
+    await h.entered.promise;
+    const before = h.sql
+      .prepare(
+        'SELECT * FROM mastra_workflow_snapshot ORDER BY workflow_name, run_id',
+      )
+      .all();
+    const lost = new Error('execution lease lost');
+    assert(lose);
+    lose(lost);
+    expect(h.observed.signal?.aborted).toBe(true);
+    expect(h.observed.signal?.reason).toBe(lost);
+    h.release.resolve();
+    await expect(leg).rejects.toBe(lost);
+    expect(
+      h.sql
+        .prepare(
+          'SELECT * FROM mastra_workflow_snapshot ORDER BY workflow_name, run_id',
+        )
+        .all(),
+    ).toEqual(before);
+    expect(
+      await h.runtime.authoritativeStatus(h.workflowId, RUN_ID),
+    ).toMatchObject({ status: 'running' });
+    await expect(
+      h.runtime.settleInterruptedRun(
+        h.workflowId,
+        RUN_ID,
+        Date.now() + 360_001,
+      ),
+    ).resolves.toMatchObject({
+      kind: 'interrupted',
+      summary: { status: 'failed', errorEnvelope: { code: 'INTERRUPTED' } },
+    });
+    expect(h.observed.modelCalls).toBe(1);
+  });
+
   it('refuses a resume naming another suspension of the tool approval, before the tool runs', async () => {
     // #given a run suspended at a tool approval
     const h = await heldToolAgent({ requireApproval: true });

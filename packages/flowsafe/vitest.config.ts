@@ -2,6 +2,28 @@ import { fileURLToPath } from 'node:url';
 import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Fixture checks exercise source without depending on a build.
+  plugins: [
+    {
+      name: 'core-fixture-source',
+      enforce: 'pre',
+      resolveId(source, importer) {
+        if (
+          importer &&
+          /\/scripts\/(capture-core-fixtures|core-fixture-helpers)\.mjs$/.test(
+            importer,
+          ) &&
+          source.startsWith('../dist/')
+        )
+          return fileURLToPath(
+            new URL(
+              source.replace('../dist/', './src/').replace(/\.js$/, '.ts'),
+              import.meta.url,
+            ),
+          );
+      },
+    },
+  ],
   resolve: {
     alias: [
       // Cross-package contract/e2e tests import breakwater's SOURCE so
