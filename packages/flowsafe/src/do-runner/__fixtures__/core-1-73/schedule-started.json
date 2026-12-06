@@ -1,5 +1,5 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "writer": {
     "core": "1.73.0",
     "d1": "1.4.0",
@@ -9,24 +9,26 @@
   "storageBackend": "sqliteUnitDatabase",
   "address": {
     "workflowId": "flowsafe-scheduled-workflow",
-    "runId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+    "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
     "scheduleId": "flowsafe-schedule",
-    "dispatchId": "62a7cc67-2672-4f69-b9f1-138357777082"
+    "dispatchId": "a5c20e6e-77b1-4f07-91c7-21989ca8b3bf"
   },
   "reconstruction": {
-    "workflow": "waitingWorkflow(h, workflowId, false)",
+    "module": "../../../../scripts/core-fixture-reconstruction.mjs",
+    "factory": "waitingWorkflow",
+    "question": false,
     "inputData": {
       "topic": "Flowsafe"
     }
   },
   "summary": {
-    "runId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+    "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
     "status": "suspended",
     "rootWorkflowId": "flowsafe-scheduled-workflow",
-    "rootRunId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+    "rootRunId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
     "depth": 0,
-    "createdAt": "2026-12-06T18:48:04.988Z",
-    "updatedAt": "2026-12-06T18:48:05.003Z",
+    "createdAt": "2026-12-06T19:59:11.177Z",
+    "updatedAt": "2026-12-06T19:59:11.196Z",
     "requestedBy": "flowsafe-operator",
     "requestedByKind": "human",
     "suspended": [["gate"]],
@@ -37,7 +39,7 @@
       }
     },
     "suspendedAt": {
-      "gate": 1796582885001
+      "gate": 1796587151191
     }
   },
   "schema": [
@@ -158,7 +160,7 @@
         "state": "open",
         "proof_key": null,
         "proof_run_id": null,
-        "updated_at": 1796582884953,
+        "updated_at": 1796587151150,
         "last_transition_request": null,
         "transition_revision": 0,
         "mutation_epoch": 0,
@@ -178,7 +180,7 @@
       },
       {
         "resource_kind": "run",
-        "resource_id": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+        "resource_id": "1576e10b-7092-4ffd-b3af-8e58aed50758",
         "owner_kind": "human",
         "owner_id": "flowsafe-operator",
         "reservation_token": null
@@ -189,16 +191,16 @@
     "mastra_resources": [],
     "mastra_schedule_triggers": [
       {
-        "id": "62a7cc67-2672-4f69-b9f1-138357777082",
+        "id": "a5c20e6e-77b1-4f07-91c7-21989ca8b3bf",
         "scheduleId": "flowsafe-schedule",
-        "runId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
-        "scheduledFireAt": 1796582883960,
-        "actualFireAt": 1796582884960,
+        "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "scheduledFireAt": 1796587150154,
+        "actualFireAt": 1796587151154,
         "outcome": "published",
         "error": null,
         "triggerKind": "schedule-fire",
         "parentTriggerId": null,
-        "metadata": "{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"62a7cc67-2672-4f69-b9f1-138357777082\",\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}},\"scheduleOrigin\":{\"id\":\"flowsafe-schedule\",\"owner\":{\"id\":\"flowsafe-operator\",\"kind\":\"human\"},\"creatorRole\":\"operator\",\"metadata\":{},\"scheduledFireAt\":1796582883960,\"timing\":\"cron\"}}"
+        "metadata": "{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}},\"scheduleOrigin\":{\"id\":\"flowsafe-schedule\",\"owner\":{\"id\":\"flowsafe-operator\",\"kind\":\"human\"},\"creatorRole\":\"operator\",\"metadata\":{},\"scheduledFireAt\":1796587150154,\"timing\":\"cron\"}}"
       }
     ],
     "mastra_schedules": [
@@ -208,11 +210,11 @@
         "cron": "* * * * *",
         "timezone": null,
         "status": "active",
-        "nextFireAt": 1796582940000,
-        "lastFireAt": 1796582884960,
-        "lastRunId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
-        "createdAt": 1796582884960,
-        "updatedAt": 1796582884978,
+        "nextFireAt": 1796587200000,
+        "lastFireAt": 1796587151154,
+        "lastRunId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "createdAt": 1796587151154,
+        "updatedAt": 1796587151168,
         "metadata": "{}",
         "ownerType": null,
         "ownerId": null,
@@ -222,10 +224,10 @@
         "completedAt": null,
         "admissionRefusals": 0,
         "heldFireAt": null,
-        "nominalFireAt": 1796582940000,
-        "fireStateNextFireAt": 1796582940000,
-        "firePolicy": null,
-        "lastPublishedDispatch": "{\"id\":\"62a7cc67-2672-4f69-b9f1-138357777082\",\"scheduleId\":\"flowsafe-schedule\",\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\",\"scheduledFireAt\":1796582883960,\"actualFireAt\":1796582884960,\"outcome\":\"published\",\"triggerKind\":\"schedule-fire\",\"metadata\":{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"62a7cc67-2672-4f69-b9f1-138357777082\",\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}}}}"
+        "nominalFireAt": 1796587200000,
+        "fireStateNextFireAt": 1796587200000,
+        "firePolicy": "{\"overlapPolicy\":\"skip\"}",
+        "lastPublishedDispatch": "{\"id\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"scheduleId\":\"flowsafe-schedule\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"scheduledFireAt\":1796587150154,\"actualFireAt\":1796587151154,\"outcome\":\"published\",\"triggerKind\":\"schedule-fire\",\"metadata\":{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}}}}"
       }
     ],
     "mastra_scorers": [],
@@ -233,22 +235,23 @@
     "mastra_workflow_snapshot": [
       {
         "workflow_name": "flowsafe-scheduled-workflow",
-        "run_id": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+        "run_id": "1576e10b-7092-4ffd-b3af-8e58aed50758",
         "resourceId": null,
-        "snapshot": "{\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796582884991,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796582884993},\"gate\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796582884998,\"status\":\"suspended\",\"suspendPayload\":{\"waiting\":\"flowsafe-schedule\",\"topic\":\"Flowsafe\"},\"suspendedAt\":1796582885001}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"gate\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"gate\",\"canSuspend\":true}}],\"suspendedPaths\":{\"gate\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-scheduled-workflow\",\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"62ba96be-b335-41be-8dd2-56718829f453\",\"attemptToken\":\"b89b393b-0f44-40b0-a5f3-57a26ed151c9\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-scheduled-workflow\"}}},\"flowsafe.runLifecycle\":{\"version\":1,\"revision\":1,\"scheduleDispatch\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"62a7cc67-2672-4f69-b9f1-138357777082\"}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"runId\":\"f2ff5013-7e08-4645-b8a8-24f37d398006\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796582885003,\"tracingContext\":{}}",
-        "createdAt": "2026-12-06T18:48:04.988Z",
-        "updatedAt": "2026-12-06T18:48:05.003Z"
+        "snapshot": "{\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151180,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796587151183},\"gate\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151187,\"status\":\"suspended\",\"suspendPayload\":{\"waiting\":\"flowsafe-schedule\",\"topic\":\"Flowsafe\"},\"suspendedAt\":1796587151191}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"gate\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"gate\",\"canSuspend\":true}}],\"suspendedPaths\":{\"gate\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-scheduled-workflow\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"f3adce3e-6bcf-4733-a7dd-8662c9b9c4c1\",\"attemptToken\":\"b64fd249-1584-4823-8c6a-4b1b191a4c2d\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-scheduled-workflow\"}}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796587151196,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.177Z",
+        "updatedAt": "2026-12-06T19:59:11.196Z"
       }
     ]
   },
   "expectedContinuation": {
-    "route": "schedule-started run -> RunnerRuntime.resume; tick at captured time does not dispatch again",
+    "route": "workflow schedule -> RunnerRuntime.resume without lifecycle scheduleDispatch; overlapPolicy skip at next due minute",
     "resume": {
-      "runId": "f2ff5013-7e08-4645-b8a8-24f37d398006",
+      "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
       "requestedBy": "flowsafe-operator",
+      "requestedByKind": "human",
       "step": ["gate"],
       "expectedSuspension": {
-        "suspendedAt": 1796582885001
+        "suspendedAt": 1796587151191
       },
       "resumeData": {
         "approved": true
@@ -258,14 +261,44 @@
     "result": {
       "published": true
     },
+    "prepareExecutionsBeforeResume": 1,
+    "prepareExecutionsOnResume": 0,
     "sideEffectsBeforeResume": 0,
     "sideEffectsAfterResume": 1,
     "scheduleFireCount": 1,
-    "repeatedTickAt": 1796582884960,
-    "repeatedTickAdditionalRuns": 0,
-    "preservedScheduleDispatch": {
-      "scheduleId": "flowsafe-schedule",
-      "dispatchId": "62a7cc67-2672-4f69-b9f1-138357777082"
+    "nextDueTickAt": 1796587200000,
+    "suspendedNextDueAdditionalRuns": 0,
+    "completedNextDueAdditionalRuns": 1,
+    "lifecycleScheduleDispatch": null
+  },
+  "observedContinuation": {
+    "status": "success",
+    "result": {
+      "published": true
+    },
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsOnResume": 1,
+    "overlapTick": {
+      "at": 1796587200000,
+      "due": 1,
+      "fired": 0,
+      "skipped": 1,
+      "failed": 0,
+      "deferred": 0,
+      "reconciled": 0,
+      "lost": 0,
+      "additionalRuns": 0
+    },
+    "completedTick": {
+      "at": 1796587200000,
+      "due": 1,
+      "fired": 1,
+      "skipped": 0,
+      "failed": 0,
+      "deferred": 0,
+      "reconciled": 0,
+      "lost": 0,
+      "additionalRuns": 1
     }
   }
 }

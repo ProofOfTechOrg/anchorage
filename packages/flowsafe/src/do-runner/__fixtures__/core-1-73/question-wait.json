@@ -1,5 +1,5 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "writer": {
     "core": "1.73.0",
     "d1": "1.4.0",
@@ -12,7 +12,9 @@
     "runId": "flowsafe-question-run"
   },
   "reconstruction": {
-    "workflow": "waitingWorkflow(h, workflowId, true)",
+    "module": "../../../../scripts/core-fixture-reconstruction.mjs",
+    "factory": "waitingWorkflow",
+    "question": true,
     "inputData": {
       "topic": "Flowsafe"
     }
@@ -23,8 +25,8 @@
     "rootWorkflowId": "flowsafe-question",
     "rootRunId": "flowsafe-question-run",
     "depth": 0,
-    "createdAt": "2026-12-06T18:48:04.917Z",
-    "updatedAt": "2026-12-06T18:48:04.937Z",
+    "createdAt": "2026-12-06T19:59:11.091Z",
+    "updatedAt": "2026-12-06T19:59:11.114Z",
     "requestedBy": "flowsafe-operator",
     "requestedByKind": "human",
     "suspended": [["question"]],
@@ -47,7 +49,7 @@
       }
     },
     "suspendedAt": {
-      "question": 1796582884934
+      "question": 1796587151112
     }
   },
   "schema": [
@@ -168,7 +170,7 @@
         "state": "open",
         "proof_key": null,
         "proof_run_id": null,
-        "updated_at": 1796582884906,
+        "updated_at": 1796587151080,
         "last_transition_request": null,
         "transition_revision": 0,
         "mutation_epoch": 0,
@@ -186,7 +188,7 @@
         "run_id": "flowsafe-question-run",
         "question_id": "flowsafe-note",
         "step_key": "question",
-        "suspended_at": 1796582884934,
+        "suspended_at": 1796587151112,
         "resume_count": 0,
         "schema": "{\"version\":1,\"fields\":[{\"id\":\"note\",\"label\":\"Note\",\"required\":true,\"kind\":\"text\"}]}",
         "state": "open",
@@ -194,8 +196,8 @@
         "answered_by_kind": null,
         "answered_by_id": null,
         "idempotency_key": null,
-        "created_at": "2026-12-06T18:48:04.942Z",
-        "updated_at": "2026-12-06T18:48:04.942Z"
+        "created_at": "2026-12-06T19:59:11.119Z",
+        "updated_at": "2026-12-06T19:59:11.119Z"
       }
     ],
     "flowsafe_resource_owners": [
@@ -217,20 +219,20 @@
         "workflow_name": "flowsafe-question",
         "run_id": "flowsafe-question-run",
         "resourceId": null,
-        "snapshot": "{\"runId\":\"flowsafe-question-run\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796582884923,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796582884925},\"question\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796582884930,\"status\":\"suspended\",\"suspendPayload\":{\"flowsafe.question\":{\"questionId\":\"flowsafe-note\",\"schema\":{\"version\":1,\"fields\":[{\"id\":\"note\",\"label\":\"Note\",\"required\":true,\"kind\":\"text\"}]}}},\"suspendedAt\":1796582884934}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"question\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"question\",\"canSuspend\":true}}],\"suspendedPaths\":{\"question\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"b577356a-6704-48df-95ae-691c4dcb6e2c\",\"attemptToken\":\"4939b28d-2081-4c59-abbb-3e3bda6474b7\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-question\"}}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796582884937,\"tracingContext\":{}}",
-        "createdAt": "2026-12-06T18:48:04.917Z",
-        "updatedAt": "2026-12-06T18:48:04.937Z"
+        "snapshot": "{\"runId\":\"flowsafe-question-run\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151099,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796587151101},\"question\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151107,\"status\":\"suspended\",\"suspendPayload\":{\"flowsafe.question\":{\"questionId\":\"flowsafe-note\",\"schema\":{\"version\":1,\"fields\":[{\"id\":\"note\",\"label\":\"Note\",\"required\":true,\"kind\":\"text\"}]}}},\"suspendedAt\":1796587151112}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"question\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"question\",\"canSuspend\":true}}],\"suspendedPaths\":{\"question\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"1978f791-62ed-42ad-857d-edd2cc9c4c10\",\"attemptToken\":\"3f087824-2297-44bd-82c0-789d9b9072eb\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-question\"}}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796587151114,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.091Z",
+        "updatedAt": "2026-12-06T19:59:11.114Z"
       }
     ]
   },
   "expectedContinuation": {
-    "route": "question answer -> QUESTION_ANSWER_RESUME_KEY -> RunnerRuntime.resume",
+    "route": "answerQuestion -> QUESTION_ANSWER_RESUME_KEY -> RunnerRuntime.resume",
     "question": {
       "workflowId": "flowsafe-question",
       "runId": "flowsafe-question-run",
       "questionId": "flowsafe-note",
       "stepKey": "question",
-      "suspendedAt": 1796582884934,
+      "suspendedAt": 1796587151112,
       "resumeCount": 0,
       "schema": {
         "version": 1,
@@ -256,9 +258,10 @@
     "resume": {
       "runId": "flowsafe-question-run",
       "requestedBy": "flowsafe-operator",
+      "requestedByKind": "human",
       "step": ["question"],
       "expectedSuspension": {
-        "suspendedAt": 1796582884934
+        "suspendedAt": 1796587151112
       },
       "resumeData": {
         "flowsafe.questionAnswer": {
@@ -278,8 +281,49 @@
     "result": {
       "note": "Flowsafe answer"
     },
+    "prepareExecutionsBeforeResume": 1,
+    "prepareExecutionsOnResume": 0,
     "sideEffectsBeforeResume": 0,
     "sideEffectsAfterResume": 1,
     "repeatedAnswerAdditionalSideEffects": 0
+  },
+  "observedContinuation": {
+    "status": "success",
+    "result": {
+      "note": "Flowsafe answer"
+    },
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsOnResume": 1,
+    "repeatedAnswerAdditionalSideEffects": 0,
+    "duplicateResume": "RunNotSuspendedError",
+    "answeredQuestion": {
+      "workflowId": "flowsafe-question",
+      "runId": "flowsafe-question-run",
+      "questionId": "flowsafe-note",
+      "stepKey": "question",
+      "suspendedAt": 1796587151112,
+      "resumeCount": 0,
+      "schema": {
+        "version": 1,
+        "fields": [
+          {
+            "id": "note",
+            "label": "Note",
+            "required": true,
+            "kind": "text"
+          }
+        ]
+      },
+      "state": "answered",
+      "answers": {
+        "note": "Flowsafe answer"
+      },
+      "answeredBy": {
+        "kind": "human",
+        "id": "flowsafe-operator"
+      },
+      "createdAt": "2026-12-06T19:59:11.119Z",
+      "updatedAt": "2026-12-06T19:59:11.127Z"
+    }
   }
 }
