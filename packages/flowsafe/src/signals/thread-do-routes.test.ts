@@ -2592,7 +2592,10 @@ describe('createThreadSignalRoutes', () => {
     expect(calls[0]?.target.ifIdle).toEqual({ behavior: 'persist' });
   });
 
-  it('starts an idle WAKE through the host seam with a server-minted run id', async () => {
+  it.each([
+    'mastra__scopes',
+    'mastra__threadId',
+  ])('starts an idle WAKE without forwarding caller context %s', async (key) => {
     // #given — the default mock IS runtime-driven; no run cap wired
     const { agent, calls } = mockAgent();
     const startIdleRun = vi.fn(async ({ runId }: { runId: string }) => ({
@@ -2612,6 +2615,7 @@ describe('createThreadSignalRoutes', () => {
         contents: 'hi',
         ifIdle: 'wake',
         requestContext: {
+          [key]: 'forged',
           'breakwater.connectorGrants': [
             {
               scope: 'run',
@@ -2647,6 +2651,7 @@ describe('createThreadSignalRoutes', () => {
       unknown
     >;
     expect(startInput).not.toHaveProperty('requestContext');
+    expect(startInput).not.toHaveProperty(key);
     expect(startInput).not.toHaveProperty('breakwater.connectorGrants');
   });
 

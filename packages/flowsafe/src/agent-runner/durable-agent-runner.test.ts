@@ -2464,6 +2464,9 @@ describe('createFlowsafeDurableAgent', () => {
     }
 
     const refusedOptions = [
+      ['model', 'openai/gpt-4o-mini'],
+      ['scopes', []],
+      ['stepOwner', {}],
       ['structuredOutput', { schema: z.object({ answer: z.string() }) }],
       ['errorProcessors', []],
       ['clientTools', {}],
@@ -2491,6 +2494,72 @@ describe('createFlowsafeDurableAgent', () => {
       ['maxProcessorRetries', 3],
       ['eagerToolExecution', true],
     ] as const;
+
+    it.each(
+      (
+        ['stream', 'streamUntilPersisted', 'generate', 'prepare'] as const
+      ).flatMap((method) =>
+        [
+          'mastra__scopes',
+          'mastra__threadId',
+          '__mastra_runDeadline',
+          '__mastra_requireToolApproval',
+        ].map((key) => ({ method, key })),
+      ),
+    )('refuses reserved context $key on $method before core dispatch', async ({
+      method,
+      key,
+    }) => {
+      const { durable, core } = guardedCore(
+        method === 'streamUntilPersisted' ? 'stream' : method,
+      );
+      const requestContext = actorContext();
+      requestContext.set(key, 'forged');
+      const options = { runId: 'run-1', requestContext };
+      const pending =
+        method === 'streamUntilPersisted'
+          ? durable.streamUntilPersisted(
+              'hello',
+              options,
+              'operator-1',
+              'human',
+              undefined,
+              undefined,
+              undefined,
+              startAuthority(),
+            )
+          : durable[method]('hello', options);
+      await expectRefusedBeforeCore(pending, core, `reserved key '${key}'`);
+    });
+
+    it('isolates caller context from core state while accepting the core re-entry context', async () => {
+      const { durable, core } = guardedCore('stream');
+      const requestContext = actorContext();
+      await durable.stream('hello', { runId: 'run-1', requestContext });
+      const executionContext = core.mock.calls[0]?.[1]?.requestContext;
+      expect(executionContext).toBeInstanceOf(RequestContext);
+      expect(executionContext).not.toBe(requestContext);
+      expect(executionContext?.get(ACTOR_CONTEXT_KEY)).toEqual(
+        requestContext.get(ACTOR_CONTEXT_KEY),
+      );
+      executionContext?.set('mastra__durableExecutions', { 'run-1': {} });
+      expect(requestContext.has('mastra__durableExecutions')).toBe(false);
+      await durable.stream('queued', {
+        runId: 'run-2',
+        requestContext: executionContext,
+        _detachObserverOnCancel: true,
+      });
+      expect(core.mock.calls[1]?.[1]?.requestContext).toBe(executionContext);
+      expect(core.mock.calls[1]?.[1]?._detachObserverOnCancel).toBe(true);
+
+      core.mockClear();
+      requestContext.set('mastra__scopes', ['resource:forged']);
+      await expectRefusedBeforeCore(
+        durable.stream('hello', { runId: 'run-3', requestContext }),
+        core,
+        "reserved key 'mastra__scopes'",
+      );
+    });
 
     it.each([
       { method: 'stream', coreMethod: 'stream' },

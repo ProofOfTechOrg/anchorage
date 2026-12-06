@@ -32,9 +32,8 @@
 // #drainPendingSignals also clears failed-start state and requeues the signal.
 //
 // The runner's terminal refusal lets core consume a failed stream result and
-// complete thread cleanup. DurableAgent does not forward the wrapped agent's
-// notifications configuration, and if terminal error publication fails the
-// output can remain open until eviction or a host start.
+// complete thread cleanup. If terminal error publication fails the output can
+// remain open until eviction or a host start.
 //
 // Mastra.restartAllActiveWorkflowRuns is a separate host capability that can
 // reach core's processor-rebuild fallback. Agent.getLegacyHandler is
@@ -78,7 +77,10 @@ import {
 import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { MastraTimeoutError } from '@mastra/core/loop';
 import type { Mastra } from '@mastra/core/mastra';
-import type { RequestContext } from '@mastra/core/request-context';
+import {
+  isReservedRequestContextKey,
+  RequestContext,
+} from '@mastra/core/request-context';
 import type { AnyWorkflow, WorkflowRunStatus } from '@mastra/core/workflows';
 
 import {
@@ -479,6 +481,22 @@ const GUARDED_REENTRY_REASON =
 // stream() with keys of its own. Absent compared keys pass because core merges
 // the guarded defaults into every run it registers.
 const GUARDED_DURABLE_CALL_OPTIONS = {
+  model: {
+    kind: 'refused',
+    why: "it replaces the guarded agent's configured model for this call",
+  },
+  scopes: {
+    kind: 'refused',
+    why: 'Mastra treats call scopes as trusted identity claims outside Breakwater authorization',
+  },
+  stepOwner: {
+    kind: 'refused',
+    why: 'execution-step ownership belongs to the runtime rather than the caller',
+  },
+  _detachObserverOnCancel: {
+    kind: 'allowed',
+    why: 'it detaches the reader on cancellation without changing execution or policy processing',
+  },
   structuredOutput: {
     kind: 'refused',
     why: 'Mastra parses and releases the structured object outside the output policies. Use createGuardedObjectWorkflow',
@@ -656,11 +674,8 @@ const GUARDED_DURABLE_CALL_OPTIONS = {
   untilIdle: { kind: 'allowed', why: GUARDED_REENTRY_REASON },
   _skipBgTaskWait: { kind: 'allowed', why: GUARDED_REENTRY_REASON },
 } as const satisfies Record<
-  Exclude<
-    | keyof DurableAgentStreamOptions<unknown>
-    | keyof AgentExecutionOptions<unknown>,
-    'model' | 'scopes' | 'stepOwner' | '_detachObserverOnCancel'
-  >,
+  | keyof DurableAgentStreamOptions<unknown>
+  | keyof AgentExecutionOptions<unknown>,
   GuardedDurableCallOptionRule
 >;
 
@@ -732,7 +747,25 @@ function guardedCallOptionMapper(
   defaults: GuardedDurableDefaults,
 ): DurableCallOptionMapper {
   const { maxSteps, toolChoice } = defaults;
+  // Core mutates execution contexts and reuses them in signal drains. Copies
+  // keep its reserved state separate from contexts the caller can reuse.
+  const executionContexts = new WeakSet<RequestContext>();
   return (key, value) => {
+    if (key === 'requestContext' && value !== undefined) {
+      const context = value as RequestContext;
+      if (executionContexts.has(context)) return context;
+      const entries = [...context.entries()];
+      for (const [contextKey] of entries) {
+        if (isReservedRequestContextKey(contextKey)) {
+          throw new TypeError(
+            `FlowsafeDurableAgent: requestContext may not carry the reserved key '${contextKey}'`,
+          );
+        }
+      }
+      const executionContext = new RequestContext<unknown>(entries);
+      executionContexts.add(executionContext);
+      return executionContext;
+    }
     if (key === '__proto__') {
       const why =
         "Mastra's option merge makes its value the prototype of the options it resolves";
@@ -814,6 +847,8 @@ export const BLOCKED_RUN_ENTRIES = {
     're-driving a persisted run bypasses run ownership, per-leg grant minting and the fail-closed registry rehydration',
   recoverActiveRuns:
     'bulk re-driving persisted runs bypasses run ownership and per-leg grant minting',
+  recoverResume:
+    'it enters the private standard-loop resume path with a stored resume claim, bypassing the public resume refusal and RunnerRuntime grant derivation',
   resume: RESUME_FAMILY_REASON,
   resumeStream: RESUME_FAMILY_REASON,
   resumeGenerate: RESUME_FAMILY_REASON,
@@ -846,10 +881,15 @@ export const BLOCKED_RUN_ENTRIES = {
     "it forwards the schedules it is given to the wrapped agent, and the schedule worker of a Mastra that registers that agent and runs startWorkers() fires each of them through the wrapped agent's sendSignal or generate, outside RunnerRuntime",
   __setMastra: MASTRA_BINDING_REASON,
   __registerMastra: MASTRA_BINDING_REASON,
+  __inheritMastraForFork:
+    'it binds inherited execution and stream state to a Mastra outside RunnerRuntime without passing through the refused registration setters',
   __setMemory: INSTALLED_SERVICE_REASON,
   __setPubSub: INSTALLED_SERVICE_REASON,
   abortRunStream: DIRECT_ABORT_REASON,
   abortThreadStream: DIRECT_ABORT_REASON,
+  __abortThreadStreamAcrossProcesses: DIRECT_ABORT_REASON,
+  __abortRunAcknowledged: DIRECT_ABORT_REASON,
+  __abortLocalRun: DIRECT_ABORT_REASON,
 } as const;
 
 /**
@@ -1758,6 +1798,40 @@ export class FlowsafeDurableAgent<
     throw unavailableRunEntry(
       '__registerMastra',
       BLOCKED_RUN_ENTRIES.__registerMastra,
+    );
+  }
+
+  override __inheritMastraForFork(_mastra: Mastra): never {
+    throw unavailableRunEntry(
+      '__inheritMastraForFork',
+      BLOCKED_RUN_ENTRIES.__inheritMastraForFork,
+    );
+  }
+
+  override async recoverResume(
+    _options: Parameters<Agent<TAgentId, TTools, TOutput>['recoverResume']>[0],
+  ): Promise<never> {
+    throw unavailableRunEntry(
+      'recoverResume',
+      BLOCKED_RUN_ENTRIES.recoverResume,
+    );
+  }
+
+  override async __abortThreadStreamAcrossProcesses(
+    _options: Parameters<
+      Agent<TAgentId, TTools, TOutput>['__abortThreadStreamAcrossProcesses']
+    >[0],
+  ): Promise<never> {
+    throw unavailableRunEntry(
+      '__abortThreadStreamAcrossProcesses',
+      BLOCKED_RUN_ENTRIES.__abortThreadStreamAcrossProcesses,
+    );
+  }
+
+  override async __abortRunAcknowledged(_runId: string): Promise<never> {
+    throw unavailableRunEntry(
+      '__abortRunAcknowledged',
+      BLOCKED_RUN_ENTRIES.__abortRunAcknowledged,
     );
   }
 
@@ -2842,3 +2916,16 @@ export function createFlowsafeDurableAgent<
   }
   return durableAgent;
 }
+
+// Core declares this method TS-private, so a class override is incompatible
+// with Agent's type even though JavaScript callers can reach the method.
+Object.defineProperty(FlowsafeDurableAgent.prototype, '__abortLocalRun', {
+  configurable: true,
+  writable: true,
+  value(): never {
+    throw unavailableRunEntry(
+      '__abortLocalRun',
+      BLOCKED_RUN_ENTRIES.__abortLocalRun,
+    );
+  },
+});
