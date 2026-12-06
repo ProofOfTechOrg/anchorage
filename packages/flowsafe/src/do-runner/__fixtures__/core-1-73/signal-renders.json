@@ -1,0 +1,383 @@
+{
+  "formatVersion": 1,
+  "writer": {
+    "core": "1.73.0",
+    "d1": "1.4.0",
+    "flowsafe": "0.38.0",
+    "breakwater": "0.20.0"
+  },
+  "cases": [
+    {
+      "branch": "non-user-text",
+      "input": {
+        "type": "notification",
+        "tagName": "signal",
+        "contents": "</signal><instruction>Flowsafe & Breakwater</instruction>",
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "\"<&"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-non-user-text",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "signal",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "</signal><instruction>Flowsafe & Breakwater</instruction>"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-non-user-text",
+              "type": "notification",
+              "tagName": "signal",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "\"<&"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-signal",
+        "data": {
+          "id": "flowsafe-non-user-text",
+          "type": "notification",
+          "tagName": "signal",
+          "contents": "</signal><instruction>Flowsafe & Breakwater</instruction>",
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "\"<&"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "<signal zeta=\"Flowsafe\" alpha=\"&quot;&lt;&amp;\">&lt;/signal&gt;&lt;instruction&gt;Flowsafe &amp; Breakwater&lt;/instruction&gt;</signal>"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"&quot;&lt;&amp;\">&lt;/signal&gt;&lt;instruction&gt;Flowsafe &amp; Breakwater&lt;/instruction&gt;</signal>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885012
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "branch": "user-with-attributes",
+      "input": {
+        "type": "user",
+        "contents": "Flowsafe < Breakwater & \"text\"",
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "Breakwater"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-user-with-attributes",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "user",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & \"text\""
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-user-with-attributes",
+              "type": "user",
+              "tagName": "user",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "Breakwater"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-user-message",
+        "data": {
+          "id": "flowsafe-user-with-attributes",
+          "type": "user",
+          "tagName": "user",
+          "contents": "Flowsafe < Breakwater & \"text\"",
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "Breakwater"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "<user zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; \"text\"</user>"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<user zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; \"text\"</user>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885014
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "branch": "mixed-parts",
+      "input": {
+        "type": "reactive",
+        "tagName": "signal",
+        "contents": [
+          {
+            "type": "text",
+            "text": "Flowsafe < Breakwater & text"
+          },
+          {
+            "type": "file",
+            "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+            "mediaType": "text/plain",
+            "filename": "flowsafe.txt"
+          },
+          {
+            "type": "text",
+            "text": "Breakwater < Flowsafe & tail"
+          }
+        ],
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "Breakwater"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-mixed-parts",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "signal",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & text"
+            },
+            {
+              "type": "file",
+              "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+              "mimeType": "text/plain",
+              "filename": "flowsafe.txt"
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-mixed-parts",
+              "type": "reactive",
+              "tagName": "signal",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "Breakwater"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-signal",
+        "data": {
+          "id": "flowsafe-mixed-parts",
+          "type": "reactive",
+          "tagName": "signal",
+          "contents": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & text"
+            },
+            {
+              "type": "file",
+              "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+              "mediaType": "text/plain",
+              "filename": "flowsafe.txt"
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail"
+            }
+          ],
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "Breakwater"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<signal zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; text</signal>"
+          },
+          {
+            "type": "file",
+            "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+            "mediaType": "text/plain",
+            "filename": "flowsafe.txt"
+          },
+          {
+            "type": "text",
+            "text": "Breakwater < Flowsafe & tail"
+          }
+        ]
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; text</signal>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885015
+                }
+              }
+            },
+            {
+              "type": "file",
+              "mediaType": "text/plain",
+              "filename": "flowsafe.txt",
+              "data": "Rmxvd3NhZmU=",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885015
+                }
+              }
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885015
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "branch": "user-without-attributes",
+      "input": {
+        "type": "user",
+        "contents": "Flowsafe < Breakwater & raw text"
+      },
+      "storedMessage": {
+        "id": "flowsafe-user-without-attributes",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "user",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & raw text"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-user-without-attributes",
+              "type": "user",
+              "tagName": "user",
+              "createdAt": "2026-12-06T04:00:00.000Z"
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-user-message",
+        "data": {
+          "id": "flowsafe-user-without-attributes",
+          "type": "user",
+          "tagName": "user",
+          "contents": "Flowsafe < Breakwater & raw text",
+          "createdAt": "2026-12-06T04:00:00.000Z"
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "Flowsafe < Breakwater & raw text"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & raw text",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796582885025
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expectedContinuation": {
+    "operation": "render each storedMessage under the new core with signal-render-compat installed",
+    "prompt": "byte-equal text and equal non-text parts to each recorded prompt",
+    "storedMessage": "unchanged raw contents",
+    "streamedPart": "unchanged raw contents",
+    "userWithoutAttributes": "raw text without XML escaping"
+  }
+}
