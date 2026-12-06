@@ -118,6 +118,8 @@ const result = await agent.generate('Summarize the account.', {
 
 The handle exposes `generate()` and `stream()`. Each call requires `requestContext` and accepts optional `runId`, `memory`, and `abortSignal`. Opted-in agents also accept a schema on [structured calls](#structured-output). The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor and model overrides. It rejects unknown construction fields so misspelled options cannot reach Mastra unread.
 
+The factory refuses `knowledge` and `scopes` at construction. Guarded calls also refuse caller request-context keys starting with `mastra__` or `__mastra_`. Mastra reserves these namespaces for framework state. Pass thread and resource identifiers through the call's `memory` option.
+
 `allowedRoles` is an exact allowlist with no role hierarchy.
 
 A guarded agent refuses title-enabled configuration whenever it resolves a `Memory`, including function-valued and inherited memory. It also checks a `Memory` instance at construction. The guarded agent never generates a thread title, including when a host starts the durable loop with call-level `memory.options.generateTitle`. Disable `generateTitle` on the guarded agent's `Memory`: Mastra's title model call bypasses the input and output policies.

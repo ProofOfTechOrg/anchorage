@@ -981,7 +981,19 @@ describe('guarded input asset URL origins', () => {
       }),
     ]);
     expect(JSON.stringify(events)).not.toContain('unlisted.example');
-    expect.soft(after).toEqual(before);
+    expect.soft(after).toEqual(
+      loop === 'durable'
+        ? [
+            ...before,
+            expect.objectContaining({
+              role: 'user',
+              content: expect.objectContaining({
+                parts: [{ type: 'text', text: 'signal call input' }],
+              }),
+            }),
+          ]
+        : before,
+    );
   });
 
   it.each([

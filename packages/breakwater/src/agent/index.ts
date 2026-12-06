@@ -36,6 +36,7 @@ import type {
   Processor,
 } from '@mastra/core/processors';
 import {
+  isReservedRequestContextKey as isReservedMastraContextKey,
   MASTRA_INHERITED_MEMORY_KEY,
   RequestContext,
 } from '@mastra/core/request-context';
@@ -1578,6 +1579,11 @@ function guardedCallOptions(
     throw new TypeError(
       'GuardedAgent: requestContext is required and must be a RequestContext',
     );
+  }
+  for (const key of candidate.requestContext.keys()) {
+    if (isReservedMastraContextKey(key)) {
+      throw new TypeError('GuardedAgent: reserved Mastra request context key');
+    }
   }
   if (candidate.runId !== undefined && typeof candidate.runId !== 'string') {
     throw new TypeError('GuardedAgent: runId must be a string');

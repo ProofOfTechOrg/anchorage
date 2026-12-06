@@ -1674,6 +1674,57 @@ describe('guarded call-option boundary', () => {
     expect(modelCall).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s refuses reserved Mastra context keys before authorization', async (method) => {
+    for (const key of [
+      'mastra__scopes',
+      'mastra__threadId',
+      '__mastra_runDeadline',
+      '__mastra_requireToolApproval',
+      'mastra__futureKey',
+      '__mastra_futureKey',
+      'mastra__',
+      '__mastra_',
+    ]) {
+      const modelCall = vi.fn();
+      const authorize = vi.fn(() => true);
+      const agent = guarded({
+        model: testModel('unreachable', modelCall),
+        authorize,
+      });
+      const requestContext = actorContext();
+      requestContext.setRaw(key, undefined);
+
+      await expect(agent[method]('hello', { requestContext })).rejects.toThrow(
+        /reserved Mastra request context key/,
+      );
+      expect(authorize).not.toHaveBeenCalled();
+      expect(modelCall).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s accepts application context keys resembling Mastra prefixes', async (method) => {
+    const modelCall = vi.fn();
+    const agent = guarded({ model: testModel('model answer', modelCall) });
+    const requestContext = actorContext();
+    for (const key of [
+      'mastra_custom',
+      'app_mastra__scopes',
+      'app__mastra_key',
+    ]) {
+      requestContext.set(key, true);
+    }
+
+    const result = await agent[method]('hello', { requestContext });
+    expect(await result.text).toBe('model answer');
+    expect(modelCall).toHaveBeenCalledOnce();
+  });
+
   it('rejects missing options, missing context, symbols, accessors, and non-plain objects', async () => {
     const agent = guarded();
     const symbolOptions = { requestContext: actorContext() };
@@ -2046,6 +2097,8 @@ describe('guarded construction and processor validation', () => {
     'signals',
     'editor',
     'rawConfig',
+    'knowledge',
+    'scopes',
   ])("rejects unsafe construction option '%s'", (key) => {
     expect(() => guarded({ [key]: undefined } as never)).toThrow(
       new RegExp(`option '${key}'.*not allowed`),
@@ -3334,6 +3387,11 @@ describe('Mastra Agent execution-entry inventory', () => {
   it('requires every own prototype property to remain classified', () => {
     const wrapped = ['generate', 'stream'];
     const intentionallyUnavailable = [
+      '__abortLocalRun',
+      '__abortRunAcknowledged',
+      '__abortThreadStreamAcrossProcesses',
+      '__getEnqueuePendingSignal',
+      '__notifyBackgroundTaskFinished',
       '__runInputProcessors',
       '__runOutputProcessors',
       '__runProcessInputStep',
@@ -3342,17 +3400,30 @@ describe('Mastra Agent execution-entry inventory', () => {
       'approveNetworkToolCall',
       'approveToolCall',
       'approveToolCallGenerate',
+      'attachStreamPublisher',
+      'clearPubsubTopic',
+      'coverMemory',
       'declineNetworkToolCall',
       'declineToolCall',
       'declineToolCallGenerate',
+      'deleteRunSnapshots',
+      'emitError',
+      'executeWorkflow',
+      'fenceRunPubSub',
       'genTitle',
       'generateLegacy',
       'generateTitleFromUserMessage',
+      'installAbortWithTotalTimeout',
       'network',
+      'owningReaderTerminal',
       'prepare',
       'queueMessage',
+      'queueSignal',
       'recover',
       'recoverActiveRuns',
+      'recoverResume',
+      'redeliverDeadlineError',
+      'requestRemoteAbort',
       'resume',
       'resumeGenerate',
       'resumeNetwork',
@@ -3364,6 +3435,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'sendStateSignal',
       'sendStreamResume',
       'sendToolApproval',
+      'settleExecution',
       'streamLegacy',
       'streamUntilIdle',
     ];
@@ -3373,6 +3445,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__fork',
       '__getDrainPendingSignals',
       '__getEditorConfig',
+      '__getExecutionEnginePolicy',
       '__getGoalConfig',
       '__getLogger',
       '__getMaxProcessorRetries',
@@ -3380,14 +3453,28 @@ describe('Mastra Agent execution-entry inventory', () => {
       // Resolves and prepares models, including dynamic model functions, as
       // getModel does; starts no run.
       '__getModelAndModelList',
+      '__getNotificationConfig',
       '__getOverridableFields',
+      '__getPublishedRunOwner',
+      '__getReplayOwner',
+      '__getRunOwner',
+      '__getRunRecord',
       '__getStaticAgents',
+      '__getStreamBus',
+      '__getSubscribePendingSignals',
+      '__getSuspendedRunRequestContextValue',
+      '__hasDurableExecution',
+      '__hasFixedMemory',
       '__hasSubAgentsConfigured',
+      '__inheritMastraForFork',
+      '__initializeDurableExecution',
       '__isStoredVersionApplied',
       // Lists input and resolved error processors for the LLM-request lane;
       // starts no run.
       '__listLLMRequestProcessors',
       '__markStoredVersionApplied',
+      '__ownsPlainStreamPublisher',
+      '__registerExecutionEnginePolicy',
       '__registerMastra',
       '__registerPrimitives',
       '__resetToOriginalModel',
@@ -3396,17 +3483,22 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__resolveRunErrorProcessors',
       // Writes declarative schedule metadata; it starts no scheduled run.
       '__setDeclaredSchedules',
+      '__setKnowledge',
       '__setMemory',
       '__setPubSub',
       // Installs another agent as the target the thread runtime drives.
       '__setThreadRuntimeAgent',
       '__setTools',
       '__setWorkspace',
+      '__subscribeToRunStream',
       '__supportsThreadSignalCancellation',
       '__updateInstructions',
       '__updateModel',
+      '__untilIdleHandlesBackgroundTask',
+      '__usesSharedRunLog',
+      '__validateStaticModelTimeoutSettings',
       'assertSupportsPreparedModels',
-      'agent',
+      'agentForExecution',
       'browser',
       // Cancels queued idle signals; it can stop pending work, never start it.
       'cancelQueuedMessages',
@@ -3423,6 +3515,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'discoverThreadPeers',
       'durable',
       'enableBackgroundTasks',
+      'executionEngine',
       // Pure title-generation prefilter; it cannot initiate agent execution.
       'filterUiMessagesByThread',
       'formatMessagePartsForTitle',
@@ -3444,6 +3537,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'getDefaultStreamOptionsLegacy',
       'getDescription',
       'getInstructions',
+      'getKnowledge',
       'getLegacyHandler',
       'getLLM',
       'getMastraInstance',
@@ -3457,19 +3551,24 @@ describe('Mastra Agent execution-entry inventory', () => {
       'getObjective',
       'getProcessorRunner',
       'getPubSub',
+      'getScopes',
       'getSkill',
       'getSkillsProcessors',
       'getSubAgentToolSchemas',
+      'getThreadRunTarget',
       'getToolPayloadTransform',
       'getToolsForExecution',
       'getTracingPolicy',
       'getVoice',
+      'getWorkflow',
       'getWorkspace',
       'getWorkspaceInstructionsProcessors',
+      'guardrailLogger',
       'hasOwnBrowser',
       'hasOwnMemory',
       'hasOwnPubSub',
       'hasOwnWorkspace',
+      'hasResumableStreams',
       'isModelFallbacks',
       'listActiveRuns',
       'listActiveThreadRuns',
@@ -3483,12 +3582,14 @@ describe('Mastra Agent execution-entry inventory', () => {
       'listErrorProcessors',
       'listInputProcessorLoadedTools',
       'listInputProcessors',
+      'listKnowledgeTools',
       'listMemoryTools',
       'listOutputProcessors',
       'listResolvedInputProcessors',
       'listResolvedLLMRequestProcessors',
       'listResolvedOutputProcessors',
       'listScorers',
+      'listSignalProviders',
       'listSkills',
       'listSkillTools',
       'listSuspendedRuns',
@@ -3497,6 +3598,8 @@ describe('Mastra Agent execution-entry inventory', () => {
       'listWorkflowTools',
       'listWorkflows',
       'listWorkspaceTools',
+      'loadLatestMessageListState',
+      'loadRecalledMessages',
       'normalizeModelFallbacks',
       'observe',
       'prepareModels',
@@ -3518,6 +3621,8 @@ describe('Mastra Agent execution-entry inventory', () => {
       'resolveTitleGenerationConfig',
       'resolveTitleInstructions',
       'resolveToolHooks',
+      'returnsDurableStreamResult',
+      'scheduleReaderCleanup',
       'setBrowser',
       'setChannels',
       'setObjective',
@@ -3535,6 +3640,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       // cannot re-address the claim, and no run path reads the fields it edits.
       'updateThreadPeerAdvertisement',
       'voice',
+      'workflowEngine',
       'wrapToolsWithHooks',
       'wrapToolWithHooks',
     ];
