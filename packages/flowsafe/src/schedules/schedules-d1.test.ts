@@ -535,6 +535,39 @@ describe('D1SchedulesStorage', () => {
     expect(after?.lastFireAt).toBe(NOW);
   });
 
+  it('updates status with the winning fire and leaves it unchanged on a lost fire', async () => {
+    const { store } = storeOver();
+    await store.createSchedule(workflowSchedule({ nextFireAt: NOW }));
+    await expect(
+      store.updateScheduleNextFire(
+        'schedule_a',
+        NOW,
+        NOW + 60_000,
+        NOW,
+        'run_winner',
+        'completed',
+      ),
+    ).resolves.toBe(true);
+    const completed = await store.getSchedule('schedule_a');
+    expect(completed).toMatchObject({
+      status: 'completed',
+      nextFireAt: NOW + 60_000,
+      lastFireAt: NOW,
+      lastRunId: 'run_winner',
+    });
+    await expect(
+      store.updateScheduleNextFire(
+        'schedule_a',
+        NOW,
+        NOW + 120_000,
+        NOW,
+        'run_loser',
+        'active',
+      ),
+    ).resolves.toBe(false);
+    expect(await store.getSchedule('schedule_a')).toEqual(completed);
+  });
+
   it('updateScheduleNextFire LOSES when the expected value no longer matches (the concurrent-tick loser)', async () => {
     // #given a schedule the FIRST tick already advanced
     const { store } = storeOver();

@@ -132,7 +132,10 @@ function buildGated(storage: MastraCompositeStore): RunnerRuntime {
  * unadopted domain carries no product data; adopting it must define retention
  * in the same change.
  */
-type StorageOwnership = 'deployment-wide' | 'unadopted';
+type StorageOwnership =
+  | 'deployment-wide'
+  | 'unadopted'
+  | 'Mastra; inert under Flowsafe because run fencing is disabled';
 
 /**
  * How a table's rows expire. This is the lifecycle decision a new Mastra table
@@ -210,6 +213,15 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       coverage: 'deployment-wide',
       retention: { kind: 'background-task-ttl' },
       accounting: { category: 'background-tasks' },
+    },
+    {
+      table: 'mastra_memory_run_fences',
+      coverage: 'Mastra; inert under Flowsafe because run fencing is disabled',
+      retention: {
+        kind: 'none',
+        because: 'none needed: empty by construction',
+      },
+      accounting: { excluded: 'run fencing is disabled' },
     },
     {
       table: 'mastra_messages',
@@ -290,6 +302,15 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       },
     },
     {
+      table: 'mastra_workflow_run_owners',
+      coverage: 'Mastra; inert under Flowsafe because run fencing is disabled',
+      retention: {
+        kind: 'none',
+        because: 'none needed: empty by construction',
+      },
+      accounting: { excluded: 'run fencing is disabled' },
+    },
+    {
       table: 'mastra_workflow_snapshot',
       coverage: 'deployment-wide',
       retention: { kind: 'run-ttl' },
@@ -314,10 +335,16 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     });
     const runtime = buildGated(storage);
 
-    // #when — the workflow run triggers the adapter's six tables; init() then
-    // creates the flowsafe-owned domain tables (signals' two + schedules' two —
-    // each builds its schema on init()).
-    await runtime.start('gated', { runId: 'abc_r1', inputData: {} });
+    const started = await runtime.start('gated', {
+      runId: 'abc_r1',
+      inputData: {},
+    });
+    expect(started.status).toBe('suspended');
+    const completed = await runtime.resume('gated', 'abc_r1', {
+      step: 'gate',
+      resumeData: { go: true },
+    });
+    expect(completed.status).toBe('success');
     await storage.init();
 
     // #then — the exact inventory, pinned. A Mastra bump that adds a table (or
@@ -326,6 +353,12 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
     expect(tableNames(sqlite)).toEqual(
       MASTRA_TABLES.map((entry) => entry.table),
     );
+    expect(
+      sqlite.prepare('SELECT * FROM mastra_workflow_run_owners').all(),
+    ).toEqual([]);
+    expect(
+      sqlite.prepare('SELECT * FROM mastra_memory_run_fences').all(),
+    ).toEqual([]);
   });
 
   it('every retention declaration is anchored to a REAL purge target (the exported inventories), not to intent', async () => {

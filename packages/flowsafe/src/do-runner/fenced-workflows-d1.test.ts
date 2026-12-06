@@ -224,6 +224,159 @@ async function direct(
 
 afterEach(() => vi.restoreAllMocks());
 
+describe('guarded snapshot status writes', () => {
+  it.each([
+    'owned binding',
+    'adapter fallback',
+  ] as const)('compares status atomically on the %s path', async (path) => {
+    const sql = openSqlite();
+    const binding = sqliteUnitDatabase(sql);
+    const domain = new FencedWorkflowsStorageD1({
+      binding: (path === 'owned binding'
+        ? binding
+        : { prepare: binding.prepare }) as never,
+    });
+    await domain.init();
+    const write = (
+      runId: string,
+      status: WorkflowRunState['status'],
+      expectedStatus?: Parameters<
+        WorkflowsStorageD1['persistWorkflowSnapshot']
+      >[0]['expectedStatus'],
+    ) =>
+      domain.persistWorkflowSnapshot({
+        workflowName: 'workflow',
+        runId,
+        snapshot: { ...pending(), runId, status },
+        expectedStatus,
+      });
+    const rows = () =>
+      sql
+        .prepare('SELECT * FROM mastra_workflow_snapshot ORDER BY run_id')
+        .all();
+
+    await expect(write('run', 'pending', [])).resolves.toBe(true);
+    const inserted = rows();
+    await expect(write('run', 'running', [])).resolves.toBe(false);
+    expect(rows()).toEqual(inserted);
+    await expect(write('run', 'running', 'pending')).resolves.toBe(true);
+    await expect(
+      write('run', 'canceled', ['pending', 'running']),
+    ).resolves.toBe(true);
+    const canceled = rows();
+    await expect(write('run', 'running', ['pending', 'running'])).resolves.toBe(
+      false,
+    );
+    expect(rows()).toEqual(canceled);
+    await expect(write('missing', 'pending', 'running')).resolves.toBe(true);
+  });
+
+  it('refuses storage ownership operations and a supplied fence without I/O', async () => {
+    const h = await fixture();
+    const prepare = vi.spyOn(h.db, 'prepare');
+    const batch = vi.spyOn(h.db, 'batch');
+    const fence = { runId: 'run', ownerId: 'owner', generation: 1 };
+    expect(h.domain.supportsRunFencing()).toBe(false);
+    expect(h.domain.supportsGuardedSnapshotWrites()).toBe(true);
+    for (const operation of [
+      () =>
+        h.domain.claimRunOwnership({
+          runId: 'run',
+          ownerId: 'owner',
+          leaseMs: 15_000,
+        }),
+      () => h.domain.renewRunOwnership({ ...fence, leaseMs: 15_000 }),
+      () => h.domain.releaseRunOwnership(fence),
+      () => h.domain.getRunOwnership({ runId: 'run' }),
+      () =>
+        h.domain.persistWorkflowSnapshot({
+          workflowName: 'workflow',
+          runId: 'run',
+          snapshot: pending(),
+          fence,
+        }),
+    ]) {
+      await expect(operation()).rejects.toMatchObject({
+        id: 'STORAGE_RUN_FENCING_NOT_SUPPORTED',
+      });
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    expect(batch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { expectedStatus: [] },
+    { expectedStatus: ['pending'] },
+  ] as const)('inserts a scoped initial row with expectedStatus %j', async ({
+    expectedStatus,
+  }) => {
+    const h = await fixture({ keyed: true, state: 'proof-only' });
+    const result = await direct(h, { expectedStatus: [...expectedStatus] });
+    expect(result.value).toBe(true);
+    expect(result.witness.row.runId).toBe('run');
+    expect(h.rows()).toHaveLength(1);
+    expect((await h.fence.read()).proofRunId).toBe('run');
+  });
+
+  it('returns false before initial-admission conflicts over a canceled row', async () => {
+    const h = await fixture({ keyed: true, state: 'proof-only' });
+    await h.domain.persistWorkflowSnapshot({
+      workflowName: 'workflow',
+      runId: 'run',
+      snapshot: { ...pending(), status: 'canceled' },
+    });
+    const before = h.rows();
+    const participants =
+      await h.input.reservationStore?.readForAdmission('key');
+    let written: boolean | undefined;
+    await expect(
+      h.capability.withInitialAdmission(h.input, async () => {
+        written = await h.domain.persistWorkflowSnapshot({
+          workflowName: 'workflow',
+          runId: 'run',
+          snapshot: pending(),
+          expectedStatus: ['pending', 'running'],
+        });
+      }),
+    ).rejects.toBeInstanceOf(ExecutionFenceUnreadableError);
+    expect(written).toBe(false);
+    expect(h.rows()).toEqual(before);
+    expect(await h.input.reservationStore?.readForAdmission('key')).toEqual(
+      participants,
+    );
+    expect((await h.fence.read()).proofRunId).toBeUndefined();
+  });
+
+  it.each([
+    'invalid JSON',
+    'past the SQLite JSON depth',
+  ] as const)('leaves stored %s unchanged when a status guard cannot read it', async (form) => {
+    const h = await fixture();
+    await h.domain.persistWorkflowSnapshot({
+      workflowName: 'workflow',
+      runId: 'run',
+      snapshot: pending(),
+    });
+    h.sql
+      .prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?')
+      .run(
+        form === 'invalid JSON'
+          ? '{'
+          : JSON.stringify(withDeepValue({ ...pending(), status: 'canceled' })),
+      );
+    const before = h.rows();
+    await expect(
+      h.domain.persistWorkflowSnapshot({
+        workflowName: 'workflow',
+        runId: 'run',
+        snapshot: pending(),
+        expectedStatus: ['pending', 'running'],
+      }),
+    ).resolves.toBe(false);
+    expect(h.rows()).toEqual(before);
+  });
+});
+
 describe('cooperative pause entry boundary', () => {
   const schema = z.object({});
   const step = (id: string) =>
@@ -3703,10 +3856,33 @@ describe('settled-row guard on unscoped persistence', () => {
     sql.includes('SET snapshot = ?1, updatedAt = ?2');
   const isProbe = (sql: string) => sql.includes('AS readable');
   const isAdmission = (sql: string) =>
-    /^SELECT .* AS admitted,\s+.* AS merge$/s.test(sql);
+    /^SELECT .* AS admitted,\s+.* AS merge,/s.test(sql);
   const isLiveDecision = (sql: string) => /^SELECT .* AS live$/s.test(sql);
   const isRowRead = (sql: string) =>
     sql.startsWith('SELECT workflow_name, run_id, resourceId, snapshot');
+
+  it('keeps cancellation written immediately before a guarded upsert', async () => {
+    const h = await fixture();
+    await persist(h.domain, snapshot('running'));
+    let canceled: unknown;
+    interceptStatements(h, 'before', isUpsert, () => {
+      h.sql
+        .prepare(
+          "UPDATE mastra_workflow_snapshot SET snapshot = json_set(snapshot, '$.status', 'canceled')",
+        )
+        .run();
+      canceled = h.rows();
+    });
+    await expect(
+      h.domain.persistWorkflowSnapshot({
+        workflowName: 'workflow',
+        runId: 'run',
+        snapshot: snapshot('running'),
+        expectedStatus: ['pending', 'running'],
+      }),
+    ).resolves.toBe(false);
+    expect(h.rows()).toEqual(canceled);
+  });
 
   it.each(
     SETTLED_FORMS,
@@ -4137,7 +4313,7 @@ describe('settled-row guard on unscoped persistence', () => {
     );
 
     // #then it is written as given
-    expect(outcome).toBeUndefined();
+    expect(outcome).toBe(true);
     expect(h.rows()).toMatchObject([{ snapshot: JSON.stringify(value) }]);
   });
 

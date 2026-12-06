@@ -1446,7 +1446,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     newNextFireAt: number,
     lastFireAt: number,
     lastRunId: string,
-    _newStatus?: ScheduleStatus,
+    newStatus?: ScheduleStatus,
     context?: MutationEpochContext,
   ): Promise<boolean> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);
@@ -1459,7 +1459,8 @@ export class D1SchedulesStorage extends SchedulesStorage {
           .prepare(
             `UPDATE ${this.#schedules}
          SET nextFireAt = ?13, lastFireAt = ?14, lastRunId = ?15, updatedAt = ?16,
-             nominalFireAt = NULL, admissionRefusals = 0, fireStateNextFireAt = NULL
+             nominalFireAt = NULL, admissionRefusals = 0, fireStateNextFireAt = NULL,
+             status = coalesce(?19, status)
          WHERE id = ?17 AND nextFireAt = ?18 AND status = 'active'
            AND nextFireAt <= ?14 AND at IS NULL
            AND deletionRequestedAt IS NULL AND ${scheduleMutationGuard(prepared)}
@@ -1473,6 +1474,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
             Date.now(),
             id,
             expectedNextFireAt,
+            newStatus ?? null,
           ),
       ],
       [2],

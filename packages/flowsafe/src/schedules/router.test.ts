@@ -269,6 +269,41 @@ const WORKFLOW_CREATE = {
 const ONE_OFF_NOW = Date.parse('2027-01-01T12:00:00Z');
 const ONE_OFF_AT = ONE_OFF_NOW + 60_000;
 
+describe('Flowsafe schedule timing fields', () => {
+  it.each([
+    'runAt',
+    'endAt',
+  ] as const)('refuses %s on workflow and agent create and update', async (field) => {
+    for (const target of [
+      { workflowId: 'wf' },
+      { agentId: 'a1', prompt: 'go' },
+    ]) {
+      const { call, store } = harness(ctx('timing', 'operator'));
+      const refused = await call('POST', '/api/schedules', {
+        ...target,
+        [field]: ONE_OFF_AT,
+      });
+      expect(refused.status).toBe(400);
+      expect(JSON.stringify(refused.body)).toContain(field);
+      expect(store.m.size).toBe(0);
+
+      const created = await call('POST', '/api/schedules', {
+        ...target,
+        cron: '*/5 * * * *',
+      });
+      expect(created.status).toBe(201);
+      const schedule = created.body.schedule as { id: string };
+      const before = await store.getSchedule(schedule.id);
+      const updated = await call('PATCH', `/api/schedules/${schedule.id}`, {
+        [field]: ONE_OFF_AT,
+      });
+      expect(updated.status).toBe(400);
+      expect(JSON.stringify(updated.body)).toContain(field);
+      expect(await store.getSchedule(schedule.id)).toEqual(before);
+    }
+  });
+});
+
 describe('createScheduleRouter — gate order', () => {
   it('returns null for a non-schedules path (composes ahead of other routers)', async () => {
     const { call } = harness(ctx('acme', 'operator'));

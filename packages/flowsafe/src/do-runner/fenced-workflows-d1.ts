@@ -3,6 +3,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { type D1DomainConfig, WorkflowsStorageD1 } from '@mastra/cloudflare-d1';
+import { runFencingNotSupportedError } from '@mastra/core/storage';
 import { EXECUTION_FENCE_TABLE } from '#deployment-identity-protocol';
 import {
   isExecutionPrincipalId,
@@ -97,6 +98,21 @@ const PROVENANCE = 'flowsafe.runProvenance';
 type PersistInput = Parameters<
   WorkflowsStorageD1['persistWorkflowSnapshot']
 >[0];
+
+function expectedStatusSql(
+  snapshot: string,
+  expectedStatus: PersistInput['expectedStatus'],
+  bind: (value: unknown) => string,
+): string {
+  if (expectedStatus === undefined) return '1';
+  const statuses = Array.isArray(expectedStatus)
+    ? expectedStatus
+    : [expectedStatus];
+  return statuses.length === 0
+    ? '0'
+    : `(CASE WHEN json_valid(${snapshot}) THEN json_extract(${snapshot}, '$.status') END) IN (${statuses.map(bind).join(', ')})`;
+}
+
 interface AdmissionScope {
   readonly input: InitialRunAdmission;
   open: boolean;
@@ -453,7 +469,22 @@ function prepareSnapshotReplace(
   database: InitialAdmissionDatabase,
   expected: RawWorkflowSnapshot,
   replacement: { snapshot: string; updatedAt: string },
+  expectedStatus?: PersistInput['expectedStatus'],
 ): SnapshotStatement {
+  const values: unknown[] = [
+    replacement.snapshot,
+    replacement.updatedAt,
+    expected.workflowId,
+    expected.runId,
+    expected.snapshot,
+    expected.createdAt,
+    expected.updatedAt,
+    expected.resourceId,
+  ];
+  const guard = expectedStatusSql('snapshot', expectedStatus, (value) => {
+    values.push(value);
+    return `?${values.length}`;
+  });
   return database
     .prepare(`UPDATE "${expected.tablePrefix}mastra_workflow_snapshot"
     SET snapshot = ?1, updatedAt = ?2
@@ -461,17 +492,9 @@ function prepareSnapshotReplace(
       AND snapshot = ?5 AND createdAt IS ?6 AND updatedAt IS ?7
       AND resourceId IS ?8
       AND (json_valid(?1) OR NOT json_valid(?5))
+      AND ${guard}
     RETURNING workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt`)
-    .bind(
-      replacement.snapshot,
-      replacement.updatedAt,
-      expected.workflowId,
-      expected.runId,
-      expected.snapshot,
-      expected.createdAt,
-      expected.updatedAt,
-      expected.resourceId,
-    );
+    .bind(...values);
 }
 
 /** The replaced row, or undefined when the compare-and-set matched nothing. */
@@ -498,6 +521,7 @@ async function replaceSnapshotRow(
   tablePrefix: string,
   expected: RawWorkflowSnapshot,
   replacement: { snapshot: string; updatedAt: string },
+  expectedStatus?: PersistInput['expectedStatus'],
 ): Promise<boolean> {
   const { snapshot, updatedAt } = replacement;
   if (
@@ -510,18 +534,27 @@ async function replaceSnapshotRow(
     !isCanonicalIsoTime(updatedAt)
   )
     throw new Error('workflow snapshot replacement is malformed');
-  const result = await prepareSnapshotReplace(database, expected, {
-    snapshot,
-    updatedAt,
-  }).all();
+  const result = await prepareSnapshotReplace(
+    database,
+    expected,
+    { snapshot, updatedAt },
+    expectedStatus,
+  ).all();
   if (decodeSnapshotReplace(result, expected) !== undefined) return true;
   // A miss is a refusal when the bound texts alone decide it, and a row that
   // changed otherwise.
+  const values: unknown[] = [snapshot, expected.snapshot];
+  const guard = expectedStatusSql('?2', expectedStatus, (value) => {
+    values.push(value);
+    return `?${values.length}`;
+  });
   const verdict = await decisionRow(
     database,
-    'SELECT json_valid(?1) AS storable, json_valid(?2) AS expected_readable',
-    [snapshot, expected.snapshot],
+    `SELECT json_valid(?1) AS storable, json_valid(?2) AS expected_readable,
+      coalesce(${guard}, 0) AS status_matches`,
+    values,
   );
+  if (!decisionFlag(verdict, 'status_matches')) return false;
   if (
     !decisionFlag(verdict, 'storable') &&
     decisionFlag(verdict, 'expected_readable')
@@ -853,7 +886,20 @@ async function persistPausedSnapshot(
   row: ReturnType<typeof mastraSnapshotRow>,
   now: number,
   revision: number,
+  expectedStatus?: PersistInput['expectedStatus'],
 ): Promise<boolean> {
+  const values: unknown[] = [
+    row.workflowName,
+    row.runId,
+    row.snapshot,
+    String(now),
+    row.updatedAt,
+    revision,
+  ];
+  const guard = expectedStatusSql('snapshot', expectedStatus, (value) => {
+    values.push(value);
+    return `?${values.length}`;
+  });
   const captured = captureStatementResult(
     await database
       .prepare(`
@@ -875,16 +921,10 @@ async function persistPausedSnapshot(
           AND ${lifecycleSql('snapshot', 'transitionIntent')} IS NULL
           AND ${lifecycleSql('snapshot', 'revision')} = ?6
         ELSE 0 END
+      AND ${guard}
     RETURNING workflow_name
   `)
-      .bind(
-        row.workflowName,
-        row.runId,
-        row.snapshot,
-        String(now),
-        row.updatedAt,
-        revision,
-      )
+      .bind(...values)
       .all(),
   );
   return writtenRowCount(captured) === 1;
@@ -1002,17 +1042,30 @@ async function probeRefusedWrite(
   tablePrefix: string,
   address: { workflowId: string; runId: string },
   incoming: string,
-): Promise<{ readable: boolean | undefined; storable: boolean }> {
+  expectedStatus?: PersistInput['expectedStatus'],
+): Promise<{
+  readable: boolean | undefined;
+  storable: boolean;
+  statusMatches: boolean;
+}> {
+  const values: unknown[] = [address.workflowId, address.runId, incoming];
+  const guard = expectedStatusSql('snapshot', expectedStatus, (value) => {
+    values.push(value);
+    return `?${values.length}`;
+  });
   const row = await decisionRow(
     database,
     `SELECT (SELECT json_valid(snapshot) FROM "${tablePrefix}mastra_workflow_snapshot"
       WHERE workflow_name = ?1 AND run_id = ?2) AS readable,
-      json_valid(?3) AS storable`,
-    [address.workflowId, address.runId, incoming],
+      json_valid(?3) AS storable,
+      coalesce((SELECT coalesce(${guard}, 0) FROM "${tablePrefix}mastra_workflow_snapshot"
+        WHERE workflow_name = ?1 AND run_id = ?2), 1) AS status_matches`,
+    values,
   );
   return {
     readable: row.readable === null ? undefined : decisionFlag(row, 'readable'),
     storable: decisionFlag(row, 'storable'),
+    statusMatches: decisionFlag(row, 'status_matches'),
   };
 }
 
@@ -1024,12 +1077,31 @@ async function decideOverUnreadableRow(
   database: InitialAdmissionDatabase,
   stored: DecisionInput,
   incoming: DecisionInput,
-): Promise<{ admitted: boolean; merge: LifecycleMerge }> {
+  storedText: string,
+  expectedStatus?: PersistInput['expectedStatus'],
+): Promise<{
+  admitted: boolean;
+  merge: LifecycleMerge;
+  statusMatches: boolean;
+}> {
+  const values: unknown[] = [
+    stored.projection,
+    incoming.projection,
+    ...(expectedStatus === undefined ||
+    (Array.isArray(expectedStatus) && expectedStatus.length === 0)
+      ? []
+      : [storedText]),
+  ];
+  const guard = expectedStatusSql('?3', expectedStatus, (value) => {
+    values.push(value);
+    return `?${values.length}`;
+  });
   const row = await decisionRow(
     database,
     `SELECT ${decisionSql(settledRowGuardSql('?1', '?2'))} AS admitted,
-      ${lifecycleMergeSql('?1', '?2')} AS merge`,
-    [stored.projection, incoming.projection],
+      ${lifecycleMergeSql('?1', '?2')} AS merge,
+      coalesce(${guard}, 0) AS status_matches`,
+    values,
   );
   const merge = row.merge;
   if (
@@ -1038,7 +1110,11 @@ async function decideOverUnreadableRow(
     merge !== 'stored intent'
   )
     throw new Error('workflow snapshot decision is malformed');
-  return { admitted: decisionFlag(row, 'admitted'), merge };
+  return {
+    admitted: decisionFlag(row, 'admitted'),
+    merge,
+    statusMatches: decisionFlag(row, 'status_matches'),
+  };
 }
 
 /**
@@ -1099,7 +1175,8 @@ async function writeOverUnreadableRow(
     snapshot: string;
     updatedAt: string;
   },
-): Promise<void> {
+  expectedStatus?: PersistInput['expectedStatus'],
+): Promise<boolean> {
   const address = { workflowId: row.workflowName, runId: row.runId };
   const incoming = decisionInput(row.snapshot);
   for (let attempt = 0; attempt < UNREADABLE_ROW_WRITE_ATTEMPTS; attempt++) {
@@ -1115,21 +1192,30 @@ async function writeOverUnreadableRow(
       database,
       storedInput,
       incoming,
+      stored.snapshot,
+      expectedStatus,
     );
+    if (!decision.statusMatches) return false;
     if (!decision.admitted)
       throw new RunSettledConflictError(row.workflowName, row.runId);
     if (
-      await replaceSnapshotRow(database, tablePrefix, stored, {
-        snapshot: mergedSnapshot(
-          storedInput,
-          incoming,
-          row.snapshot,
-          decision.merge,
-        ),
-        updatedAt: row.updatedAt,
-      })
+      await replaceSnapshotRow(
+        database,
+        tablePrefix,
+        stored,
+        {
+          snapshot: mergedSnapshot(
+            storedInput,
+            incoming,
+            row.snapshot,
+            decision.merge,
+          ),
+          updatedAt: row.updatedAt,
+        },
+        expectedStatus,
+      )
     )
-      return;
+      return true;
   }
   throw new ExecutionFenceUnreadableError(
     'workflow snapshot write kept missing a changing row SQLite cannot parse',
@@ -1414,6 +1500,34 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
   readonly #storedRuns = new AsyncLocalStorage<StoredRunScope>();
   readonly #unreadableRowTails = new Map<string, Promise<unknown>>();
 
+  override supportsRunFencing(): boolean {
+    return false;
+  }
+
+  override async claimRunOwnership(
+    _args: Parameters<WorkflowsStorageD1['claimRunOwnership']>[0],
+  ): Promise<never> {
+    throw runFencingNotSupportedError('workflows', this.constructor.name);
+  }
+
+  override async renewRunOwnership(
+    _args: Parameters<WorkflowsStorageD1['renewRunOwnership']>[0],
+  ): Promise<never> {
+    throw runFencingNotSupportedError('workflows', this.constructor.name);
+  }
+
+  override async releaseRunOwnership(
+    _args: Parameters<WorkflowsStorageD1['releaseRunOwnership']>[0],
+  ): Promise<never> {
+    throw runFencingNotSupportedError('workflows', this.constructor.name);
+  }
+
+  override async getRunOwnership(
+    _args: Parameters<WorkflowsStorageD1['getRunOwnership']>[0],
+  ): Promise<never> {
+    throw runFencingNotSupportedError('workflows', this.constructor.name);
+  }
+
   constructor(config: D1DomainConfig) {
     const captured = captureD1DomainConfig(config);
     super(captured);
@@ -1586,9 +1700,8 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
   }
 
   override async persistWorkflowSnapshot(args: PersistInput): Promise<boolean> {
-    if (args.expectedStatus !== undefined) {
-      throw new Error('expectedStatus is not yet supported');
-    }
+    if (args.fence !== undefined)
+      throw runFencingNotSupportedError('workflows', this.constructor.name);
     const scope = this.#scopes.getStore();
     if (!scope) {
       const capability = this.#admission;
@@ -1597,8 +1710,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
           ...args,
           snapshot: withoutLegOutcome(args.snapshot),
         });
-      await this.#persistUnlessSettled(capability, args);
-      return true;
+      return this.#persistUnlessSettled(capability, args);
     }
     if (
       !scope.open ||
@@ -1614,7 +1726,14 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     try {
       Reflect.apply(scope.input.onInitialWriteAttempt, undefined, []);
       const { row, nowMs } = this.#initialRow(args, scope.input);
-      scope.witness = await this.#insert(scope.input, row, nowMs);
+      const witness = await this.#insert(
+        scope.input,
+        row,
+        nowMs,
+        args.expectedStatus,
+      );
+      if (witness === false) return false;
+      scope.witness = witness;
       return true;
     } catch (error) {
       scope.failed = true;
@@ -1631,7 +1750,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
   async #persistUnlessSettled(
     capability: FencedWorkflowAdmissionCapability,
     args: PersistInput,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const now = Date.now();
     const row = mastraSnapshotRow(args, new Date(now).toISOString());
     const { database, tablePrefix } = capability;
@@ -1653,10 +1772,11 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         row,
         now,
         pauseAbortRevision,
+        args.expectedStatus,
       ))
     ) {
       ownRun?.onPauseCommitted?.();
-      return;
+      return true;
     }
     const entry = snapshot.activePaths?.[0];
     const boundary =
@@ -1682,6 +1802,24 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
       ? `AND EXISTS (SELECT 1 FROM ${table}
           WHERE workflow_name = ?1 AND run_id = ?2)`
       : '';
+    const values: unknown[] = [
+      row.workflowName,
+      row.runId,
+      row.resourceId,
+      row.snapshot,
+      row.createdAt,
+      row.updatedAt,
+      restart?.attemptToken ?? null,
+      ...(boundary ? [String(now)] : []),
+    ];
+    const statusGuard = expectedStatusSql(
+      'snapshot',
+      args.expectedStatus,
+      (value) => {
+        values.push(value);
+        return `?${values.length}`;
+      },
+    );
     const result = await database
       .prepare(`${boundary ? pauseBoundaryCandidateSql(table) : ''}
       INSERT INTO ${table}
@@ -1692,6 +1830,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         SET snapshot = ${boundary ? `CASE WHEN ${eligible} = 1 THEN ${STAMP_PAUSE_SQL} ELSE ${merged} END` : merged},
           updatedAt = excluded.updatedAt
         WHERE ${SETTLED_ROW_GUARD_SQL}
+          AND ${statusGuard}
           AND CASE
             WHEN NOT json_valid(snapshot) THEN 0
             WHEN ?7 IS NULL THEN ${lifecycleSql('snapshot', 'pause.pausedAt')} IS NULL
@@ -1706,16 +1845,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
         snapshot -> ${lifecyclePath()} AS lifecycle`
           : ''
       }`)
-      .bind(
-        row.workflowName,
-        row.runId,
-        row.resourceId,
-        row.snapshot,
-        row.createdAt,
-        row.updatedAt,
-        restart?.attemptToken ?? null,
-        ...(boundary ? [String(now)] : []),
-      )
+      .bind(...values)
       .all();
     const captured = captureStatementResult(result);
     if (writtenRowCount(captured) === 1) {
@@ -1734,7 +1864,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
           throw new Error('pause boundary lifecycle is malformed');
         ownRun?.onPauseBoundary?.(lifecycle);
       }
-      return;
+      return true;
     }
     // The guard refused a readable row, or the write is not storable; a row
     // gone since the upsert met it is refused too, so a purged settlement is
@@ -1744,7 +1874,9 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
       tablePrefix,
       { workflowId: row.workflowName, runId: row.runId },
       row.snapshot,
+      args.expectedStatus,
     );
+    if (!refused.statusMatches) return false;
     if (refused.readable !== false) {
       if (!refused.storable)
         throw new RunStateNotStorableError(row.workflowName, row.runId);
@@ -1754,12 +1886,14 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
       throw new RunSettledConflictError(row.workflowName, row.runId);
     // Persists through this storage over one run's unreadable row run one at a
     // time, so they do not make each other's compare-and-set miss.
-    await serializedByKey(
+    const written = await serializedByKey(
       this.#unreadableRowTails,
       `${row.workflowName}\0${row.runId}`,
-      () => writeOverUnreadableRow(database, tablePrefix, row),
+      () =>
+        writeOverUnreadableRow(database, tablePrefix, row, args.expectedStatus),
     );
-    if (ownRun) ownRun.rowStored = true;
+    if (ownRun && written) ownRun.rowStored = true;
+    return written;
   }
 
   #initialRow(
@@ -1823,7 +1957,8 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     input: InitialRunAdmission,
     row: RawWorkflowSnapshot,
     nowMs: number,
-  ): Promise<InitialAdmissionWitness> {
+    expectedStatus?: PersistInput['expectedStatus'],
+  ): Promise<InitialAdmissionWitness | false> {
     const capability = this.#admission;
     if (!capability) throw new InvalidExecutionIdentityError('admission');
     const { database } = capability;
@@ -1888,12 +2023,16 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
           AND f.proof_run_id IS NULL AND f.proof_table_prefix IS NULL
           AND f.proof_workflow_id IS NULL AND f.proof_start_token IS NULL)`,
     });
+    const statusGuard = expectedStatusSql('snapshot', expectedStatus, bind);
     const statements = [
       database
         .prepare(`INSERT INTO "${row.tablePrefix}mastra_workflow_snapshot"
       (workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt)
       SELECT ${fields.join(', ')}
       WHERE ${fencePredicate} AND json_valid(${fields[3]}) ${reservation} ${owner}
+        AND NOT EXISTS (SELECT 1 FROM "${row.tablePrefix}mastra_workflow_snapshot"
+          WHERE workflow_name = ${fields[0]} AND run_id = ${fields[1]}
+            AND NOT coalesce(${statusGuard}, 0))
       ON CONFLICT (workflow_name, run_id) DO NOTHING
       RETURNING workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt`)
         .bind(...values),
@@ -1951,6 +2090,16 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     }
     const positive = this.#decodeBatch(result, input, row, observed, nowMs);
     if (positive) return Object.freeze({ execution: input.execution, row });
+    if (expectedStatus !== undefined) {
+      const refused = await probeRefusedWrite(
+        database,
+        row.tablePrefix,
+        { workflowId: row.workflowId, runId: row.runId },
+        row.snapshot,
+        expectedStatus,
+      );
+      if (!refused.statusMatches) return false;
+    }
     const refusal = await this.#diagnoseZero(
       database,
       input,
