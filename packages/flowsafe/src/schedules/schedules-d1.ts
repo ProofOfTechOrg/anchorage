@@ -452,6 +452,8 @@ function captureSchedule(schedule: FlowsafeSchedule): ScheduleRow {
     id,
     target,
     cron,
+    runAt,
+    endAt,
     timezone,
     status,
     nextFireAt,
@@ -472,6 +474,8 @@ function captureSchedule(schedule: FlowsafeSchedule): ScheduleRow {
     catchUp,
     jitterMs,
   } = schedule as FlowsafeSchedule & Partial<AuthorizedSchedule>;
+  if (runAt !== undefined || endAt !== undefined)
+    throw new Error('runAt and endAt are not supported; use cron or at');
   return {
     id,
     target: JSON.stringify(target),
@@ -508,6 +512,8 @@ function captureSchedulePatch(
 ): Partial<ScheduleRow> {
   const {
     cron,
+    runAt,
+    endAt,
     timezone,
     status,
     nextFireAt,
@@ -522,6 +528,8 @@ function captureSchedulePatch(
     catchUp,
     jitterMs,
   } = patch;
+  if (runAt !== undefined || endAt !== undefined)
+    throw new Error('runAt and endAt are not supported; use cron or at');
   const timingChanged =
     at !== undefined ||
     cron !== undefined ||

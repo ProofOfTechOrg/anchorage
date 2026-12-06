@@ -374,6 +374,48 @@ describe('D1SchedulesStorage', () => {
     );
   });
 
+  it.each([
+    'runAt',
+    'endAt',
+  ] as const)('refuses create with %s before SQL', async (field) => {
+    const f = await mutationFixture();
+    const before = f.sqlite.prepare('SELECT * FROM mastra_schedules').all();
+    const batches = f.batches();
+    f.sql.length = 0;
+
+    await expect(
+      f.store.createSchedule(
+        workflowSchedule({ id: 'unsupported', [field]: NOW }),
+      ),
+    ).rejects.toThrow(/runAt.*endAt.*not supported/);
+
+    expect(f.sql).toEqual([]);
+    expect(f.batches()).toBe(batches);
+    expect(f.sqlite.prepare('SELECT * FROM mastra_schedules').all()).toEqual(
+      before,
+    );
+  });
+
+  it.each([
+    'runAt',
+    'endAt',
+  ] as const)('refuses patch with %s before SQL', async (field) => {
+    const f = await mutationFixture();
+    const before = f.sqlite.prepare('SELECT * FROM mastra_schedules').all();
+    const batches = f.batches();
+    f.sql.length = 0;
+
+    await expect(
+      f.store.updateSchedule('schedule_a', { status: 'paused', [field]: NOW }),
+    ).rejects.toThrow(/runAt.*endAt.*not supported/);
+
+    expect(f.sql).toEqual([]);
+    expect(f.batches()).toBe(batches);
+    expect(f.sqlite.prepare('SELECT * FROM mastra_schedules').all()).toEqual(
+      before,
+    );
+  });
+
   it('atomically creates an owned schedule and persists its creator role', async () => {
     const sqlite = openSqlite();
     const binding = sqliteUnitDatabase(sqlite) as ScheduleDatabase &

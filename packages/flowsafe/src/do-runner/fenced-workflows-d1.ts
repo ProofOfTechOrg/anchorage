@@ -469,7 +469,6 @@ function prepareSnapshotReplace(
   database: InitialAdmissionDatabase,
   expected: RawWorkflowSnapshot,
   replacement: { snapshot: string; updatedAt: string },
-  expectedStatus?: PersistInput['expectedStatus'],
 ): SnapshotStatement {
   const values: unknown[] = [
     replacement.snapshot,
@@ -481,10 +480,6 @@ function prepareSnapshotReplace(
     expected.updatedAt,
     expected.resourceId,
   ];
-  const guard = expectedStatusSql('snapshot', expectedStatus, (value) => {
-    values.push(value);
-    return `?${values.length}`;
-  });
   return database
     .prepare(`UPDATE "${expected.tablePrefix}mastra_workflow_snapshot"
     SET snapshot = ?1, updatedAt = ?2
@@ -492,7 +487,6 @@ function prepareSnapshotReplace(
       AND snapshot = ?5 AND createdAt IS ?6 AND updatedAt IS ?7
       AND resourceId IS ?8
       AND (json_valid(?1) OR NOT json_valid(?5))
-      AND ${guard}
     RETURNING workflow_name, run_id, resourceId, snapshot, createdAt, updatedAt`)
     .bind(...values);
 }
@@ -521,7 +515,6 @@ async function replaceSnapshotRow(
   tablePrefix: string,
   expected: RawWorkflowSnapshot,
   replacement: { snapshot: string; updatedAt: string },
-  expectedStatus?: PersistInput['expectedStatus'],
 ): Promise<boolean> {
   const { snapshot, updatedAt } = replacement;
   if (
@@ -534,27 +527,18 @@ async function replaceSnapshotRow(
     !isCanonicalIsoTime(updatedAt)
   )
     throw new Error('workflow snapshot replacement is malformed');
-  const result = await prepareSnapshotReplace(
-    database,
-    expected,
-    { snapshot, updatedAt },
-    expectedStatus,
-  ).all();
+  const result = await prepareSnapshotReplace(database, expected, {
+    snapshot,
+    updatedAt,
+  }).all();
   if (decodeSnapshotReplace(result, expected) !== undefined) return true;
   // A miss is a refusal when the bound texts alone decide it, and a row that
   // changed otherwise.
-  const values: unknown[] = [snapshot, expected.snapshot];
-  const guard = expectedStatusSql('?2', expectedStatus, (value) => {
-    values.push(value);
-    return `?${values.length}`;
-  });
   const verdict = await decisionRow(
     database,
-    `SELECT json_valid(?1) AS storable, json_valid(?2) AS expected_readable,
-      coalesce(${guard}, 0) AS status_matches`,
-    values,
+    `SELECT json_valid(?1) AS storable, json_valid(?2) AS expected_readable`,
+    [snapshot, expected.snapshot],
   );
-  if (!decisionFlag(verdict, 'status_matches')) return false;
   if (
     !decisionFlag(verdict, 'storable') &&
     decisionFlag(verdict, 'expected_readable')
@@ -1053,12 +1037,15 @@ async function probeRefusedWrite(
     values.push(value);
     return `?${values.length}`;
   });
+  // A false guard tells core the run is canceled; unreadable rows need the
+  // JS decision.
   const row = await decisionRow(
     database,
     `SELECT (SELECT json_valid(snapshot) FROM "${tablePrefix}mastra_workflow_snapshot"
       WHERE workflow_name = ?1 AND run_id = ?2) AS readable,
       json_valid(?3) AS storable,
-      coalesce((SELECT coalesce(${guard}, 0) FROM "${tablePrefix}mastra_workflow_snapshot"
+      coalesce((SELECT CASE WHEN json_valid(snapshot) THEN coalesce(${guard}, 0)
+        ELSE 1 END FROM "${tablePrefix}mastra_workflow_snapshot"
         WHERE workflow_name = ?1 AND run_id = ?2), 1) AS status_matches`,
     values,
   );
@@ -1077,31 +1064,28 @@ async function decideOverUnreadableRow(
   database: InitialAdmissionDatabase,
   stored: DecisionInput,
   incoming: DecisionInput,
-  storedText: string,
   expectedStatus?: PersistInput['expectedStatus'],
 ): Promise<{
   admitted: boolean;
   merge: LifecycleMerge;
   statusMatches: boolean;
 }> {
-  const values: unknown[] = [
-    stored.projection,
-    incoming.projection,
-    ...(expectedStatus === undefined ||
-    (Array.isArray(expectedStatus) && expectedStatus.length === 0)
-      ? []
-      : [storedText]),
-  ];
-  const guard = expectedStatusSql('?3', expectedStatus, (value) => {
-    values.push(value);
-    return `?${values.length}`;
-  });
+  let statusMatches = true;
+  if (expectedStatus !== undefined) {
+    const status = stored.snapshot?.status;
+    if (!isRunStatus(status))
+      throw new ExecutionFenceUnreadableError(
+        'workflow snapshot status is not readable',
+      );
+    statusMatches = Array.isArray(expectedStatus)
+      ? expectedStatus.some((expected) => expected === status)
+      : expectedStatus === status;
+  }
   const row = await decisionRow(
     database,
     `SELECT ${decisionSql(settledRowGuardSql('?1', '?2'))} AS admitted,
-      ${lifecycleMergeSql('?1', '?2')} AS merge,
-      coalesce(${guard}, 0) AS status_matches`,
-    values,
+      ${lifecycleMergeSql('?1', '?2')} AS merge`,
+    [stored.projection, incoming.projection],
   );
   const merge = row.merge;
   if (
@@ -1113,7 +1097,7 @@ async function decideOverUnreadableRow(
   return {
     admitted: decisionFlag(row, 'admitted'),
     merge,
-    statusMatches: decisionFlag(row, 'status_matches'),
+    statusMatches,
   };
 }
 
@@ -1192,28 +1176,21 @@ async function writeOverUnreadableRow(
       database,
       storedInput,
       incoming,
-      stored.snapshot,
       expectedStatus,
     );
     if (!decision.statusMatches) return false;
     if (!decision.admitted)
       throw new RunSettledConflictError(row.workflowName, row.runId);
     if (
-      await replaceSnapshotRow(
-        database,
-        tablePrefix,
-        stored,
-        {
-          snapshot: mergedSnapshot(
-            storedInput,
-            incoming,
-            row.snapshot,
-            decision.merge,
-          ),
-          updatedAt: row.updatedAt,
-        },
-        expectedStatus,
-      )
+      await replaceSnapshotRow(database, tablePrefix, stored, {
+        snapshot: mergedSnapshot(
+          storedInput,
+          incoming,
+          row.snapshot,
+          decision.merge,
+        ),
+        updatedAt: row.updatedAt,
+      })
     )
       return true;
   }

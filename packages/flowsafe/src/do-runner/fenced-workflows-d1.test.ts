@@ -365,15 +365,53 @@ describe('guarded snapshot status writes', () => {
           : JSON.stringify(withDeepValue({ ...pending(), status: 'canceled' })),
       );
     const before = h.rows();
+    const write = h.domain.persistWorkflowSnapshot({
+      workflowName: 'workflow',
+      runId: 'run',
+      snapshot: pending(),
+      expectedStatus: ['pending', 'running'],
+    });
+    if (form === 'invalid JSON')
+      await expect(write).rejects.toBeInstanceOf(ExecutionFenceUnreadableError);
+    else await expect(write).resolves.toBe(false);
+    expect(h.rows()).toEqual(before);
+  });
+
+  it.each([
+    ['running', false],
+    ['running', true],
+    ['suspended', false],
+    ['suspended', true],
+  ] as const)('writes guarded progress over deep stored %s with deep successor %s', async (status, deepSuccessor) => {
+    const h = await fixture();
+    await h.domain.persistWorkflowSnapshot({
+      workflowName: 'workflow',
+      runId: 'run',
+      snapshot: pending(),
+    });
+    h.sql
+      .prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?')
+      .run(JSON.stringify(withDeepValue({ ...pending(), status })));
+    expect(
+      h.sql
+        .prepare(
+          'SELECT json_valid(snapshot) AS valid FROM mastra_workflow_snapshot',
+        )
+        .all(),
+    ).toEqual([{ valid: 0 }]);
+    const progress = { ...pending(), status: 'running' as const };
+    const successor = deepSuccessor ? withDeepValue(progress) : progress;
+
     await expect(
       h.domain.persistWorkflowSnapshot({
         workflowName: 'workflow',
         runId: 'run',
-        snapshot: pending(),
-        expectedStatus: ['pending', 'running'],
+        snapshot: successor,
+        expectedStatus:
+          status === 'running' ? 'running' : ['running', 'suspended'],
       }),
-    ).resolves.toBe(false);
-    expect(h.rows()).toEqual(before);
+    ).resolves.toBe(true);
+    expect(h.rows()).toMatchObject([{ snapshot: JSON.stringify(successor) }]);
   });
 });
 
@@ -3856,7 +3894,7 @@ describe('settled-row guard on unscoped persistence', () => {
     sql.includes('SET snapshot = ?1, updatedAt = ?2');
   const isProbe = (sql: string) => sql.includes('AS readable');
   const isAdmission = (sql: string) =>
-    /^SELECT .* AS admitted,\s+.* AS merge,/s.test(sql);
+    /^SELECT .* AS admitted,\s+.* AS merge(?:,|$)/s.test(sql);
   const isLiveDecision = (sql: string) => /^SELECT .* AS live$/s.test(sql);
   const isRowRead = (sql: string) =>
     sql.startsWith('SELECT workflow_name, run_id, resourceId, snapshot');
@@ -3873,6 +3911,27 @@ describe('settled-row guard on unscoped persistence', () => {
         .run();
       canceled = h.rows();
     });
+    await expect(
+      h.domain.persistWorkflowSnapshot({
+        workflowName: 'workflow',
+        runId: 'run',
+        snapshot: snapshot('running'),
+        expectedStatus: ['pending', 'running'],
+      }),
+    ).resolves.toBe(false);
+    expect(h.rows()).toEqual(canceled);
+  });
+
+  it('keeps cancellation written before a guarded replacement of a deep row', async () => {
+    const h = await fixture();
+    await persist(h.domain, snapshot('running'));
+    makeUnreadable(h);
+    let canceled: unknown;
+    interceptStatements(h, 'before', isSnapshotReplace, () => {
+      makeUnreadable(h, { status: 'canceled' });
+      canceled = h.rows();
+    });
+
     await expect(
       h.domain.persistWorkflowSnapshot({
         workflowName: 'workflow',
