@@ -638,6 +638,8 @@ function mastraSnapshotRow(args: PersistInput, nowIso: string) {
     snapshot: args.snapshot,
     createdAt: args.createdAt,
     updatedAt: args.updatedAt,
+    fence: args.fence,
+    expectedStatus: args.expectedStatus,
   } satisfies Record<keyof PersistInput, unknown>;
   const resource: unknown = resourceId;
   return {
@@ -1583,7 +1585,10 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
     return this.#storedRuns.run(scope, operation);
   }
 
-  override async persistWorkflowSnapshot(args: PersistInput): Promise<void> {
+  override async persistWorkflowSnapshot(args: PersistInput): Promise<boolean> {
+    if (args.expectedStatus !== undefined) {
+      throw new Error('expectedStatus is not yet supported');
+    }
     const scope = this.#scopes.getStore();
     if (!scope) {
       const capability = this.#admission;
@@ -1592,7 +1597,8 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
           ...args,
           snapshot: withoutLegOutcome(args.snapshot),
         });
-      return this.#persistUnlessSettled(capability, args);
+      await this.#persistUnlessSettled(capability, args);
+      return true;
     }
     if (
       !scope.open ||
@@ -1609,6 +1615,7 @@ export class FencedWorkflowsStorageD1 extends WorkflowsStorageD1 {
       Reflect.apply(scope.input.onInitialWriteAttempt, undefined, []);
       const { row, nowMs } = this.#initialRow(args, scope.input);
       scope.witness = await this.#insert(scope.input, row, nowMs);
+      return true;
     } catch (error) {
       scope.failed = true;
       scope.failure = error;

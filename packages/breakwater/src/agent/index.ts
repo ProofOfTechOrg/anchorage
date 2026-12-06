@@ -174,6 +174,8 @@ const UNSAFE_CONSTRUCTION_KEYS = new Set([
   'signals',
   'editor',
   'rawConfig',
+  'knowledge',
+  'scopes',
 ]);
 
 // The hooks of core's Processor the guarded surfaces reason about. The
@@ -423,6 +425,8 @@ export type GuardedAgentConfig<
   | 'signals'
   | 'editor'
   | 'rawConfig'
+  | 'knowledge'
+  | 'scopes'
 > & {
   /** Exact actor roles authorized for direct and durable execution. */
   allowedRoles: readonly Role[];

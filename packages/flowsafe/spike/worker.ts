@@ -3011,7 +3011,7 @@ async function handleInterruptProbe(
     if (!workflows || !stored) return json({ error: 'run not found' }, 404);
     const { 'flowsafe.runLifecycle': settled, ...context } =
       stored.requestContext ?? {};
-    const outcome = (write: Promise<void>) =>
+    const outcome = (write: Promise<boolean | void>) =>
       write.then(
         () => null,
         (error: unknown) => (error instanceof Error ? error.name : 'unknown'),

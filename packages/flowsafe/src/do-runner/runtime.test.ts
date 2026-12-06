@@ -2638,8 +2638,9 @@ describe('RunnerRuntime run state SQLite cannot store', () => {
     const persist = f.workflows.persistWorkflowSnapshot.bind(f.workflows);
     vi.spyOn(f.workflows, 'persistWorkflowSnapshot').mockImplementation(
       async (args) => {
-        await persist(args);
+        const written = await persist(args);
         landed.push(args.snapshot.status);
+        return written;
       },
     );
 
@@ -9004,7 +9005,7 @@ describe('Runtime activation', () => {
               entered.resolve();
               await release.promise;
             }
-            await persist(input);
+            return persist(input);
           },
         );
       }
@@ -9957,7 +9958,7 @@ describe('Runtime activation', () => {
         f.workflow.options.shouldPersistSnapshot = () => false;
       if (mode === 'swallow')
         vi.spyOn(f.workflows, 'persistWorkflowSnapshot').mockResolvedValueOnce(
-          undefined,
+          true,
         );
       if (mode === 'reject')
         vi.spyOn(f.capability.database, 'batch').mockRejectedValueOnce(

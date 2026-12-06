@@ -81,7 +81,7 @@ function snapshot(
 function persist(
   domain: FencedWorkflowsStorageD1,
   value: WorkflowRunState,
-): Promise<void> {
+): Promise<boolean> {
   return domain.persistWorkflowSnapshot({
     workflowName: ADDRESS.workflowId,
     runId: ADDRESS.runId,
@@ -161,7 +161,7 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
     const observer = vi
       .spyOn(domain, 'persistWorkflowSnapshot')
       .mockImplementation(async (args) => {
-        await write(args);
+        const persisted = await write(args);
         const { runId, snapshot: written } = args;
         if (
           runId !== 'unrequested' ||
@@ -169,13 +169,14 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
           written.context.first?.status !== 'success' ||
           written.context.second !== undefined
         )
-          return;
+          return persisted;
         const stored = await capability.readSnapshot({
           workflowId: workflow.id,
           runId,
         });
         expect(stored?.snapshot).toBe(JSON.stringify(written));
         uninterruptedBoundaryWritten = true;
+        return persisted;
       });
     onTestFinished(() => {
       observer.mockRestore();

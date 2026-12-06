@@ -27,6 +27,7 @@ import {
   normalizeScheduleTarget,
   type Schedule,
   type ScheduleFilter,
+  type ScheduleStatus,
   SchedulesStorage,
   type ScheduleTrigger,
   type ScheduleTriggerListOptions,
@@ -1445,6 +1446,7 @@ export class D1SchedulesStorage extends SchedulesStorage {
     newNextFireAt: number,
     lastFireAt: number,
     lastRunId: string,
+    _newStatus?: ScheduleStatus,
     context?: MutationEpochContext,
   ): Promise<boolean> {
     const epoch = normalizeMutationEpoch(context?.mutationEpoch);

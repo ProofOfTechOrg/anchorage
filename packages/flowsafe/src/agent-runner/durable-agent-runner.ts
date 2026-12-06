@@ -653,8 +653,11 @@ const GUARDED_DURABLE_CALL_OPTIONS = {
   untilIdle: { kind: 'allowed', why: GUARDED_REENTRY_REASON },
   _skipBgTaskWait: { kind: 'allowed', why: GUARDED_REENTRY_REASON },
 } as const satisfies Record<
-  | keyof DurableAgentStreamOptions<unknown>
-  | keyof AgentExecutionOptions<unknown>,
+  Exclude<
+    | keyof DurableAgentStreamOptions<unknown>
+    | keyof AgentExecutionOptions<unknown>,
+    'model' | 'scopes' | 'stepOwner' | '_detachObserverOnCancel'
+  >,
   GuardedDurableCallOptionRule
 >;
 
@@ -1201,7 +1204,7 @@ export class FlowsafeDurableAgent<
     return (
       this.#pendingStarts.has(runId) ||
       globalRunRegistry.has(runId) ||
-      this.runRegistryInternal.has(runId)
+      this.runRegistry.has(runId)
     );
   }
 
@@ -1836,10 +1839,14 @@ export class FlowsafeDurableAgent<
    * mints the leg's connector grant; `approveToolCall()` funnels into
    * `resumeStream()` -> `resume()` and mints nothing.
    */
-  override async approveToolCall(
-    _options: Parameters<
-      DurableAgent<TAgentId, TTools, TOutput>['approveToolCall']
-    >[0],
+  override async approveToolCall<OUTPUT = undefined>(
+    _options: AgentExecutionOptions<OUTPUT> & {
+      runId: string;
+      toolCallId?: string;
+      model?: Parameters<
+        Agent<TAgentId, TTools, TOutput>['approveToolCall']
+      >[0]['model'];
+    },
   ): Promise<never> {
     throw unavailableRunEntry(
       'approveToolCall',
@@ -1848,10 +1855,15 @@ export class FlowsafeDurableAgent<
   }
 
   /** The decline half of {@link FlowsafeDurableAgent.approveToolCall}. */
-  override async declineToolCall(
-    _options: Parameters<
-      DurableAgent<TAgentId, TTools, TOutput>['declineToolCall']
-    >[0],
+  override async declineToolCall<OUTPUT = undefined>(
+    _options: AgentExecutionOptions<OUTPUT> & {
+      runId: string;
+      toolCallId?: string;
+      reason?: string;
+      model?: Parameters<
+        Agent<TAgentId, TTools, TOutput>['declineToolCall']
+      >[0]['model'];
+    },
   ): Promise<never> {
     throw unavailableRunEntry(
       'declineToolCall',
@@ -1985,7 +1997,7 @@ export class FlowsafeDurableAgent<
       abortSignal: budget.signal,
       cleanup,
     };
-    this.runRegistryInternal.registerWithMessageList(
+    this.runRegistry.registerWithMessageList(
       options.runId,
       registryEntry,
       preparation.messageList,
@@ -2312,7 +2324,7 @@ export class FlowsafeDurableAgent<
     outcome: ThreadLegTerminalOutcome,
     attempts = 1,
   ): Promise<boolean> {
-    const entry = this.runRegistryInternal.get(runId);
+    const entry = this.runRegistry.get(runId);
     let published = entry !== undefined && this.#endedEntries.has(entry);
     if (entry) this.#endedEntries.add(entry);
     try {
@@ -2320,7 +2332,7 @@ export class FlowsafeDurableAgent<
         published = await this.#publishTerminalError(runId, error);
       if (!published && entry) this.#endedEntries.delete(entry);
     } finally {
-      this.runRegistryInternal.cleanup(runId);
+      this.runRegistry.cleanup(runId);
       globalRunRegistry.delete(runId);
       this.#completeResumedThreadLegs(runId, outcome);
     }
@@ -2386,7 +2398,7 @@ export class FlowsafeDurableAgent<
           if (!threadId || state?.threadExists !== true) return;
           // Explicit read-only memory forbids preserving denied input.
           if (state.memoryConfig?.readOnly === true) return;
-          const registryEntry = this.runRegistryInternal.get(runId);
+          const registryEntry = this.runRegistry.get(runId);
           const tripwire = registryEntry?.tripwire;
           const memory = await this.getMemory({
             requestContext: registryEntry?.requestContext,
@@ -2642,7 +2654,7 @@ export class FlowsafeDurableAgent<
     // stream() composes a caller's abortSignal into this controller and
     // registers it before this method runs; every model and tool call of the
     // leg reads a signal derived from it.
-    const entry = this.runRegistryInternal.get(runId);
+    const entry = this.runRegistry.get(runId);
     const legAbort = entry?.abortController;
     let summary: RunSummary;
     // The runtime prepares a start's identity only after refusing a run id

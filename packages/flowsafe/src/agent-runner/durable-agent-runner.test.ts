@@ -214,9 +214,9 @@ function actorContext(role: Role = 'operator'): RequestContext {
 function registryFor(agent: FlowsafeDurableAgent): ExtendedRunRegistry {
   return (
     agent as unknown as {
-      readonly runRegistryInternal: ExtendedRunRegistry;
+      readonly runRegistry: ExtendedRunRegistry;
     }
-  ).runRegistryInternal;
+  ).runRegistry;
 }
 
 function evictCoreRunEntry(fillers: string[]): void {
@@ -1648,7 +1648,7 @@ describe('agent bridge capture', () => {
     const persistence = vi
       .spyOn(f.workflows, 'persistWorkflowSnapshot')
       .mockImplementation(async (input) => {
-        await persist(input);
+        const written = await persist(input);
         if (
           loseReceipt &&
           input.workflowName === workflow.id &&
@@ -1659,6 +1659,7 @@ describe('agent bridge capture', () => {
           lostReceipts++;
           throw fault;
         }
+        return written;
       });
     const streams: Array<Awaited<ReturnType<typeof f.agent.stream>>> = [];
     const nativeStream = f.agent.stream.bind(f.agent);
