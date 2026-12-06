@@ -15,6 +15,7 @@ import {
   DurableAgent,
   type DurableAgenticWorkflowInput,
   type ExtendedRunRegistry,
+  getRunRegistryEntry,
   globalRunRegistry,
   type RunRegistryEntry,
 } from '@mastra/core/agent/durable';
@@ -119,6 +120,7 @@ function fakeRuntime(
   } = {},
 ) {
   const registered: string[] = [];
+  let registryMastra: Mastra | undefined;
   const registerAgent = vi.fn();
   const register = vi.fn((wf: { id: string }) => {
     registered.push(wf.id);
@@ -151,6 +153,7 @@ function fakeRuntime(
     },
   );
   const runtime = {
+    registryMastra: () => (registryMastra ??= new Mastra()),
     registerAgent,
     register,
     workflowIds,
@@ -3905,6 +3908,82 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
   afterEach(() => {
     globalRunRegistry.clear();
     vi.restoreAllMocks();
+  });
+
+  it('refuses a foreign live run across two runtimes without replacing its entry', async () => {
+    const firstRuntime = new RunnerRuntime({
+      storage: new InMemoryStore({ id: 'registry-first' }),
+      pubsub: new EventEmitterPubSub(),
+    });
+    const secondRuntime = new RunnerRuntime({
+      storage: new InMemoryStore({ id: 'registry-second' }),
+      pubsub: new EventEmitterPubSub(),
+    });
+    const first = createFlowsafeDurableAgent({
+      agent: testAgent(),
+      runtime: firstRuntime,
+      cache: false,
+    });
+    const second = createFlowsafeDurableAgent({
+      agent: testAgent(),
+      runtime: secondRuntime,
+      cache: false,
+    });
+    const runId = 'foreign-live-run';
+    vi.spyOn(firstRuntime, 'start').mockResolvedValue({
+      runId,
+      status: 'suspended',
+      suspended: [['gate']],
+    });
+    const secondStart = vi.spyOn(secondRuntime, 'start');
+    vi.spyOn(secondRuntime, 'authoritativeStatus').mockResolvedValue(null);
+    const secondExecution = vi.fn();
+    vi.spyOn(secondRuntime, 'resume').mockImplementation(
+      async (_workflowId, id, options) => {
+        await options?.prepareExecution?.(new RequestContext(), undefined);
+        secondExecution();
+        return { runId: id, status: 'success' };
+      },
+    );
+    const observe = vi.spyOn(second, 'observe');
+    const output = await first.streamUntilPersisted(
+      'hello',
+      { runId },
+      'operator-1',
+      'human',
+      undefined,
+      undefined,
+      undefined,
+      startAuthority(),
+    );
+    try {
+      const entry = globalRunRegistry.get(runId);
+      expect(entry?.mastra).toBe(first.getWorkflow().mastra);
+      expect(getRunRegistryEntry(runId, firstRuntime.registryMastra())).toBe(
+        entry,
+      );
+      expect(
+        getRunRegistryEntry(runId, secondRuntime.registryMastra()),
+      ).toBeUndefined();
+
+      await expect(
+        second.stream('duplicate', { runId }),
+      ).rejects.toBeInstanceOf(InvalidRunRequestError);
+      await expect(
+        second.resumeViaRuntime({ runId, requestedBy: 'reviewer-1' }),
+      ).rejects.toBeInstanceOf(InvalidRunRequestError);
+
+      expect(globalRunRegistry.get(runId)).toBe(entry);
+      expect(registryFor(first).has(runId)).toBe(true);
+      expect(registryFor(second).has(runId)).toBe(false);
+      expect(secondStart).not.toHaveBeenCalled();
+      expect(secondExecution).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+    } finally {
+      output.cleanup();
+      registryFor(first).clear();
+      registryFor(second).clear();
+    }
   });
 
   it('prepares guarded durable registries without error processors', async () => {

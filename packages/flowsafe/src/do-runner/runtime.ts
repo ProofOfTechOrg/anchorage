@@ -1873,6 +1873,12 @@ export class RunnerRuntime {
     return this.#pubsub;
   }
 
+  /** @internal */
+  registryMastra(): Mastra {
+    this.#ensureMastra();
+    return this.#mastra as Mastra;
+  }
+
   /**
    * Register an agent that a runtime-owned workflow resolves by id.
    *

@@ -69,8 +69,11 @@ import {
   type DurableAgentConfig,
   type DurableAgenticWorkflowInput,
   type DurableAgentStreamOptions,
+  deleteRunRegistryEntry,
+  getRunRegistryEntry,
   globalRunRegistry,
   prepareForDurableExecution,
+  setRunRegistryEntry,
 } from '@mastra/core/agent/durable';
 import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { MastraTimeoutError } from '@mastra/core/loop';
@@ -897,12 +900,9 @@ function bindResumedLegLifecycle<T extends { status: WorkflowRunStatus }>(
   });
 }
 
-// The rehydrated registry entry bypasses core's private budget installer, so a
-// resumed leg composes `modelSettings.timeout.totalMs` with its abort signal
-// here, with the same pass-through rule and timeout reason as core's
-// createTimeoutAbortSignal. The parent listener stays attached after cleanup,
-// which also runs when core evicts the entry mid-leg and must not unlink the
-// leg's own abort.
+// Core's budget installer requires its execution fence and settles outside
+// RunnerRuntime. The resumed budget keeps the parent abort linked after
+// cache eviction disposes the entry.
 function composeTotalBudget(
   parent: AbortSignal,
   totalMs: number | undefined,
@@ -1960,6 +1960,7 @@ export class FlowsafeDurableAgent<
             Parameters<DurableAgent<TAgentId, TTools, TOutput>['prepare']>[1]
           >)
         : undefined;
+    const mastra = this.#runtime.registryMastra();
     const preparation = await prepareForDurableExecution({
       agent: rehydrationAgent,
       messages: [],
@@ -1968,7 +1969,7 @@ export class FlowsafeDurableAgent<
         : {}),
       runId: options.runId,
       requestContext: options.requestContext,
-      mastra: this.getMastraInstance(),
+      mastra,
     });
     const tripwire = preparation.registryEntry.tripwire;
     if (tripwire) {
@@ -1997,6 +1998,21 @@ export class FlowsafeDurableAgent<
       abortSignal: budget.signal,
       cleanup,
     };
+    // The cache does not dispose an entry that `set` replaces (noDisposeOnSet),
+    // and the previous leg's entry holds Mastra's abort-request subscription.
+    deleteRunRegistryEntry(options.runId, mastra);
+    if (
+      !setRunRegistryEntry(
+        options.runId,
+        { ...registryEntry, messageList: preparation.messageList },
+        mastra,
+      )
+    ) {
+      cleanup();
+      throw new InvalidRunRequestError(
+        "run id is live in another runtime's run registry",
+      );
+    }
     this.runRegistry.registerWithMessageList(
       options.runId,
       registryEntry,
@@ -2006,13 +2022,6 @@ export class FlowsafeDurableAgent<
         resourceId: preparation.resourceId,
       },
     );
-    // The cache does not dispose an entry that `set` replaces (noDisposeOnSet),
-    // and the previous leg's entry holds Mastra's abort-request subscription.
-    globalRunRegistry.delete(options.runId);
-    globalRunRegistry.set(options.runId, {
-      ...registryEntry,
-      messageList: preparation.messageList,
-    });
   }
 
   /**
@@ -2333,7 +2342,7 @@ export class FlowsafeDurableAgent<
       if (!published && entry) this.#endedEntries.delete(entry);
     } finally {
       this.runRegistry.cleanup(runId);
-      globalRunRegistry.delete(runId);
+      deleteRunRegistryEntry(runId, this.#runtime.registryMastra());
       this.#completeResumedThreadLegs(runId, outcome);
     }
     return published;
@@ -2661,6 +2670,17 @@ export class FlowsafeDurableAgent<
     // another start already stored, so a row a prepared start finds is its own.
     let startPrepared = false;
     try {
+      const mastra = this.#runtime.registryMastra();
+      const shared =
+        getRunRegistryEntry(runId, mastra) ??
+        (entry
+          ? { ...entry, messageList: this.runRegistry.getMessageList(runId) }
+          : undefined);
+      if (shared && !setRunRegistryEntry(runId, shared, mastra)) {
+        throw new InvalidRunRequestError(
+          "run id is live in another runtime's run registry",
+        );
+      }
       if (start === undefined) {
         // No pending start means the host start seam never registered this
         // id, so core minted it below our boundary. Such a run has no
@@ -2718,7 +2738,6 @@ export class FlowsafeDurableAgent<
       ) {
         const linked = AbortSignal.any([entry.abortSignal, legAbort.signal]);
         entry.abortSignal = linked;
-        const shared = globalRunRegistry.get(runId);
         if (shared) shared.abortSignal = linked;
       }
       // getWorkflow() is memoized and its id is the shared loop id the factory
