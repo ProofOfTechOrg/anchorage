@@ -1198,6 +1198,7 @@ let notificationSends = 0;
 const unsupportedNotificationRoutes = signals.createThreadSignalRoutes({
   resolveAgent: () => ({
     id: 'writer',
+    __listLLMRequestProcessors: async () => [{ id: 'signal-render-compat', processLLMRequest: async () => undefined }],
     getMastraInstance: () => ({ getStorage: () => ({ getStore: async (name) => name === 'notifications' ? coreNotificationStore : undefined }) }),
     sendNotificationSignal: async () => { notificationSends++; return { id: 'sent' }; },
   }),
