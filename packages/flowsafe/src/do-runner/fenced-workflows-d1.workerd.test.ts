@@ -12,6 +12,7 @@ import {
   createWorkflow,
   type WorkflowRunState,
 } from '@mastra/core/workflows';
+import { WORKFLOW_CANCELLED_SYMBOL } from '@mastra/core/workflows/_constants';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -193,7 +194,7 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
         rowStored: true,
         onPauseBoundary: (stamped) => {
           scope.pauseAbortRevision = stamped.revision;
-          run.abortController.abort();
+          run.abortController.abort(WORKFLOW_CANCELLED_SYMBOL);
         },
       };
       return withStoredRun(scope, () =>

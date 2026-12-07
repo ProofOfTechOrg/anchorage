@@ -6178,7 +6178,7 @@ describe('RunnerRuntime run lifecycle', () => {
         ] as Record<string, unknown> | undefined;
         if (
           !droppedIntent &&
-          input.snapshot.status === 'success' &&
+          input.snapshot.status === 'canceled' &&
           lifecycle?.transitionIntent
         ) {
           droppedIntent = true;
@@ -6187,6 +6187,7 @@ describe('RunnerRuntime run lifecycle', () => {
             ...input,
             snapshot: {
               ...input.snapshot,
+              status: 'success',
               requestContext: {
                 ...input.snapshot.requestContext,
                 'flowsafe.runLifecycle': staleLifecycle,
@@ -6199,7 +6200,6 @@ describe('RunnerRuntime run lifecycle', () => {
     });
     const { runtime, entered, release } = heldRuntime({
       storage,
-      cancelNoop: true,
     });
     const starting = runtime.start('held-workflow', {
       runId: 'stale-success-intent-repair',
@@ -6215,7 +6215,7 @@ describe('RunnerRuntime run lifecycle', () => {
       ),
     ).resolves.toBe(true);
     release();
-    await expect(starting).resolves.toMatchObject({ status: 'success' });
+    await expect(starting).resolves.toMatchObject({ status: 'canceled' });
     expect(droppedIntent).toBe(true);
 
     const repaired = await workflows.loadWorkflowSnapshot({

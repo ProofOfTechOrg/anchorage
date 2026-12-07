@@ -143,6 +143,7 @@ function actorContext() {
 
 function fakeRuntime(pubsub: ReturnType<typeof createHostPubSub> | undefined) {
   const registered: string[] = [];
+  let registryMastra: Mastra | undefined;
   const start = vi.fn(
     async (_workflowId: string, options: { runId: string }) => ({
       runId: options.runId,
@@ -151,6 +152,7 @@ function fakeRuntime(pubsub: ReturnType<typeof createHostPubSub> | undefined) {
     }),
   );
   const runtime = {
+    registryMastra: () => (registryMastra ??= new Mastra()),
     pubsub,
     registerAgent: vi.fn(),
     register: vi.fn((workflow: { id: string }) => registered.push(workflow.id)),
@@ -1318,6 +1320,7 @@ describe('thread signal routes with a real durable agent', () => {
     const stream = vi.spyOn(harness.agent, 'stream');
 
     const run = await heldRun(harness, threadId, runId, startOptions);
+    saveMessages.mockClear();
     try {
       const sent = harness.agent.sendSignal(
         { type: 'reactive', contents: `${DRAIN_MARK} leftover` },
@@ -2264,9 +2267,9 @@ describe('resumed approval that suspends again', () => {
     } finally {
       (
         harness.agent as unknown as {
-          runRegistryInternal: { cleanup(runId: string): void };
+          runRegistry: { cleanup(runId: string): void };
         }
-      ).runRegistryInternal.cleanup(runId);
+      ).runRegistry.cleanup(runId);
       globalRunRegistry.delete(runId);
       expect(unhandled).toEqual([]);
     }

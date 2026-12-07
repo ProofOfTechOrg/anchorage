@@ -1997,6 +1997,10 @@ export class FlowsafeDurableAgent<
     let llmRequestInputProcessors: Awaited<
       ReturnType<Agent<TAgentId, TTools, TOutput>['__listLLMRequestProcessors']>
     > = [];
+    // The memory-refusal input tripwire must audit before core resolves memory
+    // again for its error and request processor lanes.
+    const memoryResolutionFailed = () =>
+      inputProcessors.some(({ id }) => id === BREAKWATER_MEMORY_PROCESSOR_ID);
     const rehydrationAgent = new Proxy(wrappedAgent, {
       get: (target, property) => {
         if (property === 'listInputProcessors') {
@@ -2007,12 +2011,23 @@ export class FlowsafeDurableAgent<
             );
           };
         }
+        if (property === '__resolveRunErrorProcessors') {
+          return async (
+            ...args: Parameters<
+              Agent<TAgentId, TTools, TOutput>['__resolveRunErrorProcessors']
+            >
+          ) =>
+            memoryResolutionFailed()
+              ? { errorProcessors: [], hasConfiguredErrorProcessors: false }
+              : target.__resolveRunErrorProcessors(...args);
+        }
         if (property === '__listLLMRequestProcessors') {
           return async (
             ...args: Parameters<
               Agent<TAgentId, TTools, TOutput>['__listLLMRequestProcessors']
             >
           ) => {
+            if (memoryResolutionFailed()) return [];
             llmRequestInputProcessors = await target.__listLLMRequestProcessors(
               ...args,
             );
@@ -2489,6 +2504,15 @@ export class FlowsafeDurableAgent<
           if (!memory) return;
           let candidates: MastraDBMessage[];
           if (tripwire === undefined) {
+            // Core persists accepted input before executeWorkflow for a
+            // claimed start; a prepared-only invocation has no such claim.
+            if (
+              registryEntry?.executionFence &&
+              registryEntry.saveQueueManager &&
+              registryEntry.memory &&
+              state.resourceId
+            )
+              return;
             const list = new MessageList({
               threadId,
               resourceId: state.resourceId,
@@ -2842,7 +2866,6 @@ export class FlowsafeDurableAgent<
         ...(legAbort === undefined ? {} : { legAbort }),
         executionLease: entry?.executionFence,
       });
-      start.persisted.resolve();
     } catch (error) {
       // A run this start stored that is still stored suspended ends this leg
       // without a terminal ERROR, as a failed resume does (see
@@ -2860,7 +2883,12 @@ export class FlowsafeDurableAgent<
       if (entry) this.#endedEntries.add(entry);
       start?.persisted.reject(error);
       throw error;
+    } finally {
+      // RunnerRuntime owns the snapshots; settling the claim releases the
+      // execution lease without core's terminal snapshot deletion.
+      await entry?.executionFence?.settle(async () => {});
     }
+    start.persisted.resolve();
     // See legTerminalError. Mastra's start stream cleans its registries once
     // the ERROR reaches it, so the start path publishes without releasing.
     const terminalError = legTerminalError(

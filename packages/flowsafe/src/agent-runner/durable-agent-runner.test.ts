@@ -4303,6 +4303,7 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(instanceEntry?.inputProcessors?.map(({ id }) => id)).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'application-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -4311,6 +4312,7 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(globalEntry?.inputProcessors?.map(({ id }) => id)).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'application-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -4318,9 +4320,17 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     ]);
     expect(
       instanceEntry?.llmRequestInputProcessors?.map(({ id }) => id),
-    ).toEqual(['breakwater-client-tool-outcome-recorder', 'application-input']);
+    ).toEqual([
+      'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
+      'application-input',
+    ]);
     expect(globalEntry?.llmRequestInputProcessors?.map(({ id }) => id)).toEqual(
-      ['breakwater-client-tool-outcome-recorder', 'application-input'],
+      [
+        'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
+        'application-input',
+      ],
     );
     expect(instanceEntry?.outputProcessors?.map(({ id }) => id)).toEqual([
       'application-output',
