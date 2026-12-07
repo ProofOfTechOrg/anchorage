@@ -73,8 +73,24 @@ export function createSignalRenderCompatProcessor(): Required<
 > {
   return {
     id: SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
-    processLLMRequest({ prompt, messageList }) {
+    async processLLMRequest({ prompt, messageList, agent, requestContext }) {
       if (!messageList) return;
+      const attributed = messageList.get.remembered.db().filter((message) => {
+        if (message.role !== 'signal') return false;
+        const signal = mastraDBMessageToSignal(message);
+        return Object.keys(signal.attributes ?? {}).length > 1;
+      });
+      const memory = attributed.length
+        ? await agent?.getMemory({ requestContext })
+        : undefined;
+      const store = await memory?.storage.getStore('memory');
+      const stored = store
+        ? (
+            await store.listMessagesById({
+              messageIds: attributed.map((message) => message.id),
+            })
+          ).messages
+        : [];
       const pairs: { current: string; legacy: string }[] = [];
       for (const message of messageList.get.all.db()) {
         // Raw user text consumes its own match when it equals a signal render.
@@ -88,6 +104,28 @@ export function createSignalRenderCompatProcessor(): Required<
         if (message.role !== 'signal') continue;
         const signal = mastraDBMessageToSignal(message);
         const current = signal.toLLMMessage().content;
+        const row = stored.find(
+          (candidate) =>
+            candidate.id === message.id &&
+            candidate.role === 'signal' &&
+            candidate.threadId === message.threadId &&
+            candidate.resourceId === message.resourceId,
+        );
+        const attributes = row && mastraDBMessageToSignal(row).attributes;
+        // Durable memory refs hydrate sorted JSON; only the stored key order
+        // is restored, so processor changes to values and contents stay live.
+        if (
+          attributes &&
+          Object.keys(attributes).length ===
+            Object.keys(signal.attributes ?? {}).length &&
+          Object.entries(attributes).every(
+            ([key, value]) =>
+              Object.hasOwn(signal.attributes ?? {}, key) &&
+              signal.attributes?.[key] === value,
+          )
+        ) {
+          signal.attributes = { ...attributes };
+        }
         const legacy = renderSignal173(signal).content;
         // Core seals user-role prompt text before the request hook.
         if (typeof current === 'string' && typeof legacy === 'string') {
@@ -111,7 +149,8 @@ export function createSignalRenderCompatProcessor(): Required<
       const replace = (text: string): string => {
         const index = pairs.findIndex((pair) => pair.current === text);
         if (index < 0) return text;
-        return pairs.splice(index, 1)[0]!.legacy;
+        const [matched] = pairs.splice(index, 1);
+        return matched ? matched.legacy : text;
       };
       return {
         prompt: prompt.map((message) => {

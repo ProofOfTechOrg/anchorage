@@ -989,7 +989,13 @@ describe('guarded input asset URL origins', () => {
             expect.objectContaining({
               role: 'user',
               content: expect.objectContaining({
-                parts: [{ type: 'text', text: 'signal call input' }],
+                parts: [
+                  {
+                    type: 'text',
+                    text: 'signal call input',
+                    createdAt: expect.any(Number),
+                  },
+                ],
               }),
             }),
           ]
@@ -2586,7 +2592,7 @@ describe('durable memory preparation', () => {
 
   it('aborts without a model call when memory input processors fail', async () => {
     const memory = await threadMemory();
-    vi.spyOn(memory, 'getInputProcessors').mockRejectedValue(
+    vi.spyOn(memory, 'getInputProcessors').mockRejectedValueOnce(
       new Error('private memory failure'),
     );
     const prompts: unknown[] = [];
@@ -2666,7 +2672,7 @@ describe('durable memory preparation', () => {
     );
   });
 
-  it('runs the output policy when the secondary memory lookup fails', async () => {
+  it('rejects durable preparation when the request processor memory lookup fails', async () => {
     const memory = await threadMemory();
     const original = memory.getInputProcessors.bind(memory);
     let calls = 0;
@@ -2692,14 +2698,14 @@ describe('durable memory preparation', () => {
       ],
     });
 
-    expect(
-      await drive(agent, 'durable', ['hello'], {
+    await expect(
+      drive(agent, 'durable', ['hello'], {
         requestContext: actorContext(),
         memory: THREAD,
       }),
-    ).toBeUndefined();
-    expect(prompts).toHaveLength(1);
-    expect(evaluated).toContain('output');
+    ).rejects.toThrow('secondary memory failure');
+    expect(prompts).toEqual([]);
+    expect(evaluated).toEqual([]);
   });
 
   it('refuses title-enabled dynamic memory before the durable model call', async () => {
@@ -4438,6 +4444,7 @@ describe('guarded signal rendering on model loops', () => {
     const recalled = await memory.recall({
       threadId: THREAD.thread,
       resourceId: THREAD.resource,
+      hideSignals: false,
     });
     expect(
       recalled.messages.find((message) => message.id === signal.id)?.content,

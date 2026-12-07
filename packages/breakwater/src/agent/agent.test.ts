@@ -2858,7 +2858,24 @@ describe('guarded durable interop and brand', () => {
 
       expect(text).toBe('generated');
       expect(modelCall).toHaveBeenCalledTimes(1);
-      expect(persistSnapshot).not.toHaveBeenCalled();
+      expect(
+        persistSnapshot.mock.calls.map(([call]) => ({
+          workflowName: call.workflowName,
+          status: call.snapshot.status,
+          requestContext: call.snapshot.requestContext,
+        })),
+      ).toEqual([
+        {
+          workflowName: 'agentic-loop',
+          status: 'pending',
+          requestContext: undefined,
+        },
+        {
+          workflowName: 'executionWorkflow',
+          status: 'pending',
+          requestContext: undefined,
+        },
+      ]);
       expect((await workflows.listWorkflowRuns()).runs).toEqual([]);
     } finally {
       await mastra.shutdown();
@@ -3011,7 +3028,7 @@ describe('guarded durable interop and brand', () => {
     expect(getInput).toHaveBeenCalledTimes(2);
   });
 
-  it('returns no LLM request processors when memory resolution fails', async () => {
+  it('rejects LLM request processor resolution when memory resolution fails', async () => {
     const memory = new MockMemory();
     vi.spyOn(memory, 'getInputProcessors').mockRejectedValue(
       new Error('memory failure'),
@@ -3019,7 +3036,7 @@ describe('guarded durable interop and brand', () => {
     const raw = guarded({ memory }) as unknown as Agent;
     await expect(
       raw.__listLLMRequestProcessors(actorContext()),
-    ).resolves.toEqual([]);
+    ).rejects.toThrow('memory failure');
   });
 
   it('excludes caller-supplied error processors from the guarded LLM-request lane', async () => {
@@ -3105,7 +3122,7 @@ describe('guarded durable interop and brand', () => {
   it.each([
     'generate',
     'stream',
-  ] as const)('rejects inherited title-enabled memory on %s before the model', async (method) => {
+  ] as const)('refuses caller-supplied inherited memory on %s before the model', async (method) => {
     const modelCall = vi.fn();
     const raw = guarded({ model: testModel('unreachable', modelCall) });
     const context = actorContext();
@@ -3114,12 +3131,16 @@ describe('guarded durable interop and brand', () => {
       memory: new MockMemory({ options: { generateTitle: true } }),
     });
 
+    // Core delegation also passes actor, context and backgroundTaskPolicy,
+    // which the guarded call options refuse.
     await expect(
       raw[method]('hello', {
         requestContext: context,
         memory: { thread: 't1', resource: 'r1' },
       }),
-    ).rejects.toThrow(new TypeError(TITLE_GENERATION_DISABLED));
+    ).rejects.toThrow(
+      new TypeError('GuardedAgent: reserved Mastra request context key'),
+    );
     expect(modelCall).not.toHaveBeenCalled();
   });
 
