@@ -565,7 +565,7 @@ async function inspectSignalContent(
     const processor = await assertSignalRenderCompat(agent);
     // The compatibility hook renders from provenance without resolving a model.
     const result = (await Reflect.apply(
-      processor.processLLMRequest!,
+      processor.processLLMRequest,
       processor,
       [{ prompt, messageList }],
     )) as ProcessLLMRequestResult;

@@ -7,6 +7,9 @@ const SIGNAL_RENDER_COMPAT_PROCESSOR = Symbol.for(
   '@proofoftech/breakwater/signal-render-compat/v1',
 );
 
+type SignalRenderCompatProcessor = InputProcessor &
+  Required<Pick<InputProcessor, 'processLLMRequest'>>;
+
 export class SignalRenderCompatMissingError extends Error {
   constructor(agentId: string) {
     super(
@@ -18,7 +21,7 @@ export class SignalRenderCompatMissingError extends Error {
 
 export async function assertSignalRenderCompat(
   agent: Pick<Agent, 'id' | '__listLLMRequestProcessors'>,
-): Promise<InputProcessor> {
+): Promise<SignalRenderCompatProcessor> {
   const executionAgent =
     (Reflect.get(agent, 'agentForExecution') as typeof agent | undefined) ??
     agent;
@@ -31,7 +34,7 @@ export async function assertSignalRenderCompat(
     ? [installed]
     : await executionAgent.__listLLMRequestProcessors?.();
   const processor = processors?.find(
-    (candidate): candidate is InputProcessor =>
+    (candidate): candidate is SignalRenderCompatProcessor =>
       'id' in candidate &&
       candidate.id === 'signal-render-compat' &&
       'processLLMRequest' in candidate &&

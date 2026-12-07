@@ -4587,6 +4587,39 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(processLLMRequest).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses unguarded rehydration when a host memory-named processor precedes an error-processor resolution failure', async () => {
+    const rawAgent = new Agent({
+      id: 'raw-writer',
+      name: 'Raw writer',
+      instructions: 'Answer the request.',
+      model: 'openai/gpt-4o-mini',
+    });
+    const { runtime, resumeExecution } = fakeRuntime();
+    const agent = createFlowsafeDurableAgent({ agent: rawAgent, runtime });
+    const observe = vi.spyOn(agent, 'observe').mockResolvedValue({
+      output: { id: 'rehydrated' },
+    } as never);
+    const resolutionFailure = new Error('error processor resolution failed');
+    vi.spyOn(rawAgent, 'listInputProcessors').mockResolvedValue([
+      { id: 'breakwater-memory', processInput: ({ messages }) => messages },
+    ]);
+    vi.spyOn(rawAgent, '__resolveRunErrorProcessors').mockRejectedValue(
+      resolutionFailure,
+    );
+
+    await expect(
+      agent.resumeViaRuntime({
+        runId: 'run-raw',
+        requestedBy: 'reviewer-1',
+      }),
+    ).rejects.toThrow(resolutionFailure);
+
+    expect(resumeExecution).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
+    expect(registryFor(agent).has('run-raw')).toBe(false);
+    expect(globalRunRegistry.has('run-raw')).toBe(false);
+  });
+
   it.each([
     ['missing actor', undefined],
     ['disallowed actor', 'viewer' as const],
@@ -4801,6 +4834,54 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
 });
 
 describe('FlowsafeDurableAgent.executeWorkflow failed run', () => {
+  it('publishes a failed start terminal error before settling its execution claim', async () => {
+    const { runtime, start } = fakeRuntime();
+    const agent = createFlowsafeDurableAgent({ agent: testAgent(), runtime });
+    let claimSettled = false;
+    let settled: Promise<unknown> | undefined;
+    start.mockImplementation(async () => {
+      const fence = registryFor(agent).get('run-1')?.executionFence;
+      assert(fence);
+      settled = fence.whenSettled.then(() => {
+        claimSettled = true;
+      });
+      return { runId: 'run-1', status: 'failed', error: 'boom' } as never;
+    });
+    const executable = agent as unknown as {
+      emitError: (runId: string, error: Error) => Promise<void>;
+    };
+    const publish = executable.emitError.bind(agent);
+    const settlementAtPublication: boolean[] = [];
+    vi.spyOn(executable, 'emitError').mockImplementation(
+      async (runId, error) => {
+        settlementAtPublication.push(claimSettled);
+        await publish(runId, error);
+      },
+    );
+
+    const result = await agent.streamUntilPersisted(
+      'hello',
+      { runId: 'run-1' },
+      'operator-1',
+      'human',
+      undefined,
+      undefined,
+      undefined,
+      startAuthority(),
+    );
+    try {
+      await result.output.consumeStream();
+      await settled;
+      expect(settlementAtPublication).toEqual([false]);
+      expect(claimSettled).toBe(true);
+    } finally {
+      result.cleanup();
+      registryFor(agent).clear();
+      globalRunRegistry.clear();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('emits an error onto the stream when the run fails', async () => {
     // #given a runtime whose start() resolves to a failed run
     const { runtime } = fakeRuntime({

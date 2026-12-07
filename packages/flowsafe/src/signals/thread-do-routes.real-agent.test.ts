@@ -178,6 +178,7 @@ async function createHarness(
     toolChoice?: GuardedToolChoice;
     tools?: ToolsInput;
     cache?: 'default' | false;
+    unguarded?: boolean;
   } = {},
 ) {
   const pubsub = createHostPubSub();
@@ -195,12 +196,21 @@ async function createHarness(
     storage,
     logger: false,
     agents: {
-      writer: guardedTestAgent(
-        memory,
-        options.policies,
-        options.toolChoice,
-        options.tools,
-      ),
+      writer: options.unguarded
+        ? new Agent({
+            id: 'writer',
+            name: 'Writer',
+            instructions: 'Answer the request.',
+            model: unreachableModel(),
+            memory,
+            inputProcessors: [createSignalRenderCompatProcessor()],
+          })
+        : guardedTestAgent(
+            memory,
+            options.policies,
+            options.toolChoice,
+            options.tools,
+          ),
     },
   });
   const agent = createFlowsafeDurableAgent({
@@ -1379,15 +1389,24 @@ describe('thread signal routes with a real durable agent', () => {
   });
 
   it.each([
-    ['owner leftover', {}, 1],
+    ['owner leftover', {}, 1, false],
     [
       'marked non-owner leftover',
       { metadata: { [FLOWSAFE_PERSISTENCE_FORBIDDEN]: true } },
       0,
+      false,
     ],
-    ['transient leftover', { transient: true }, 0],
-  ] as const)('terminally heals a completion drain for %s', async (_label, signalFields, expectedSavedMessages) => {
-    const harness = await createHarness();
+    ['transient leftover', { transient: true }, 0, false],
+    ['owner leftover on an unguarded agent', {}, 1, true],
+    [
+      'persistence-forbidden leftover on an unguarded agent',
+      { metadata: { [FLOWSAFE_PERSISTENCE_FORBIDDEN]: true } },
+      0,
+      true,
+    ],
+    ['transient leftover on an unguarded agent', { transient: true }, 0, true],
+  ] as const)('terminally heals a completion drain for %s', async (_label, signalFields, expectedSavedMessages, unguarded) => {
+    const harness = await createHarness({ unguarded });
     const threadId = crypto.randomUUID();
     const previousRunId = crypto.randomUUID();
     await seedThread(harness.memory, threadId);
@@ -1411,15 +1430,17 @@ describe('thread signal routes with a real durable agent', () => {
       },
       harness.pubsub,
     );
-    const sent = harness.agent.sendSignal(
-      { type: 'reactive', contents: 'leftover', ...signalFields },
-      {
-        runId: previousRunId,
-        threadId,
-        resourceId: RESOURCE_ID,
-        ifActive: { behavior: 'deliver' },
-      },
-    );
+    const signal = createSignal({
+      type: 'reactive',
+      contents: 'leftover',
+      ...signalFields,
+    });
+    const sent = harness.agent.sendSignal(signal, {
+      runId: previousRunId,
+      threadId,
+      resourceId: RESOURCE_ID,
+      ifActive: { behavior: 'deliver' },
+    });
     await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver' });
 
     finish();
@@ -1450,6 +1471,13 @@ describe('thread signal routes with a real durable agent', () => {
       ([input]) => input.messages,
     );
     expect(savedMessages).toHaveLength(expectedSavedMessages);
+    const { messages: history } = await harness.memory.recall({
+      threadId,
+      hideSignals: false,
+    });
+    expect(history.some(({ id }) => id === signal.id)).toBe(
+      expectedSavedMessages > 0,
+    );
     if (expectedSavedMessages > 0) {
       expect(savedMessages).toEqual(
         expect.arrayContaining([

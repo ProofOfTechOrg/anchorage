@@ -1284,7 +1284,14 @@ export class FlowsafeDurableAgent<
       capturedSignal = true;
     }
     try {
-      return await super.stream(messages, callOptions);
+      // Core saves input before executeWorkflow can refuse an unowned start.
+      const input =
+        !hostStreamTicket &&
+        isCreatedAgentSignal(messages) &&
+        messages.metadata?.[FLOWSAFE_PERSISTENCE_FORBIDDEN] === true
+          ? []
+          : messages;
+      return await super.stream(input, callOptions);
     } catch (error) {
       if (capturedSignal) this.#replayedSignals.delete(callOptions.runId);
       throw error;
@@ -2000,6 +2007,7 @@ export class FlowsafeDurableAgent<
     // The memory-refusal input tripwire must audit before core resolves memory
     // again for its error and request processor lanes.
     const memoryResolutionFailed = () =>
+      this.#rehydrationInputProcessorIds.has(BREAKWATER_MEMORY_PROCESSOR_ID) &&
       inputProcessors.some(({ id }) => id === BREAKWATER_MEMORY_PROCESSOR_ID);
     const rehydrationAgent = new Proxy(wrappedAgent, {
       get: (target, property) => {
@@ -2866,6 +2874,18 @@ export class FlowsafeDurableAgent<
         ...(legAbort === undefined ? {} : { legAbort }),
         executionLease: entry?.executionFence,
       });
+      const terminalError = legTerminalError(
+        summary,
+        'Durable agent workflow execution failed',
+        legAbort?.signal,
+      );
+      if (terminalError && !(entry && this.#endedEntries.has(entry))) {
+        // Publishing ERROR rejects the host waiter unless it already resolved.
+        start.persisted.resolve();
+        if (entry) this.#endedEntries.add(entry);
+        if (!(await this.#publishTerminalError(runId, terminalError)))
+          throw terminalError;
+      }
     } catch (error) {
       // A run this start stored that is still stored suspended ends this leg
       // without a terminal ERROR, as a failed resume does (see
@@ -2889,22 +2909,6 @@ export class FlowsafeDurableAgent<
       await entry?.executionFence?.settle(async () => {});
     }
     start.persisted.resolve();
-    // See legTerminalError. Mastra's start stream cleans its registries once
-    // the ERROR reaches it, so the start path publishes without releasing.
-    const terminalError = legTerminalError(
-      summary,
-      'Durable agent workflow execution failed',
-      legAbort?.signal,
-    );
-    if (terminalError && !(entry && this.#endedEntries.has(entry))) {
-      // The host's waiter already resolved, so a release can race this
-      // publication; the entry is claimed before it is awaited. A failed
-      // publication keeps the claim and throws the terminal error for Mastra
-      // to publish.
-      if (entry) this.#endedEntries.add(entry);
-      if (!(await this.#publishTerminalError(runId, terminalError)))
-        throw terminalError;
-    }
   }
 }
 
