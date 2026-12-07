@@ -5148,8 +5148,44 @@ describe('FlowsafeDurableAgent abort of the model and tool calls in flight', () 
     expect(h.observed.modelCalls).toBe(1);
   });
 
-  it('leaves a start leg interrupted on execution lease loss and recovers without executing it again', async () => {
+  it('ends a start leg total deadline through the failed model step', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = await heldToolAgent({ totalMs: TOTAL_BUDGET_MS });
+    let execution: ReturnType<RunnerRuntime['start']> | undefined;
+    h.start.mockImplementation((workflowId, options) => {
+      execution = RunnerRuntime.prototype.start.call(
+        h.runtime,
+        workflowId,
+        options,
+      );
+      void execution.catch(() => undefined);
+      return execution;
+    });
+    const leg = h.startLeg();
+    await h.entered.promise;
+    await vi.advanceTimersByTimeAsync(TOTAL_BUDGET_MS);
+    expect(h.observed.signal?.reason).toBeInstanceOf(MastraTimeoutError);
+    vi.useRealTimers();
+    h.release.resolve();
+    await expect(leg).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+    assert(execution);
+    await expect(execution).resolves.toMatchObject({
+      status: 'success',
+      result: { stepResult: { reason: 'error' } },
+    });
+    expect(
+      await h.runtime.authoritativeStatus(h.workflowId, RUN_ID),
+    ).toMatchObject({ status: 'success' });
+    expect(h.observed.modelCalls).toBe(1);
+  });
+
+  it.each([
+    'DURABLE_AGENT_EXECUTION_SUPERSEDED',
+    'DURABLE_AGENT_EXECUTION_UNVERIFIED',
+    'DURABLE_AGENT_EXECUTION_ABANDONED',
+  ])('leaves a start leg interrupted on execution lease loss %s and recovers without executing it again', async (id) => {
     const h = await heldToolAgent();
+    h.agent.getWorkflow().options.shouldPersistSnapshot = () => true;
     let lose: ((error: Error) => void) | undefined;
     h.start.mockImplementation((workflowId, options) => {
       const lease = options.executionLease;
@@ -5168,7 +5204,7 @@ describe('FlowsafeDurableAgent abort of the model and tool calls in flight', () 
         'SELECT * FROM mastra_workflow_snapshot ORDER BY workflow_name, run_id',
       )
       .all();
-    const lost = new Error('execution lease lost');
+    const lost = Object.assign(new Error('execution lease lost'), { id });
     assert(lose);
     lose(lost);
     expect(h.observed.signal?.aborted).toBe(true);

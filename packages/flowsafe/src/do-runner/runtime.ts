@@ -36,6 +36,7 @@ import {
   type WorkflowState,
   type WorkflowStateField,
 } from '@mastra/core/workflows';
+import { WORKFLOW_CANCELLED_SYMBOL } from '@mastra/core/workflows/_constants';
 import {
   type ExecutionPrincipalKind,
   isExecutionPrincipalId,
@@ -1160,6 +1161,7 @@ export type StartRunOptions = {
   readonly legAbort?: AbortController;
   /** @internal The start's core execution lease; never caller context. */
   readonly executionLease?: {
+    readonly settlement?: 'owned' | 'orphaned' | 'superseded';
     onLost(listener: (error: Error) => void): () => void;
   };
 } & OptionalRunRequester;
@@ -1352,6 +1354,13 @@ function captureStartRunOptions(source: StartRunOptions): StartRunOptions {
     executionLease,
   } = source;
   assertLegAbort(legAbort);
+  if (
+    executionLease !== undefined &&
+    (executionLease === null ||
+      typeof executionLease !== 'object' ||
+      typeof executionLease.onLost !== 'function')
+  )
+    throw new InvalidRunRequestError('executionLease is malformed');
   if (requestedBy !== undefined && !isExecutionPrincipalId(requestedBy)) {
     throw new InvalidRunRequestError('requestedBy is malformed');
   }
@@ -1666,6 +1675,7 @@ export type PendingStartTerminal = {
 
 type ActiveRun = {
   run?: { cancel(): Promise<void>; readonly abortController: AbortController };
+  workflowAbortReason?: Error;
   legAbort?: AbortController;
   executionLease?: StartRunOptions['executionLease'];
   executionLeaseLoss?: Error;
@@ -2341,7 +2351,8 @@ export class RunnerRuntime {
                   this.#terminalAbortIntents.set(activeKey, pending.status);
                   // Run.cancel reads storage before aborting, while start
                   // can enter its first step during that read.
-                  run.abortController.abort(
+                  this.#abortWorkflowLeg(
+                    active,
                     terminalLegAbortReason(pending.status),
                   );
                   void startPromise.catch(() => undefined);
@@ -2356,7 +2367,7 @@ export class RunnerRuntime {
             const result = await executionPromise;
             this.#throwIfLegLost(active, workflowId, runId);
             if (
-              isPauseLegAbort(active.run?.abortController.signal.reason) &&
+              isPauseLegAbort(active.workflowAbortReason) &&
               (await this.#commitPause(workflowId, runId, active))
             )
               return;
@@ -2764,7 +2775,7 @@ export class RunnerRuntime {
           const resumed = await executionPromise;
           this.#throwIfLegLost(active, workflowId, runId);
           if (
-            isPauseLegAbort(active.run?.abortController.signal.reason) &&
+            isPauseLegAbort(active.workflowAbortReason) &&
             (await this.#commitPause(workflowId, runId, active))
           )
             return resumed;
@@ -2798,7 +2809,7 @@ export class RunnerRuntime {
           source.storage === 'd1' &&
           source.capability.supportsPause &&
           (result.status === 'suspended' ||
-            isPauseLegAbort(active.run?.abortController.signal.reason))
+            isPauseLegAbort(active.workflowAbortReason))
         ) {
           const summary = await this.#summaryAfterPersist(
             workflowId,
@@ -3129,7 +3140,13 @@ export class RunnerRuntime {
         const cancelTarget = (status = intendedStatus) => {
           if (!active?.run) return undefined;
           this.#terminalAbortIntents.set(key, status);
-          return { run: active.run, legAbort: active.legAbort, key, status };
+          return {
+            active,
+            run: active.run,
+            legAbort: active.legAbort,
+            key,
+            status,
+          };
         };
         const lifecycle = effectiveLifecycle(
           read instanceof UnknownRunError
@@ -3239,7 +3256,8 @@ export class RunnerRuntime {
     if (!prepared) return false;
     if (prepared === true) return true;
     try {
-      prepared.run.abortController.abort(
+      this.#abortWorkflowLeg(
+        prepared.active,
         terminalLegAbortReason(prepared.status),
       );
       await prepared.run.cancel();
@@ -4225,12 +4243,24 @@ export class RunnerRuntime {
     workflowId: string,
     runId: string,
   ): () => Promise<void> {
-    this.#activeRuns.set(activeKey, active);
     const stopListening = active.executionLease?.onLost((error) => {
+      // Core revokes the owned claim before writing its total-deadline outcome.
+      // Explicit abandonment has no owned settlement when it notifies listeners.
+      if (
+        'id' in error &&
+        error.id === 'DURABLE_AGENT_EXECUTION_ABANDONED' &&
+        active.executionLease?.settlement === 'owned'
+      )
+        return;
       active.executionLeaseLoss = error;
       active.run?.abortController.abort(error);
       active.legAbort?.abort(error);
     });
+    if (active.executionLease && typeof stopListening !== 'function')
+      throw new InvalidRunRequestError(
+        'executionLease.onLost must return a function',
+      );
+    this.#activeRuns.set(activeKey, active);
     const touches = new Set<Promise<void>>();
     const timer = setInterval(() => {
       const touch: Promise<void> = this.touchRun(workflowId, runId)
@@ -4247,6 +4277,15 @@ export class RunnerRuntime {
       if (this.#activeRuns.get(activeKey) === active)
         this.#activeRuns.delete(activeKey);
     };
+  }
+
+  // Core runs workflow lifecycle callbacks for its cancellation symbol; the
+  // runtime retains its classified reason independently of that engine signal.
+  #abortWorkflowLeg(active: ActiveRun, reason: Error): void {
+    const controller = active.run?.abortController;
+    if (!controller || controller.signal.aborted) return;
+    active.workflowAbortReason = reason;
+    controller.abort(WORKFLOW_CANCELLED_SYMBOL);
   }
 
   /**
@@ -4304,7 +4343,7 @@ export class RunnerRuntime {
       if (!active.lifecycle || active.lifecycle.revision < lifecycle.revision)
         active.lifecycle = lifecycle;
       storedRunScope.pauseAbortRevision = lifecycle.revision;
-      controller.abort(pauseLegAbortReason());
+      this.#abortWorkflowLeg(active, pauseLegAbortReason());
     };
   }
 
@@ -4397,7 +4436,9 @@ export class RunnerRuntime {
     if (active.storedRunScope)
       active.storedRunScope.snapshotForLeg = (snapshot) => {
         this.#throwIfLegLost(active, workflowId, runId);
-        const reason = active.run?.abortController.signal.reason;
+        const reason =
+          active.workflowAbortReason ??
+          active.run?.abortController.signal.reason;
         return terminalStatusOfLegAbort(reason) || isPauseLegAbort(reason)
           ? { ...snapshot, status: 'canceled' }
           : snapshot;
@@ -4417,15 +4458,18 @@ export class RunnerRuntime {
         try {
           const result = await operation();
           this.#throwIfLegLost(active, workflowId, runId);
-          const reason = active.run?.abortController.signal.reason;
+          const reason =
+            active.workflowAbortReason ??
+            active.run?.abortController.signal.reason;
           return terminalStatusOfLegAbort(reason) || isPauseLegAbort(reason)
             ? { status: 'canceled' }
             : result;
         } catch (error) {
           this.#throwIfLegLost(active, workflowId, runId);
-          const reason = active.run?.abortController.signal.reason;
-          if (terminalStatusOfLegAbort(reason) || isPauseLegAbort(reason))
-            return { status: 'canceled' };
+          const reason =
+            active.workflowAbortReason ??
+            active.run?.abortController.signal.reason;
+          if (terminalStatusOfLegAbort(reason)) return { status: 'canceled' };
           throw error;
         }
       },
@@ -5202,7 +5246,7 @@ export class RunnerRuntime {
   ): Promise<void> {
     if (
       !isRunStateNotStorable(error) ||
-      isPauseLegAbort(active.run?.abortController.signal.reason)
+      isPauseLegAbort(active.workflowAbortReason)
     )
       return;
     const { source, requestContext } = active;
