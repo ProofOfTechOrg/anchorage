@@ -92,7 +92,7 @@ export class DurableObjectWorkflowsStorageD1 extends FencedWorkflowsStorageD1 {
 
   #persistUnlocked(
     args: Parameters<WorkflowsStorageD1['persistWorkflowSnapshot']>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     return super.persistWorkflowSnapshot(args);
   }
 
@@ -106,7 +106,7 @@ export class DurableObjectWorkflowsStorageD1 extends FencedWorkflowsStorageD1 {
 
   override persistWorkflowSnapshot(
     args: Parameters<WorkflowsStorageD1['persistWorkflowSnapshot']>[0],
-  ): Promise<void> {
+  ): Promise<boolean> {
     return this.#locked(args.workflowName, args.runId, () =>
       this.#persistUnlocked(args),
     );

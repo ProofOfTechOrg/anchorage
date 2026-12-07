@@ -12,6 +12,7 @@ import {
   createWorkflow,
   type WorkflowRunState,
 } from '@mastra/core/workflows';
+import { WORKFLOW_CANCELLED_SYMBOL } from '@mastra/core/workflows/_constants';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -81,7 +82,7 @@ function snapshot(
 function persist(
   domain: FencedWorkflowsStorageD1,
   value: WorkflowRunState,
-): Promise<void> {
+): Promise<boolean> {
   return domain.persistWorkflowSnapshot({
     workflowName: ADDRESS.workflowId,
     runId: ADDRESS.runId,
@@ -161,7 +162,7 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
     const observer = vi
       .spyOn(domain, 'persistWorkflowSnapshot')
       .mockImplementation(async (args) => {
-        await write(args);
+        const persisted = await write(args);
         const { runId, snapshot: written } = args;
         if (
           runId !== 'unrequested' ||
@@ -169,13 +170,14 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
           written.context.first?.status !== 'success' ||
           written.context.second !== undefined
         )
-          return;
+          return persisted;
         const stored = await capability.readSnapshot({
           workflowId: workflow.id,
           runId,
         });
         expect(stored?.snapshot).toBe(JSON.stringify(written));
         uninterruptedBoundaryWritten = true;
+        return persisted;
       });
     onTestFinished(() => {
       observer.mockRestore();
@@ -192,7 +194,7 @@ describe('FencedWorkflowsStorageD1 on workerd D1', () => {
         rowStored: true,
         onPauseBoundary: (stamped) => {
           scope.pauseAbortRevision = stamped.revision;
-          run.abortController.abort();
+          run.abortController.abort(WORKFLOW_CANCELLED_SYMBOL);
         },
       };
       return withStoredRun(scope, () =>

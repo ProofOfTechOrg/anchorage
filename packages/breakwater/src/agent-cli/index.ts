@@ -642,7 +642,11 @@ export function createAgentCliConnector(
   const execute = connector.execute;
   connector.execute = async (input, context) => {
     try {
-      const result = await execute.call(connector, input, context);
+      const result = await execute.call(
+        connector,
+        input,
+        context as Parameters<typeof execute>[1],
+      );
       if (isValidationError(result)) {
         return sanitizeValidationError(result);
       }

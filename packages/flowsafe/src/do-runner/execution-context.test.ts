@@ -46,9 +46,16 @@ describe('execution-context trust boundary', () => {
     );
   });
 
-  it.each(
-    EXPECTED_RESERVED_EXECUTION_CONTEXT_KEYS,
-  )('rejects and strips the independent reserved key %s', (key) => {
+  it.each([
+    ...EXPECTED_RESERVED_EXECUTION_CONTEXT_KEYS,
+    'mastra__scopes',
+    'mastra__durableExecutions',
+    'mastra__threadId',
+    '__mastra_runDeadline',
+    '__mastra_requireToolApproval',
+    'mastra__futureCapability',
+    '__mastra_futureCapability',
+  ])('rejects and strips the independent reserved key %s', (key) => {
     expect(isReservedExecutionContextKey(key)).toBe(true);
     const external = Object.fromEntries([[key, 'forged']]);
     expect(() =>

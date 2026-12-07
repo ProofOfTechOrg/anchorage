@@ -653,9 +653,9 @@ describe('agent gate grant round-trip (both suspension shapes)', () => {
     // runtime and durable-agent wrapper attach to the persisted workflow state.
     (
       beforeEviction as unknown as {
-        runRegistryInternal: { clear(): void };
+        runRegistry: { clear(): void };
       }
-    ).runRegistryInternal.clear();
+    ).runRegistry.clear();
     globalRunRegistry.clear();
     const evictedRuntime = makeRuntime();
     const rehydratedConnector = connector('rehydrated');

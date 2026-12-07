@@ -38,10 +38,10 @@ schedule work, or run durable agent loops on Cloudflare.
 ## Install it
 
 breakwater is ESM-only, requires Node.js 22.13.0 or newer (engine range `>=22.13.0`),
-and requires `@mastra/core` `1.73.0`.
+and requires `@mastra/core` `1.86.0`.
 
 ```bash
-npm install @proofoftech/breakwater @mastra/core@1.73.0
+npm install @proofoftech/breakwater @mastra/core@1.86.0
 ```
 
 Connector authors who define Zod schemas should also declare Zod directly:
@@ -64,6 +64,25 @@ import { RBACMiddleware } from '@proofoftech/breakwater/rbac';
 import { createCodexConnector } from '@proofoftech/breakwater/agent-cli';
 import { denyPatterns } from '@proofoftech/breakwater/policy-engine';
 ```
+
+## Signal rendering on plain agents
+
+Guarded agents install signal render compatibility automatically. For a plain Mastra agent that receives Flowsafe signals, add the processor explicitly:
+
+```typescript
+import { Agent } from '@mastra/core/agent';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
+
+const agent = new Agent({
+  id: 'signal-agent',
+  name: 'Signal agent',
+  instructions: 'Respond to incoming signals.',
+  model: 'openai/gpt-5',
+  inputProcessors: [createSignalRenderCompatProcessor()],
+});
+```
+
+The processor reproduces core 1.73’s signal rendering while retaining core 1.86’s turn-tag escaping in model input. Stored messages and streamed signal parts keep their raw contents. User signals without attributes retain core’s model input. Flowsafe refuses signal delivery with `SignalRenderCompatMissingError` when the execution agent lacks the processor.
 
 ## Guard an agent
 
@@ -118,11 +137,13 @@ const result = await agent.generate('Summarize the account.', {
 
 The handle exposes `generate()` and `stream()`. Each call requires `requestContext` and accepts optional `runId`, `memory`, and `abortSignal`. Opted-in agents also accept a schema on [structured calls](#structured-output). The factory fixes `maxSteps` and `toolChoice`, forces streaming policy hold-back, disables background continuations, and rejects processor and model overrides. It rejects unknown construction fields so misspelled options cannot reach Mastra unread.
 
+The factory refuses `knowledge` and `scopes` at construction. Guarded calls also refuse caller request-context keys starting with `mastra__` or `__mastra_`. Mastra reserves these namespaces for framework state. Pass thread and resource identifiers through the call's `memory` option.
+
 `allowedRoles` is an exact allowlist with no role hierarchy.
 
 A guarded agent refuses title-enabled configuration whenever it resolves a `Memory`, including function-valued and inherited memory. It also checks a `Memory` instance at construction. The guarded agent never generates a thread title, including when a host starts the durable loop with call-level `memory.options.generateTitle`. Disable `generateTitle` on the guarded agent's `Memory`: Mastra's title model call bypasses the input and output policies.
 
-The guarded durable loop loads the agent's memory, including thread history, working memory, and semantic recall, as the standard loops do. A memory input processor error, such as a failed thread-history read, or a failure to resolve the memory processors stops a durable call with `input processor failed` and one `agent.input.processor` error event. The event names the processor's id (`message-history` for history), or `breakwater-memory` when resolving the memory processors fails. A failed first memory lookup rejects the durable call with that error and writes no audit event. On `generate()` and `stream()`, Mastra rejects a memory input processor error and Breakwater writes no audit event.
+The guarded durable loop loads the agent's memory, including thread history, working memory, and semantic recall, as the standard loops do. A memory input processor error, such as a failed thread-history read, or a failure to resolve the memory processors stops a durable call with `input processor failed` and one `agent.input.processor` error event. The event names the processor's id (`message-history` for history), or `breakwater-memory` when resolving the memory processors fails. A failed first memory lookup rejects the durable call with that error and writes no audit event. If memory processor resolution has already failed in the input lane, request-processor resolution preserves that audited refusal. A request-processor resolution failure after successful input-lane resolution rejects durable preparation before the model runs without a memory input-processor audit event. On `generate()` and `stream()`, Mastra rejects a memory input processor error and Breakwater writes no audit event.
 
 ### Input policies and memory
 
@@ -164,7 +185,7 @@ The client tool output step checks network URLs in the tool outputs the call sup
 
 A tool-output refusal's tripwire carries `processorId: 'breakwater-client-tool-output'`. A mapper error on such an output stops the call with `input processor failed` before the origin check. A stored output an application input processor writes on a remembered message or outside the call's input, or a caller-supplied stored output it moves out of that input, is not origin-checked; the input policies still read both. A model provider may fetch URLs in these unchecked outputs or remembered outputs.
 
-A refusal at a later step removes the call's input, including drained signals and remembered messages carrying the caller's client tool outcome, and its response messages from Mastra's message list. Nothing more of the refused call is saved to thread memory, but what Mastra already saved stays: on a durable run, the input and earlier steps saved at a suspension for tool approval, and each step saved under `savePerStep`. The call's input and response messages are removed regardless of what added them; other messages an application input processor added or changed outside those sources stay on the list but are not saved. On the durable loop, a signal Mastra drains after a step refusal continues the run with the refused call's input and responses removed, and the arriving signal is checked at its step.
+A refusal at a later step removes the call's input, including drained signals and remembered messages carrying the caller's client tool outcome, and its response messages from Mastra's message list. Nothing more of the refused call is saved to thread memory, but what Mastra already saved stays. On a durable run with writable thread memory, Mastra 1.86 saves the call's accepted input before the first step; an initial input check's tripwire prevents that save. Input and earlier steps saved at a suspension for tool approval, and steps saved under `savePerStep`, also stay. The call's input and response messages are removed regardless of what added them; other messages an application input processor added or changed outside those sources stay on the list but are not saved. On the durable loop, a signal Mastra drains after a step refusal continues the run with the refused call's input and responses removed, and the arriving signal is checked at its step.
 
 A resumed durable leg runs the check before each step, so a thread whose history names an origin absent from the configured list is refused on resume. A guarded agent that accepts remote file or image URLs, including URLs already stored in thread history, must list their origins. This option is independent of connector egress allowlists.
 

@@ -24,6 +24,7 @@ import {
   SystemPromptScrubber,
 } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
+import { InMemoryStore } from '@mastra/core/storage';
 import type { FullOutput, MastraModelOutput } from '@mastra/core/stream';
 import { createTool } from '@mastra/core/tools';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
@@ -1674,6 +1675,57 @@ describe('guarded call-option boundary', () => {
     expect(modelCall).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s refuses reserved Mastra context keys before authorization', async (method) => {
+    for (const key of [
+      'mastra__scopes',
+      'mastra__threadId',
+      '__mastra_runDeadline',
+      '__mastra_requireToolApproval',
+      'mastra__futureKey',
+      '__mastra_futureKey',
+      'mastra__',
+      '__mastra_',
+    ]) {
+      const modelCall = vi.fn();
+      const authorize = vi.fn(() => true);
+      const agent = guarded({
+        model: testModel('unreachable', modelCall),
+        authorize,
+      });
+      const requestContext = actorContext();
+      requestContext.setRaw(key, undefined);
+
+      await expect(agent[method]('hello', { requestContext })).rejects.toThrow(
+        /reserved Mastra request context key/,
+      );
+      expect(authorize).not.toHaveBeenCalled();
+      expect(modelCall).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    'generate',
+    'stream',
+  ] as const)('%s accepts application context keys resembling Mastra prefixes', async (method) => {
+    const modelCall = vi.fn();
+    const agent = guarded({ model: testModel('model answer', modelCall) });
+    const requestContext = actorContext();
+    for (const key of [
+      'mastra_custom',
+      'app_mastra__scopes',
+      'app__mastra_key',
+    ]) {
+      requestContext.set(key, true);
+    }
+
+    const result = await agent[method]('hello', { requestContext });
+    expect(await result.text).toBe('model answer');
+    expect(modelCall).toHaveBeenCalledOnce();
+  });
+
   it('rejects missing options, missing context, symbols, accessors, and non-plain objects', async () => {
     const agent = guarded();
     const symbolOptions = { requestContext: actorContext() };
@@ -2046,6 +2098,8 @@ describe('guarded construction and processor validation', () => {
     'signals',
     'editor',
     'rawConfig',
+    'knowledge',
+    'scopes',
   ])("rejects unsafe construction option '%s'", (key) => {
     expect(() => guarded({ [key]: undefined } as never)).toThrow(
       new RegExp(`option '${key}'.*not allowed`),
@@ -2203,6 +2257,7 @@ describe('guarded construction and processor validation', () => {
     'breakwater-client-tool-output',
     'breakwater-client-tool-outcome-recorder',
     'breakwater-memory',
+    'signal-render-compat',
     'breakwater-policy-engine',
   ])("rejects reserved application processor id '%s'", (id) => {
     expect(() =>
@@ -2767,12 +2822,74 @@ describe('guarded model allowlists', () => {
 
 describe('guarded durable interop and brand', () => {
   it.each([
+    ['generate', 'default'],
+    ['stream', 'default'],
+    ['generate', 'evented'],
+    ['stream', 'evented'],
+  ] as const)('%s stays non-durable under the host %s execution engine', async (method, executionEngine) => {
+    const storage = new InMemoryStore();
+    const workflows = await storage.getStore('workflows');
+    if (!workflows) throw new Error('missing test workflows store');
+    const persistSnapshot = vi.spyOn(workflows, 'persistWorkflowSnapshot');
+    const modelCall = vi.fn();
+    const agent = guarded({
+      model: testModel('generated', modelCall),
+      memory: new MockMemory({ storage }),
+    });
+    const raw = agent as unknown as Agent;
+    const mastra = new Mastra({
+      agents: { writer: raw },
+      durable: { executionEngine },
+      storage,
+      logger: false,
+    });
+    try {
+      expect(raw.__hasDurableExecution()).toBe(false);
+
+      const output = await agent[method]('hello', {
+        requestContext: actorContext(),
+        memory: { thread: 'thread-1', resource: 'resource-1' },
+      });
+      const text =
+        method === 'generate'
+          ? output.text
+          : (await collectStreamed(output as MastraModelOutput<undefined>))
+              .text;
+
+      expect(text).toBe('generated');
+      expect(modelCall).toHaveBeenCalledTimes(1);
+      expect(
+        persistSnapshot.mock.calls.map(([call]) => ({
+          workflowName: call.workflowName,
+          status: call.snapshot.status,
+          requestContext: call.snapshot.requestContext,
+        })),
+      ).toEqual([
+        {
+          workflowName: 'agentic-loop',
+          status: 'pending',
+          requestContext: undefined,
+        },
+        {
+          workflowName: 'executionWorkflow',
+          status: 'pending',
+          requestContext: undefined,
+        },
+      ]);
+      expect((await workflows.listWorkflowRuns()).runs).toEqual([]);
+    } finally {
+      await mastra.shutdown();
+    }
+  });
+
+  it.each([
     [
       'without memory',
       undefined,
       [
         'breakwater-rbac',
         'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
         'application-input',
         'breakwater-input-assets',
         'breakwater-client-tool-output',
@@ -2804,6 +2921,7 @@ describe('guarded durable interop and brand', () => {
       [
         'breakwater-rbac',
         'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
         'memory-input',
         'application-input',
         'breakwater-input-assets',
@@ -2867,6 +2985,7 @@ describe('guarded durable interop and brand', () => {
     ).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'memory-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -2890,17 +3009,26 @@ describe('guarded durable interop and brand', () => {
 
     expect(
       (await raw.listInputProcessors(context)).map((processor) => processor.id),
-    ).toEqual(['breakwater-rbac', 'breakwater-memory']);
+    ).toEqual(['breakwater-rbac', 'signal-render-compat', 'breakwater-memory']);
     expect(
       (await raw.listOutputProcessors(context)).map(
         (processor) => processor.id,
       ),
     ).toEqual(['breakwater-policy-engine']);
     expect(
+      (await raw.__listLLMRequestProcessors(context)).map(
+        (processor) => processor.id,
+      ),
+    ).toEqual([
+      'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
+    ]);
+    expect(
       (await raw.listInputProcessors(context)).map((processor) => processor.id),
     ).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
       'breakwater-policy-engine',
@@ -2908,7 +3036,7 @@ describe('guarded durable interop and brand', () => {
     expect(getInput).toHaveBeenCalledTimes(2);
   });
 
-  it('returns no LLM request processors when memory resolution fails', async () => {
+  it('rejects LLM request processor resolution when memory resolution fails', async () => {
     const memory = new MockMemory();
     vi.spyOn(memory, 'getInputProcessors').mockRejectedValue(
       new Error('memory failure'),
@@ -2916,7 +3044,7 @@ describe('guarded durable interop and brand', () => {
     const raw = guarded({ memory }) as unknown as Agent;
     await expect(
       raw.__listLLMRequestProcessors(actorContext()),
-    ).resolves.toEqual([]);
+    ).rejects.toThrow('memory failure');
   });
 
   it('excludes caller-supplied error processors from the guarded LLM-request lane', async () => {
@@ -3002,7 +3130,7 @@ describe('guarded durable interop and brand', () => {
   it.each([
     'generate',
     'stream',
-  ] as const)('rejects inherited title-enabled memory on %s before the model', async (method) => {
+  ] as const)('refuses caller-supplied inherited memory on %s before the model', async (method) => {
     const modelCall = vi.fn();
     const raw = guarded({ model: testModel('unreachable', modelCall) });
     const context = actorContext();
@@ -3011,12 +3139,16 @@ describe('guarded durable interop and brand', () => {
       memory: new MockMemory({ options: { generateTitle: true } }),
     });
 
+    // Core delegation also passes actor, context and backgroundTaskPolicy,
+    // which the guarded call options refuse.
     await expect(
       raw[method]('hello', {
         requestContext: context,
         memory: { thread: 't1', resource: 'r1' },
       }),
-    ).rejects.toThrow(new TypeError(TITLE_GENERATION_DISABLED));
+    ).rejects.toThrow(
+      new TypeError('GuardedAgent: reserved Mastra request context key'),
+    );
     expect(modelCall).not.toHaveBeenCalled();
   });
 
@@ -3334,6 +3466,12 @@ describe('Mastra Agent execution-entry inventory', () => {
   it('requires every own prototype property to remain classified', () => {
     const wrapped = ['generate', 'stream'];
     const intentionallyUnavailable = [
+      '__abortLocalRun',
+      '__abortRunAcknowledged',
+      '__abortThreadStreamAcrossProcesses',
+      '__getEnqueuePendingSignal',
+      '__notifyBackgroundTaskFinished',
+      '__registerExecutionEnginePolicy',
       '__runInputProcessors',
       '__runOutputProcessors',
       '__runProcessInputStep',
@@ -3342,17 +3480,30 @@ describe('Mastra Agent execution-entry inventory', () => {
       'approveNetworkToolCall',
       'approveToolCall',
       'approveToolCallGenerate',
+      'attachStreamPublisher',
+      'clearPubsubTopic',
+      'coverMemory',
       'declineNetworkToolCall',
       'declineToolCall',
       'declineToolCallGenerate',
+      'deleteRunSnapshots',
+      'emitError',
+      'executeWorkflow',
+      'fenceRunPubSub',
       'genTitle',
       'generateLegacy',
       'generateTitleFromUserMessage',
+      'installAbortWithTotalTimeout',
       'network',
+      'owningReaderTerminal',
       'prepare',
       'queueMessage',
+      'queueSignal',
       'recover',
       'recoverActiveRuns',
+      'recoverResume',
+      'redeliverDeadlineError',
+      'requestRemoteAbort',
       'resume',
       'resumeGenerate',
       'resumeNetwork',
@@ -3364,6 +3515,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'sendStateSignal',
       'sendStreamResume',
       'sendToolApproval',
+      'settleExecution',
       'streamLegacy',
       'streamUntilIdle',
     ];
@@ -3373,6 +3525,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__fork',
       '__getDrainPendingSignals',
       '__getEditorConfig',
+      '__getExecutionEnginePolicy',
       '__getGoalConfig',
       '__getLogger',
       '__getMaxProcessorRetries',
@@ -3380,14 +3533,27 @@ describe('Mastra Agent execution-entry inventory', () => {
       // Resolves and prepares models, including dynamic model functions, as
       // getModel does; starts no run.
       '__getModelAndModelList',
+      '__getNotificationConfig',
       '__getOverridableFields',
+      '__getPublishedRunOwner',
+      '__getReplayOwner',
+      '__getRunOwner',
+      '__getRunRecord',
       '__getStaticAgents',
+      '__getStreamBus',
+      '__getSubscribePendingSignals',
+      '__getSuspendedRunRequestContextValue',
+      '__hasDurableExecution',
+      '__hasFixedMemory',
       '__hasSubAgentsConfigured',
+      '__inheritMastraForFork',
+      '__initializeDurableExecution',
       '__isStoredVersionApplied',
       // Lists input and resolved error processors for the LLM-request lane;
       // starts no run.
       '__listLLMRequestProcessors',
       '__markStoredVersionApplied',
+      '__ownsPlainStreamPublisher',
       '__registerMastra',
       '__registerPrimitives',
       '__resetToOriginalModel',
@@ -3396,17 +3562,22 @@ describe('Mastra Agent execution-entry inventory', () => {
       '__resolveRunErrorProcessors',
       // Writes declarative schedule metadata; it starts no scheduled run.
       '__setDeclaredSchedules',
+      '__setKnowledge',
       '__setMemory',
       '__setPubSub',
       // Installs another agent as the target the thread runtime drives.
       '__setThreadRuntimeAgent',
       '__setTools',
       '__setWorkspace',
+      '__subscribeToRunStream',
       '__supportsThreadSignalCancellation',
       '__updateInstructions',
       '__updateModel',
+      '__untilIdleHandlesBackgroundTask',
+      '__usesSharedRunLog',
+      '__validateStaticModelTimeoutSettings',
       'assertSupportsPreparedModels',
-      'agent',
+      'agentForExecution',
       'browser',
       // Cancels queued idle signals; it can stop pending work, never start it.
       'cancelQueuedMessages',
@@ -3423,6 +3594,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'discoverThreadPeers',
       'durable',
       'enableBackgroundTasks',
+      'executionEngine',
       // Pure title-generation prefilter; it cannot initiate agent execution.
       'filterUiMessagesByThread',
       'formatMessagePartsForTitle',
@@ -3444,6 +3616,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       'getDefaultStreamOptionsLegacy',
       'getDescription',
       'getInstructions',
+      'getKnowledge',
       'getLegacyHandler',
       'getLLM',
       'getMastraInstance',
@@ -3457,19 +3630,24 @@ describe('Mastra Agent execution-entry inventory', () => {
       'getObjective',
       'getProcessorRunner',
       'getPubSub',
+      'getScopes',
       'getSkill',
       'getSkillsProcessors',
       'getSubAgentToolSchemas',
+      'getThreadRunTarget',
       'getToolPayloadTransform',
       'getToolsForExecution',
       'getTracingPolicy',
       'getVoice',
+      'getWorkflow',
       'getWorkspace',
       'getWorkspaceInstructionsProcessors',
+      'guardrailLogger',
       'hasOwnBrowser',
       'hasOwnMemory',
       'hasOwnPubSub',
       'hasOwnWorkspace',
+      'hasResumableStreams',
       'isModelFallbacks',
       'listActiveRuns',
       'listActiveThreadRuns',
@@ -3483,12 +3661,14 @@ describe('Mastra Agent execution-entry inventory', () => {
       'listErrorProcessors',
       'listInputProcessorLoadedTools',
       'listInputProcessors',
+      'listKnowledgeTools',
       'listMemoryTools',
       'listOutputProcessors',
       'listResolvedInputProcessors',
       'listResolvedLLMRequestProcessors',
       'listResolvedOutputProcessors',
       'listScorers',
+      'listSignalProviders',
       'listSkills',
       'listSkillTools',
       'listSuspendedRuns',
@@ -3497,6 +3677,8 @@ describe('Mastra Agent execution-entry inventory', () => {
       'listWorkflowTools',
       'listWorkflows',
       'listWorkspaceTools',
+      'loadLatestMessageListState',
+      'loadRecalledMessages',
       'normalizeModelFallbacks',
       'observe',
       'prepareModels',
@@ -3518,6 +3700,8 @@ describe('Mastra Agent execution-entry inventory', () => {
       'resolveTitleGenerationConfig',
       'resolveTitleInstructions',
       'resolveToolHooks',
+      'returnsDurableStreamResult',
+      'scheduleReaderCleanup',
       'setBrowser',
       'setChannels',
       'setObjective',
@@ -3535,6 +3719,7 @@ describe('Mastra Agent execution-entry inventory', () => {
       // cannot re-address the claim, and no run path reads the fields it edits.
       'updateThreadPeerAdvertisement',
       'voice',
+      'workflowEngine',
       'wrapToolsWithHooks',
       'wrapToolWithHooks',
     ];

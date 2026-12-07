@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { isReservedRequestContextKey } from '@mastra/core/request-context';
+
 import {
   BREAKWATER_ACTOR_KEY,
   BREAKWATER_CONNECTOR_EXECUTION_KEY,
@@ -62,6 +64,7 @@ const RESERVED_EXECUTION_CONTEXT_KEY_SET = new Set(
 export function isReservedExecutionContextKey(key: string): boolean {
   return (
     key.startsWith(BREAKWATER_KEY_PREFIX) ||
+    isReservedRequestContextKey(key) ||
     RESERVED_EXECUTION_CONTEXT_KEY_SET.has(key)
   );
 }

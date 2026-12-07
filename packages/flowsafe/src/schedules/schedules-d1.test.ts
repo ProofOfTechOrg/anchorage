@@ -374,6 +374,48 @@ describe('D1SchedulesStorage', () => {
     );
   });
 
+  it.each([
+    'runAt',
+    'endAt',
+  ] as const)('refuses create with %s before SQL', async (field) => {
+    const f = await mutationFixture();
+    const before = f.sqlite.prepare('SELECT * FROM mastra_schedules').all();
+    const batches = f.batches();
+    f.sql.length = 0;
+
+    await expect(
+      f.store.createSchedule(
+        workflowSchedule({ id: 'unsupported', [field]: NOW }),
+      ),
+    ).rejects.toThrow(/runAt.*endAt.*not supported/);
+
+    expect(f.sql).toEqual([]);
+    expect(f.batches()).toBe(batches);
+    expect(f.sqlite.prepare('SELECT * FROM mastra_schedules').all()).toEqual(
+      before,
+    );
+  });
+
+  it.each([
+    'runAt',
+    'endAt',
+  ] as const)('refuses patch with %s before SQL', async (field) => {
+    const f = await mutationFixture();
+    const before = f.sqlite.prepare('SELECT * FROM mastra_schedules').all();
+    const batches = f.batches();
+    f.sql.length = 0;
+
+    await expect(
+      f.store.updateSchedule('schedule_a', { status: 'paused', [field]: NOW }),
+    ).rejects.toThrow(/runAt.*endAt.*not supported/);
+
+    expect(f.sql).toEqual([]);
+    expect(f.batches()).toBe(batches);
+    expect(f.sqlite.prepare('SELECT * FROM mastra_schedules').all()).toEqual(
+      before,
+    );
+  });
+
   it('atomically creates an owned schedule and persists its creator role', async () => {
     const sqlite = openSqlite();
     const binding = sqliteUnitDatabase(sqlite) as ScheduleDatabase &
@@ -533,6 +575,39 @@ describe('D1SchedulesStorage', () => {
     expect(after?.nextFireAt).toBe(NOW + 60_000);
     expect(after?.lastRunId).toBe('acme_run1');
     expect(after?.lastFireAt).toBe(NOW);
+  });
+
+  it('updates status with the winning fire and leaves it unchanged on a lost fire', async () => {
+    const { store } = storeOver();
+    await store.createSchedule(workflowSchedule({ nextFireAt: NOW }));
+    await expect(
+      store.updateScheduleNextFire(
+        'schedule_a',
+        NOW,
+        NOW + 60_000,
+        NOW,
+        'run_winner',
+        'completed',
+      ),
+    ).resolves.toBe(true);
+    const completed = await store.getSchedule('schedule_a');
+    expect(completed).toMatchObject({
+      status: 'completed',
+      nextFireAt: NOW + 60_000,
+      lastFireAt: NOW,
+      lastRunId: 'run_winner',
+    });
+    await expect(
+      store.updateScheduleNextFire(
+        'schedule_a',
+        NOW,
+        NOW + 120_000,
+        NOW,
+        'run_loser',
+        'active',
+      ),
+    ).resolves.toBe(false);
+    expect(await store.getSchedule('schedule_a')).toEqual(completed);
   });
 
   it('updateScheduleNextFire LOSES when the expected value no longer matches (the concurrent-tick loser)', async () => {

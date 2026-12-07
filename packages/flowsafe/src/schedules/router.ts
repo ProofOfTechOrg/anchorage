@@ -588,11 +588,12 @@ type SchedulePolicy = Pick<
   'overlapPolicy' | 'catchUp' | 'jitterMs'
 >;
 type ExtensionField = 'at' | keyof SchedulePolicy;
+type UnsupportedTimingField = 'runAt' | 'endAt';
 type WorkflowCreateField =
-  | Exclude<keyof CreateWorkflowScheduleInput, 'id'>
+  | Exclude<keyof CreateWorkflowScheduleInput, 'id' | UnsupportedTimingField>
   | ExtensionField;
 type AgentCreateField =
-  | Exclude<keyof CreateAgentScheduleInput, 'id'>
+  | Exclude<keyof CreateAgentScheduleInput, 'id' | UnsupportedTimingField>
   | ExtensionField;
 const POLICY_FIELDS = ['overlapPolicy', 'catchUp', 'jitterMs'] as const;
 
@@ -628,7 +629,8 @@ const AGENT_CREATE_FIELDS = new Set<AgentCreateField>([
   'status',
 ]);
 const WORKFLOW_UPDATE_FIELDS = new Set<
-  keyof UpdateWorkflowScheduleInput | ExtensionField
+  | Exclude<keyof UpdateWorkflowScheduleInput, UnsupportedTimingField>
+  | ExtensionField
 >([
   'cron',
   'at',
@@ -641,7 +643,8 @@ const WORKFLOW_UPDATE_FIELDS = new Set<
   'metadata',
 ]);
 const AGENT_UPDATE_FIELDS = new Set<
-  keyof UpdateAgentScheduleInput | ExtensionField
+  | Exclude<keyof UpdateAgentScheduleInput, UnsupportedTimingField>
+  | ExtensionField
 >([
   'cron',
   'at',
@@ -869,6 +872,18 @@ function buildCreateRow(
   now: number,
   minFireIntervalMs: number,
 ): Validated<FlowsafeSchedule> {
+  const unsupportedTiming = ['runAt', 'endAt'].find((field) =>
+    Object.hasOwn(body, field),
+  );
+  if (unsupportedTiming !== undefined) {
+    return {
+      ok: false,
+      error: reject(
+        `field-not-allowed:${unsupportedTiming}`,
+        `field '${unsupportedTiming}' is not settable on a Flowsafe schedule`,
+      ),
+    };
+  }
   const hasWorkflow = 'workflowId' in body && body.workflowId !== undefined;
   const hasAgent = 'agentId' in body && body.agentId !== undefined;
   if (hasWorkflow === hasAgent) {
@@ -1825,7 +1840,7 @@ function toView(
   }
   return {
     ...view,
-    ...(schedule.at === undefined ? {} : { at: schedule.at }),
+    ...(schedule.at === undefined ? {} : { at: schedule.at, cron: '' }),
     ...(schedule.completedAt === undefined
       ? {}
       : { completedAt: schedule.completedAt }),

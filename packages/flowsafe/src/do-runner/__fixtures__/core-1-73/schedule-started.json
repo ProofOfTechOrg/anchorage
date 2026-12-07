@@ -1,0 +1,304 @@
+{
+  "formatVersion": 2,
+  "writer": {
+    "core": "1.73.0",
+    "d1": "1.4.0",
+    "flowsafe": "0.38.0",
+    "breakwater": "0.20.0"
+  },
+  "storageBackend": "sqliteUnitDatabase",
+  "address": {
+    "workflowId": "flowsafe-scheduled-workflow",
+    "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+    "scheduleId": "flowsafe-schedule",
+    "dispatchId": "a5c20e6e-77b1-4f07-91c7-21989ca8b3bf"
+  },
+  "reconstruction": {
+    "module": "../../../../scripts/core-fixture-reconstruction.mjs",
+    "factory": "waitingWorkflow",
+    "question": false,
+    "inputData": {
+      "topic": "Flowsafe"
+    }
+  },
+  "summary": {
+    "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+    "status": "suspended",
+    "rootWorkflowId": "flowsafe-scheduled-workflow",
+    "rootRunId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+    "depth": 0,
+    "createdAt": "2026-12-06T19:59:11.177Z",
+    "updatedAt": "2026-12-06T19:59:11.196Z",
+    "requestedBy": "flowsafe-operator",
+    "requestedByKind": "human",
+    "suspended": [["gate"]],
+    "suspendPayload": {
+      "gate": {
+        "waiting": "flowsafe-schedule",
+        "topic": "Flowsafe"
+      }
+    },
+    "suspendedAt": {
+      "gate": 1796587151191
+    }
+  },
+  "schema": [
+    {
+      "type": "table",
+      "name": "flowsafe_approvals",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE TABLE flowsafe_approvals (\n    id TEXT PRIMARY KEY,\n    workflow_id TEXT NOT NULL,\n    run_id TEXT NOT NULL,\n    step_key TEXT NOT NULL DEFAULT '',\n    step_path TEXT,\n    suspended_at INTEGER,\n    resumed_at INTEGER,\n    resume_count INTEGER,\n    run_scoped INTEGER,\n    resume_target TEXT,\n    title TEXT NOT NULL,\n    summary TEXT,\n    payload TEXT,\n    connectors TEXT NOT NULL DEFAULT '[]',\n    grant_scope TEXT,\n    tool_call_id TEXT,\n    priority TEXT NOT NULL,\n    status TEXT NOT NULL,\n    requested_by TEXT,\n    requested_by_kind TEXT,\n    on_behalf_of TEXT,\n    claimed_by TEXT,\n    decided_by TEXT,\n    decision TEXT,\n    superseded INTEGER,\n    comment TEXT,\n    answers_schema TEXT,\n    answers TEXT,\n    delegated_to TEXT,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    claimed_at TEXT,\n    decided_at TEXT,\n    escalated_at TEXT,\n    notification_escalation_count INTEGER,\n    sla_deadline_at TEXT\n  )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_execution_fence",
+      "tbl_name": "flowsafe_execution_fence",
+      "sql": "CREATE TABLE flowsafe_execution_fence (\n    id TEXT PRIMARY KEY CHECK (id = 'deployment'),\n    state TEXT NOT NULL CHECK (state IN ('open', 'draining', 'migration-locked', 'proof-only')),\n    proof_key TEXT,\n    proof_run_id TEXT,\n    updated_at INTEGER NOT NULL\n  , last_transition_request TEXT, transition_revision INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(transition_revision) = 'integer'\n      AND transition_revision BETWEEN 0 AND 9007199254740991), mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(mutation_epoch) = 'integer'\n      AND mutation_epoch BETWEEN 0 AND 9007199254740991), require_mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(require_mutation_epoch) = 'integer'\n      AND require_mutation_epoch IN (0, 1)), proof_table_prefix TEXT, proof_workflow_id TEXT, proof_start_token TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_resource_owners",
+      "tbl_name": "flowsafe_resource_owners",
+      "sql": "CREATE TABLE flowsafe_resource_owners (\n    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('run', 'thread', 'resource', 'schedule')),\n    resource_id TEXT NOT NULL,\n    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('human', 'service', 'agent', 'system')),\n    owner_id TEXT NOT NULL,\n    reservation_token TEXT,\n    PRIMARY KEY (resource_kind, resource_id)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_background_tasks",
+      "tbl_name": "mastra_background_tasks",
+      "sql": "CREATE TABLE mastra_background_tasks (id TEXT NOT NULL PRIMARY KEY, tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT, resource_id TEXT, status TEXT NOT NULL, args TEXT NOT NULL, result TEXT, error TEXT, suspend_payload TEXT, retry_count INTEGER NOT NULL, max_retries INTEGER NOT NULL, timeout_ms INTEGER NOT NULL, createdAt TIMESTAMP NOT NULL, startedAt TIMESTAMP, suspendedAt TIMESTAMP, completedAt TIMESTAMP, ownerId TEXT, leaseExpiresAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_messages",
+      "tbl_name": "mastra_messages",
+      "sql": "CREATE TABLE mastra_messages (id TEXT NOT NULL PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, createdAt TIMESTAMP NOT NULL, resourceId TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_resources",
+      "tbl_name": "mastra_resources",
+      "sql": "CREATE TABLE mastra_resources (id TEXT NOT NULL PRIMARY KEY, workingMemory TEXT, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_schedule_triggers",
+      "tbl_name": "mastra_schedule_triggers",
+      "sql": "CREATE TABLE mastra_schedule_triggers (\n                   id TEXT PRIMARY KEY,\n                   scheduleId TEXT NOT NULL,\n                   runId TEXT,\n                   scheduledFireAt INTEGER NOT NULL,\n                   actualFireAt INTEGER NOT NULL,\n                   outcome TEXT NOT NULL,\n                   error TEXT,\n                   triggerKind TEXT,\n                   parentTriggerId TEXT,\n                   metadata TEXT\n                 )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_schedules",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE TABLE mastra_schedules (\n               id TEXT PRIMARY KEY,\n               target TEXT NOT NULL,\n               cron TEXT NOT NULL,\n               timezone TEXT,\n               status TEXT NOT NULL,\n               nextFireAt INTEGER NOT NULL,\n               lastFireAt INTEGER,\n               lastRunId TEXT,\n               createdAt INTEGER NOT NULL,\n               updatedAt INTEGER NOT NULL,\n               metadata TEXT,\n               ownerType TEXT,\n               ownerId TEXT,\n               creatorRole TEXT CHECK (creatorRole IN ('admin', 'builder', 'operator', 'reviewer', 'viewer')),\n               deletionRequestedAt INTEGER,\n               at INTEGER,\n               completedAt INTEGER,\n               admissionRefusals INTEGER NOT NULL DEFAULT 0,\n               heldFireAt INTEGER,\n               nominalFireAt INTEGER,\n               fireStateNextFireAt INTEGER,\n               firePolicy TEXT,\n               lastPublishedDispatch TEXT\n             )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_scorers",
+      "tbl_name": "mastra_scorers",
+      "sql": "CREATE TABLE mastra_scorers (id TEXT NOT NULL PRIMARY KEY, scorerId TEXT, traceId TEXT, spanId TEXT, runId TEXT, scorer TEXT, preprocessStepResult TEXT, extractStepResult TEXT, analyzeStepResult TEXT, score FLOAT, reason TEXT, metadata TEXT, preprocessPrompt TEXT, extractPrompt TEXT, generateScorePrompt TEXT, generateReasonPrompt TEXT, analyzePrompt TEXT, reasonPrompt TEXT, input TEXT, output TEXT, additionalContext TEXT, requestContext TEXT, entityType TEXT, entity TEXT, entityId TEXT, source TEXT, resourceId TEXT, threadId TEXT, organizationId TEXT, projectId TEXT, batchId TEXT, datasetId TEXT, datasetItemId TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_threads",
+      "tbl_name": "mastra_threads",
+      "sql": "CREATE TABLE mastra_threads (id TEXT NOT NULL PRIMARY KEY, resourceId TEXT NOT NULL, title TEXT NOT NULL, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_workflow_snapshot",
+      "tbl_name": "mastra_workflow_snapshot",
+      "sql": "CREATE TABLE mastra_workflow_snapshot (workflow_name TEXT, run_id TEXT, resourceId TEXT, snapshot TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP, UNIQUE (workflow_name, run_id))"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_fingerprint_v2",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_fingerprint_v2\n  ON flowsafe_approvals (\n    workflow_id, run_id, step_key, suspended_at,\n    COALESCE(resume_count, 'none')\n  )\n  WHERE step_path IS NOT NULL AND suspended_at IS NOT NULL"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_open_step_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_open_step_v3\n    ON flowsafe_approvals (workflow_id, run_id, step_key)\n    WHERE status IN ('pending', 'claimed', 'escalated')"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_run_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_run_v3\n    ON flowsafe_approvals (workflow_id, run_id)"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_status",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_status ON flowsafe_approvals (status)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedule_triggers_schedule",
+      "tbl_name": "mastra_schedule_triggers",
+      "sql": "CREATE INDEX idx_mastra_schedule_triggers_schedule\n                 ON mastra_schedule_triggers (scheduleId, actualFireAt)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedules_due",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE INDEX idx_mastra_schedules_due\n                 ON mastra_schedules (status, nextFireAt)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedules_held",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE INDEX idx_mastra_schedules_held\n                 ON mastra_schedules (status, heldFireAt)"
+    }
+  ],
+  "tables": {
+    "flowsafe_approvals": [],
+    "flowsafe_execution_fence": [
+      {
+        "id": "deployment",
+        "state": "open",
+        "proof_key": null,
+        "proof_run_id": null,
+        "updated_at": 1796587151150,
+        "last_transition_request": null,
+        "transition_revision": 0,
+        "mutation_epoch": 0,
+        "require_mutation_epoch": 0,
+        "proof_table_prefix": null,
+        "proof_workflow_id": null,
+        "proof_start_token": null
+      }
+    ],
+    "flowsafe_resource_owners": [
+      {
+        "resource_kind": "schedule",
+        "resource_id": "flowsafe-schedule",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      },
+      {
+        "resource_kind": "run",
+        "resource_id": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      }
+    ],
+    "mastra_background_tasks": [],
+    "mastra_messages": [],
+    "mastra_resources": [],
+    "mastra_schedule_triggers": [
+      {
+        "id": "a5c20e6e-77b1-4f07-91c7-21989ca8b3bf",
+        "scheduleId": "flowsafe-schedule",
+        "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "scheduledFireAt": 1796587150154,
+        "actualFireAt": 1796587151154,
+        "outcome": "published",
+        "error": null,
+        "triggerKind": "schedule-fire",
+        "parentTriggerId": null,
+        "metadata": "{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}},\"scheduleOrigin\":{\"id\":\"flowsafe-schedule\",\"owner\":{\"id\":\"flowsafe-operator\",\"kind\":\"human\"},\"creatorRole\":\"operator\",\"metadata\":{},\"scheduledFireAt\":1796587150154,\"timing\":\"cron\"}}"
+      }
+    ],
+    "mastra_schedules": [
+      {
+        "id": "flowsafe-schedule",
+        "target": "{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}",
+        "cron": "* * * * *",
+        "timezone": null,
+        "status": "active",
+        "nextFireAt": 1796587200000,
+        "lastFireAt": 1796587151154,
+        "lastRunId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "createdAt": 1796587151154,
+        "updatedAt": 1796587151168,
+        "metadata": "{}",
+        "ownerType": null,
+        "ownerId": null,
+        "creatorRole": "operator",
+        "deletionRequestedAt": null,
+        "at": null,
+        "completedAt": null,
+        "admissionRefusals": 0,
+        "heldFireAt": null,
+        "nominalFireAt": 1796587200000,
+        "fireStateNextFireAt": 1796587200000,
+        "firePolicy": "{\"overlapPolicy\":\"skip\"}",
+        "lastPublishedDispatch": "{\"id\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"scheduleId\":\"flowsafe-schedule\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"scheduledFireAt\":1796587150154,\"actualFireAt\":1796587151154,\"outcome\":\"published\",\"triggerKind\":\"schedule-fire\",\"metadata\":{\"dispatchRef\":{\"scheduleId\":\"flowsafe-schedule\",\"dispatchId\":\"a5c20e6e-77b1-4f07-91c7-21989ca8b3bf\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"target\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"workflowTarget\":{\"type\":\"workflow\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"inputData\":{\"topic\":\"Flowsafe\"}}}}}"
+      }
+    ],
+    "mastra_scorers": [],
+    "mastra_threads": [],
+    "mastra_workflow_snapshot": [
+      {
+        "workflow_name": "flowsafe-scheduled-workflow",
+        "run_id": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+        "resourceId": null,
+        "snapshot": "{\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151180,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796587151183},\"gate\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151187,\"status\":\"suspended\",\"suspendPayload\":{\"waiting\":\"flowsafe-schedule\",\"topic\":\"Flowsafe\"},\"suspendedAt\":1796587151191}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"gate\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"gate\",\"canSuspend\":true}}],\"suspendedPaths\":{\"gate\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-scheduled-workflow\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"f3adce3e-6bcf-4733-a7dd-8662c9b9c4c1\",\"attemptToken\":\"b64fd249-1584-4823-8c6a-4b1b191a4c2d\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-scheduled-workflow\"}}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-scheduled-workflow\",\"runId\":\"1576e10b-7092-4ffd-b3af-8e58aed50758\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796587151196,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.177Z",
+        "updatedAt": "2026-12-06T19:59:11.196Z"
+      }
+    ]
+  },
+  "expectedContinuation": {
+    "route": "workflow schedule -> RunnerRuntime.resume without lifecycle scheduleDispatch; overlapPolicy skip at next due minute",
+    "resume": {
+      "runId": "1576e10b-7092-4ffd-b3af-8e58aed50758",
+      "requestedBy": "flowsafe-operator",
+      "requestedByKind": "human",
+      "step": ["gate"],
+      "expectedSuspension": {
+        "suspendedAt": 1796587151191
+      },
+      "resumeData": {
+        "approved": true
+      }
+    },
+    "status": "success",
+    "result": {
+      "published": true
+    },
+    "prepareExecutionsBeforeResume": 1,
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsBeforeResume": 0,
+    "sideEffectsAfterResume": 1,
+    "scheduleFireCount": 1,
+    "nextDueTickAt": 1796587200000,
+    "suspendedNextDueAdditionalRuns": 0,
+    "completedNextDueAdditionalRuns": 1,
+    "lifecycleScheduleDispatch": null
+  },
+  "observedContinuation": {
+    "status": "success",
+    "result": {
+      "published": true
+    },
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsOnResume": 1,
+    "overlapTick": {
+      "at": 1796587200000,
+      "due": 1,
+      "fired": 0,
+      "skipped": 1,
+      "failed": 0,
+      "deferred": 0,
+      "reconciled": 0,
+      "lost": 0,
+      "additionalRuns": 0
+    },
+    "completedTick": {
+      "at": 1796587200000,
+      "due": 1,
+      "fired": 1,
+      "skipped": 0,
+      "failed": 0,
+      "deferred": 0,
+      "reconciled": 0,
+      "lost": 0,
+      "additionalRuns": 1
+    }
+  }
+}

@@ -497,6 +497,11 @@ describe('createAgentRouter', () => {
     [{ prompt: ' ' }, 400],
     [{ prompt: 'ok', runId: 'forged' }, 400],
     [{ prompt: 'ok', requestContext: {} }, 400],
+    [
+      { prompt: 'ok', requestContext: { mastra__scopes: ['resource:forged'] } },
+      400,
+    ],
+    [{ prompt: 'ok', requestContext: { mastra__threadId: 'forged' } }, 400],
     [{ prompt: 'ok', __proto__: null, constructor: 'forged' }, 400],
     [[], 400],
   ])('rejects invalid start body %#', async (body, status) => {

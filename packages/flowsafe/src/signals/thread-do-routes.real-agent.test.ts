@@ -3,7 +3,7 @@
 import {
   Agent,
   type CreatedAgentSignal,
-  signalToXmlMarkup,
+  createSignal,
   type ToolsInput,
 } from '@mastra/core/agent';
 import {
@@ -23,9 +23,11 @@ import {
   ACTOR_CONTEXT_KEY,
   AuditLogger,
   createGuardedAgent,
+  createSignalRenderCompatProcessor,
   denyPatterns,
   type GuardedToolChoice,
   type PolicyEvaluator,
+  renderSignal173,
 } from '@proofoftech/breakwater';
 import {
   afterEach,
@@ -141,6 +143,7 @@ function actorContext() {
 
 function fakeRuntime(pubsub: ReturnType<typeof createHostPubSub> | undefined) {
   const registered: string[] = [];
+  let registryMastra: Mastra | undefined;
   const start = vi.fn(
     async (_workflowId: string, options: { runId: string }) => ({
       runId: options.runId,
@@ -149,6 +152,7 @@ function fakeRuntime(pubsub: ReturnType<typeof createHostPubSub> | undefined) {
     }),
   );
   const runtime = {
+    registryMastra: () => (registryMastra ??= new Mastra()),
     pubsub,
     registerAgent: vi.fn(),
     register: vi.fn((workflow: { id: string }) => registered.push(workflow.id)),
@@ -174,6 +178,7 @@ async function createHarness(
     toolChoice?: GuardedToolChoice;
     tools?: ToolsInput;
     cache?: 'default' | false;
+    unguarded?: boolean;
   } = {},
 ) {
   const pubsub = createHostPubSub();
@@ -191,12 +196,21 @@ async function createHarness(
     storage,
     logger: false,
     agents: {
-      writer: guardedTestAgent(
-        memory,
-        options.policies,
-        options.toolChoice,
-        options.tools,
-      ),
+      writer: options.unguarded
+        ? new Agent({
+            id: 'writer',
+            name: 'Writer',
+            instructions: 'Answer the request.',
+            model: unreachableModel(),
+            memory,
+            inputProcessors: [createSignalRenderCompatProcessor()],
+          })
+        : guardedTestAgent(
+            memory,
+            options.policies,
+            options.toolChoice,
+            options.tools,
+          ),
     },
   });
   const agent = createFlowsafeDurableAgent({
@@ -365,11 +379,13 @@ async function registerInProcessRun(
 }
 
 function canonicalMarkup(signal: CreatedAgentSignal): string {
-  const { type, tagName, attributes, contents } = signal;
+  const { tagName, attributes, contents } = signal;
   if (typeof contents !== 'string') {
     throw new Error('this test only renders string-contents signals');
   }
-  return signalToXmlMarkup({ type, tagName, attributes, contents });
+  return renderSignal173(
+    createSignal({ type: 'reactive', tagName, attributes, contents }),
+  ).content as string;
 }
 
 function recordingPolicy(): {
@@ -1314,6 +1330,7 @@ describe('thread signal routes with a real durable agent', () => {
     const stream = vi.spyOn(harness.agent, 'stream');
 
     const run = await heldRun(harness, threadId, runId, startOptions);
+    saveMessages.mockClear();
     try {
       const sent = harness.agent.sendSignal(
         { type: 'reactive', contents: `${DRAIN_MARK} leftover` },
@@ -1372,15 +1389,24 @@ describe('thread signal routes with a real durable agent', () => {
   });
 
   it.each([
-    ['owner leftover', {}, 1],
+    ['owner leftover', {}, 1, false],
     [
       'marked non-owner leftover',
       { metadata: { [FLOWSAFE_PERSISTENCE_FORBIDDEN]: true } },
       0,
+      false,
     ],
-    ['transient leftover', { transient: true }, 0],
-  ] as const)('terminally heals a completion drain for %s', async (_label, signalFields, expectedSavedMessages) => {
-    const harness = await createHarness();
+    ['transient leftover', { transient: true }, 0, false],
+    ['owner leftover on an unguarded agent', {}, 1, true],
+    [
+      'persistence-forbidden leftover on an unguarded agent',
+      { metadata: { [FLOWSAFE_PERSISTENCE_FORBIDDEN]: true } },
+      0,
+      true,
+    ],
+    ['transient leftover on an unguarded agent', { transient: true }, 0, true],
+  ] as const)('terminally heals a completion drain for %s', async (_label, signalFields, expectedSavedMessages, unguarded) => {
+    const harness = await createHarness({ unguarded });
     const threadId = crypto.randomUUID();
     const previousRunId = crypto.randomUUID();
     await seedThread(harness.memory, threadId);
@@ -1404,15 +1430,17 @@ describe('thread signal routes with a real durable agent', () => {
       },
       harness.pubsub,
     );
-    const sent = harness.agent.sendSignal(
-      { type: 'reactive', contents: 'leftover', ...signalFields },
-      {
-        runId: previousRunId,
-        threadId,
-        resourceId: RESOURCE_ID,
-        ifActive: { behavior: 'deliver' },
-      },
-    );
+    const signal = createSignal({
+      type: 'reactive',
+      contents: 'leftover',
+      ...signalFields,
+    });
+    const sent = harness.agent.sendSignal(signal, {
+      runId: previousRunId,
+      threadId,
+      resourceId: RESOURCE_ID,
+      ifActive: { behavior: 'deliver' },
+    });
     await expect(sent.accepted).resolves.toMatchObject({ action: 'deliver' });
 
     finish();
@@ -1443,6 +1471,13 @@ describe('thread signal routes with a real durable agent', () => {
       ([input]) => input.messages,
     );
     expect(savedMessages).toHaveLength(expectedSavedMessages);
+    const { messages: history } = await harness.memory.recall({
+      threadId,
+      hideSignals: false,
+    });
+    expect(history.some(({ id }) => id === signal.id)).toBe(
+      expectedSavedMessages > 0,
+    );
     if (expectedSavedMessages > 0) {
       expect(savedMessages).toEqual(
         expect.arrayContaining([
@@ -2148,6 +2183,7 @@ describe('resumed approval that suspends again', () => {
     const rawAgent = new Agent({
       id: 'writer',
       name: 'Writer',
+      inputProcessors: [createSignalRenderCompatProcessor()],
       instructions: 'Request approval before each action.',
       model,
       memory,
@@ -2259,9 +2295,9 @@ describe('resumed approval that suspends again', () => {
     } finally {
       (
         harness.agent as unknown as {
-          runRegistryInternal: { cleanup(runId: string): void };
+          runRegistry: { cleanup(runId: string): void };
         }
-      ).runRegistryInternal.cleanup(runId);
+      ).runRegistry.cleanup(runId);
       globalRunRegistry.delete(runId);
       expect(unhandled).toEqual([]);
     }

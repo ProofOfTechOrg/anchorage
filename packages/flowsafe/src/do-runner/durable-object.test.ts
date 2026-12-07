@@ -11674,9 +11674,9 @@ describe('DurableObjectRunner cooperative pause', () => {
       .spyOn(domain, 'persistWorkflowSnapshot')
       .mockImplementation(async (args) => {
         const wasAborted = h.signals[0]?.aborted;
-        await persist(args);
+        const written = await persist(args);
         if (args.runId !== runId || wasAborted || !h.signals[0]?.aborted)
-          return;
+          return written;
         const lifecycle = lifecycleFromRequestContext(
           (await h.snapshot()).requestContext,
         );
@@ -11697,6 +11697,7 @@ describe('DurableObjectRunner cooperative pause', () => {
           status === 'timed_out' ? deadline : undefined,
           status === 'timed_out' ? deadline.expectedDeadlineAt : undefined,
         );
+        return written;
       });
     try {
       await h.pauseActive(60_000);
