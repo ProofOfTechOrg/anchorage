@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { CreatedAgentSignal } from '@mastra/core/agent';
+import { sealTurnMarkup, sealUserTurnMessage } from '@mastra/core/memory';
 import type { InputProcessor } from '@mastra/core/processors';
 import { mastraDBMessageToSignal } from '@mastra/core/signals';
 
 export const SIGNAL_RENDER_COMPAT_PROCESSOR_ID = 'signal-render-compat';
+
+/** Construction-time request processor used by signal delivery guards. */
+export const SIGNAL_RENDER_COMPAT_PROCESSOR = Symbol.for(
+  '@proofoftech/breakwater/signal-render-compat/v1',
+);
 
 function escapeXml(value: string): string {
   return value
@@ -73,7 +79,7 @@ export function createSignalRenderCompatProcessor(): Required<
       for (const message of messageList.get.all.db()) {
         // Raw user text consumes its own match when it equals a signal render.
         if (message.role === 'user') {
-          for (const part of message.content.parts) {
+          for (const part of sealUserTurnMessage(message).content.parts) {
             if (part.type === 'text')
               pairs.push({ current: part.text, legacy: part.text });
           }
@@ -83,13 +89,20 @@ export function createSignalRenderCompatProcessor(): Required<
         const signal = mastraDBMessageToSignal(message);
         const current = signal.toLLMMessage().content;
         const legacy = renderSignal173(signal).content;
+        // Core seals user-role prompt text before the request hook.
         if (typeof current === 'string' && typeof legacy === 'string') {
-          pairs.push({ current, legacy });
+          pairs.push({
+            current: sealTurnMarkup(current),
+            legacy: sealTurnMarkup(legacy),
+          });
         } else if (Array.isArray(current) && Array.isArray(legacy)) {
           for (const [index, part] of current.entries()) {
             const replacement = legacy[index];
             if (part.type === 'text' && replacement?.type === 'text') {
-              pairs.push({ current: part.text, legacy: replacement.text });
+              pairs.push({
+                current: sealTurnMarkup(part.text),
+                legacy: sealTurnMarkup(replacement.text),
+              });
             }
           }
         }

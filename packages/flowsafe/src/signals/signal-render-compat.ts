@@ -3,6 +3,10 @@
 import type { Agent } from '@mastra/core/agent';
 import type { InputProcessor } from '@mastra/core/processors';
 
+const SIGNAL_RENDER_COMPAT_PROCESSOR = Symbol.for(
+  '@proofoftech/breakwater/signal-render-compat/v1',
+);
+
 export class SignalRenderCompatMissingError extends Error {
   constructor(agentId: string) {
     super(
@@ -18,7 +22,14 @@ export async function assertSignalRenderCompat(
   const executionAgent =
     (Reflect.get(agent, 'agentForExecution') as typeof agent | undefined) ??
     agent;
-  const processors = await executionAgent.__listLLMRequestProcessors?.();
+  // The symbol keeps Breakwater optional and avoids request-context-free resolution.
+  const installed = Reflect.get(
+    executionAgent,
+    SIGNAL_RENDER_COMPAT_PROCESSOR,
+  ) as InputProcessor | undefined;
+  const processors = installed
+    ? [installed]
+    : await executionAgent.__listLLMRequestProcessors?.();
   const processor = processors?.find(
     (candidate): candidate is InputProcessor =>
       'id' in candidate &&

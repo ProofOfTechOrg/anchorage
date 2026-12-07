@@ -91,6 +91,7 @@ import {
 } from './client-tool-output.js';
 import {
   createSignalRenderCompatProcessor,
+  SIGNAL_RENDER_COMPAT_PROCESSOR,
   SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
 } from './signal-render-compat.js';
 import {
@@ -2104,6 +2105,9 @@ class GuardedAgent<
       // A resume with a live run registry entry skips processInput; durable steps run processInputStep.
       processInputStep: failMemory,
     };
+    Object.defineProperty(this, SIGNAL_RENDER_COMPAT_PROCESSOR, {
+      value: this.#signalRenderCompat,
+    });
     this.disableBackgroundTasks();
     guardedAgentHandles.set(
       this,
@@ -2331,12 +2335,7 @@ class GuardedAgent<
     requestContext?: RequestContext,
     _errorProcessorOverrides?: ErrorProcessorOrWorkflow[],
   ): Promise<LLMRequestProcessorOrWorkflow[]> {
-    try {
-      return await super.__listLLMRequestProcessors(requestContext);
-    } catch {
-      // Durable preparation keeps its output processors when this secondary memory lookup fails.
-      return [];
-    }
+    return super.__listLLMRequestProcessors(requestContext);
   }
 
   #assertUnstructuredCallAllowed(): void {

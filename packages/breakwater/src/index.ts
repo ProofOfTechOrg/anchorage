@@ -35,6 +35,7 @@ export {
 export {
   createSignalRenderCompatProcessor,
   renderSignal173,
+  SIGNAL_RENDER_COMPAT_PROCESSOR,
   SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
 } from './agent/signal-render-compat.js';
 export type {
