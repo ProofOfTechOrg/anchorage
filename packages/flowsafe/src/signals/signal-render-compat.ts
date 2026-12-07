@@ -7,7 +7,7 @@ const SIGNAL_RENDER_COMPAT_PROCESSOR = Symbol.for(
   '@proofoftech/breakwater/signal-render-compat/v1',
 );
 
-type SignalRenderCompatProcessor = InputProcessor &
+export type SignalRenderCompatProcessor = InputProcessor &
   Required<Pick<InputProcessor, 'processLLMRequest'>>;
 
 export class SignalRenderCompatMissingError extends Error {

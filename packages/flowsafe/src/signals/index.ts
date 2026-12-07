@@ -48,6 +48,7 @@ export {
 export {
   assertSignalRenderCompat,
   SignalRenderCompatMissingError,
+  type SignalRenderCompatProcessor,
 } from './signal-render-compat.js';
 export { createSignalStorageDomains } from './storage.js';
 // Thread-DO signal routes (CI-M-004-001).
