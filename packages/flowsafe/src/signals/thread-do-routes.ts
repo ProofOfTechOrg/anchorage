@@ -30,8 +30,8 @@ import type {
 import {
   createMessageSignal,
   createSignal,
+  MessageList,
   resolveDeliveryAttributes,
-  signalToXmlMarkup,
 } from '@mastra/core/agent';
 import {
   type CreateNotificationInput,
@@ -43,6 +43,7 @@ import {
   summarizeNotifications,
   type UpdateNotificationInput,
 } from '@mastra/core/notifications';
+import type { ProcessLLMRequestResult } from '@mastra/core/processors';
 import { RequestContext } from '@mastra/core/request-context';
 import { FLOWSAFE_PERSISTENCE_FORBIDDEN } from '../agent-runner/durable-agent-runner.js';
 import {
@@ -96,6 +97,10 @@ import {
   reportNotificationDeliveryError,
 } from './notification-dispatch.js';
 import type { MutationEpochNotificationsStorage } from './notifications-d1.js';
+import {
+  assertSignalRenderCompat,
+  SignalRenderCompatMissingError,
+} from './signal-render-compat.js';
 
 // The schedule tick settles a threaded fire as failed when this route answers
 // one of the permanent statuses `ScheduleTickSignalAgent` documents, so a
@@ -546,17 +551,33 @@ async function inspectSignalContent(
   policy: SignalContentPolicy,
   input: Omit<SignalContentPolicyInput, 'text' | 'runId'>,
   signal: RenderableSignal,
+  agent: Agent,
   runId?: string,
 ): Promise<SignalContentInspection> {
   if (typeof signal.contents !== 'string') return 'error';
   let text: string;
   try {
-    text = signalToXmlMarkup({
-      type: signal.type,
-      tagName: signal.tagName,
-      attributes: signal.attributes,
-      contents: signal.contents,
-    });
+    // Content policies inspect an XML envelope even for a plain user message.
+    const created = createSignal({ ...createSignal(signal), type: 'reactive' });
+    const messageList = new MessageList();
+    messageList.add([created.toDBMessage()], 'memory');
+    const prompt = await messageList.get.all.aiV5.llmPrompt();
+    const processor = await assertSignalRenderCompat(agent);
+    // The compatibility hook renders from provenance without resolving a model.
+    const result = (await Reflect.apply(
+      processor.processLLMRequest!,
+      processor,
+      [{ prompt, messageList }],
+    )) as ProcessLLMRequestResult;
+    text = (result?.prompt ?? prompt)
+      .flatMap((message) =>
+        message.role === 'user'
+          ? message.content.flatMap((part) =>
+              part.type === 'text' ? [part.text] : [],
+            )
+          : [],
+      )
+      .join('\n');
   } catch {
     return 'error';
   }
@@ -711,6 +732,7 @@ export function createThreadSignalRoutes(
       if (requestedAgentId !== undefined && agent.id !== requestedAgentId) {
         return json({ error: 'agent binding does not match' }, 404);
       }
+      await assertSignalRenderCompat(agent);
       const runtimeDriven = isRuntimeDrivenAgent(agent);
       const pubsub = scope.init.pubsub;
       if (pubsub && !runtimeDriven) agent.__setPubSub(pubsub);
@@ -853,6 +875,7 @@ export function createThreadSignalRoutes(
                 principal: scope.principal,
               },
               signal,
+              agent,
               runId,
             )
         : undefined;
@@ -1038,6 +1061,12 @@ export function createThreadSignalRoutes(
         return json(
           { error: error.message, reason: error.reason },
           error.status,
+        );
+      }
+      if (error instanceof SignalRenderCompatMissingError) {
+        return json(
+          { error: error.message, reason: 'signal-render-compat-missing' },
+          503,
         );
       }
       if (error instanceof DoStatusError) {

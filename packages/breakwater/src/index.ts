@@ -32,6 +32,11 @@ export {
   isGuardedAgentHandle,
   providerOptionsCarryContent,
 } from './agent/index.js';
+export {
+  createSignalRenderCompatProcessor,
+  renderSignal173,
+  SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
+} from './agent/signal-render-compat.js';
 export type {
   GuardedObjectOutput,
   GuardedObjectStream,

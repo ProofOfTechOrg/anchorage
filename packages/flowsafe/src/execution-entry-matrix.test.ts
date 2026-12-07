@@ -9,6 +9,7 @@ import {
   createWorkflow,
   type WorkflowRunState,
 } from '@mastra/core/workflows';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -474,6 +475,7 @@ async function matrixAgent(
     agent: new Agent({
       id: 'agent',
       name: 'Matrix agent',
+      inputProcessors: [createSignalRenderCompatProcessor()],
       instructions: 'Matrix delivery fixture.',
       model: {
         specificationVersion: 'v2',

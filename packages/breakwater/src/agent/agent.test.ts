@@ -2257,6 +2257,7 @@ describe('guarded construction and processor validation', () => {
     'breakwater-client-tool-output',
     'breakwater-client-tool-outcome-recorder',
     'breakwater-memory',
+    'signal-render-compat',
     'breakwater-policy-engine',
   ])("rejects reserved application processor id '%s'", (id) => {
     expect(() =>
@@ -2871,6 +2872,7 @@ describe('guarded durable interop and brand', () => {
       [
         'breakwater-rbac',
         'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
         'application-input',
         'breakwater-input-assets',
         'breakwater-client-tool-output',
@@ -2902,6 +2904,7 @@ describe('guarded durable interop and brand', () => {
       [
         'breakwater-rbac',
         'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
         'memory-input',
         'application-input',
         'breakwater-input-assets',
@@ -2965,6 +2968,7 @@ describe('guarded durable interop and brand', () => {
     ).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'memory-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -2988,7 +2992,7 @@ describe('guarded durable interop and brand', () => {
 
     expect(
       (await raw.listInputProcessors(context)).map((processor) => processor.id),
-    ).toEqual(['breakwater-rbac', 'breakwater-memory']);
+    ).toEqual(['breakwater-rbac', 'signal-render-compat', 'breakwater-memory']);
     expect(
       (await raw.listOutputProcessors(context)).map(
         (processor) => processor.id,
@@ -2999,6 +3003,7 @@ describe('guarded durable interop and brand', () => {
     ).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
       'breakwater-policy-engine',

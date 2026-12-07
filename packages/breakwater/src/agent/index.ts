@@ -90,6 +90,10 @@ import {
   type InputAssetCheck,
 } from './client-tool-output.js';
 import {
+  createSignalRenderCompatProcessor,
+  SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
+} from './signal-render-compat.js';
+import {
   type GuardedObjectOutput,
   type GuardedObjectStream,
   type GuardedStructuredOutputOptions,
@@ -120,6 +124,7 @@ const RESERVED_PROCESSOR_IDS = new Set([
   'breakwater-rbac',
   'breakwater-memory',
   'breakwater-input-assets',
+  SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
   CLIENT_TOOL_OUTPUT_PROCESSOR_ID,
   CLIENT_TOOL_OUTCOME_RECORDER_PROCESSOR_ID,
   'breakwater-policy-engine',
@@ -1827,6 +1832,7 @@ class GuardedAgent<
   readonly #allowedModelHosts?: ReadonlySet<string>;
   readonly #memoryError: InputProcessor;
   readonly #clientToolOutcomeRecorder: InputProcessor;
+  readonly #signalRenderCompat = createSignalRenderCompatProcessor();
   readonly #memoryResolutions = new WeakMap<
     RequestContext,
     Promise<
@@ -1850,7 +1856,7 @@ class GuardedAgent<
         )) as InputProcessorOrWorkflow[];
         // Memory merges client tool outcomes into stored parts without
         // preserving their provenance.
-        return [recorder, ...processors];
+        return [recorder, this.#signalRenderCompat, ...processors];
       },
     });
   }
@@ -2285,10 +2291,12 @@ class GuardedAgent<
     const resolution = this.#resolveMemoryProcessors(requestContext);
     this.#memoryResolutions.set(requestContext, resolution);
     const result = await resolution;
-    if (!result) return [this.#rbac, this.#memoryError];
+    if (!result)
+      return [this.#rbac, this.#signalRenderCompat, this.#memoryError];
     return [
       this.#rbac,
       this.#clientToolOutcomeRecorder,
+      this.#signalRenderCompat,
       ...result.input.map((processor) =>
         guardMemoryInputProcessor(processor, `agent:${this.id}`, this.#audit),
       ),

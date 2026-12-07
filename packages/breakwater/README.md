@@ -65,6 +65,25 @@ import { createCodexConnector } from '@proofoftech/breakwater/agent-cli';
 import { denyPatterns } from '@proofoftech/breakwater/policy-engine';
 ```
 
+## Signal rendering on plain agents
+
+Guarded agents install signal render compatibility automatically. For a plain Mastra agent that receives Flowsafe signals, add the processor explicitly:
+
+```typescript
+import { Agent } from '@mastra/core/agent';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
+
+const agent = new Agent({
+  id: 'signal-agent',
+  name: 'Signal agent',
+  instructions: 'Respond to incoming signals.',
+  model: 'openai/gpt-5',
+  inputProcessors: [createSignalRenderCompatProcessor()],
+});
+```
+
+The processor preserves core 1.73’s model-visible signal rendering on core 1.86. Stored messages and streamed signal parts keep their raw contents. User signals without attributes keep their raw model input. Flowsafe refuses signal delivery with `SignalRenderCompatMissingError` when the execution agent lacks the processor.
+
 ## Guard an agent
 
 Use `createGuardedAgent()` for supported protected agent execution. The factory installs role-based access control (RBAC) before application input processors, checks input asset URLs before the policy engine, then installs policy after application output processors.

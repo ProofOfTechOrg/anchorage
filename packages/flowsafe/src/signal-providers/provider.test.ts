@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-import { describe, expect, it } from 'vitest';
+import { Agent } from '@mastra/core/agent';
+import type {
+  SignalProvider,
+  SignalProviderTarget,
+} from '@mastra/core/signals';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
+import { describe, expect, it, vi } from 'vitest';
+import { SignalRenderCompatMissingError } from '../signals/signal-render-compat.js';
+import { githubSignalProvider } from './github-provider.js';
 
 import { createWebhookSignalProvider } from './provider.js';
 
@@ -44,4 +52,47 @@ describe('createWebhookSignalProvider', () => {
       }),
     ).toThrow('stable lowercase URL/config slug');
   });
+});
+
+it.each([
+  [
+    'generic',
+    () => createWebhookSignalProvider({ id: 'generic', buildNotification }),
+  ],
+  ['github', () => githubSignalProvider()],
+] as const)('guards the connected %s provider notification path', async (_name, create) => {
+  const provider = create() as unknown as SignalProvider;
+  const sendNotificationSignal = vi.fn(async () => undefined);
+  const target = { threadId: 'thread', resourceId: 'resource' };
+  const incompatible = new Agent({
+    id: 'incompatible',
+    name: 'Incompatible',
+    instructions: 'Receive notifications.',
+    model: 'openai/gpt-5',
+  });
+  Object.defineProperty(incompatible, 'sendNotificationSignal', {
+    value: sendNotificationSignal,
+  });
+  provider.connect(incompatible);
+  const notify = Reflect.get(provider, 'notify') as (
+    notification: ReturnType<typeof buildNotification>,
+    target: SignalProviderTarget,
+  ) => Promise<void>;
+  await expect(
+    notify.call(provider, buildNotification(), target),
+  ).rejects.toThrow(SignalRenderCompatMissingError);
+  expect(sendNotificationSignal).not.toHaveBeenCalled();
+  const compatible = new Agent({
+    id: 'compatible',
+    name: 'Compatible',
+    instructions: 'Receive notifications.',
+    model: 'openai/gpt-5',
+    inputProcessors: [createSignalRenderCompatProcessor()],
+  });
+  Object.defineProperty(compatible, 'sendNotificationSignal', {
+    value: sendNotificationSignal,
+  });
+  provider.connect(compatible);
+  await notify.call(provider, buildNotification(), target);
+  expect(sendNotificationSignal).toHaveBeenCalledOnce();
 });

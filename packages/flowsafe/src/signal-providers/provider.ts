@@ -25,10 +25,14 @@
 // so nothing is mirrored and there is no drift surface to pin.
 
 import type { SendNotificationSignalInput } from '@mastra/core/notifications';
-import type { SignalSubscription } from '@mastra/core/signals';
+import type {
+  SignalProviderTarget,
+  SignalSubscription,
+} from '@mastra/core/signals';
 import { SignalProvider } from '@mastra/core/signals';
 
 import { nonnegativeSafeInteger } from '../numeric-config.js';
+import { assertSignalRenderCompat } from '../signals/signal-render-compat.js';
 
 export type { SendNotificationSignalInput } from '@mastra/core/notifications';
 export type { SignalSubscription } from '@mastra/core/signals';
@@ -173,6 +177,14 @@ class WebhookSignalProviderAdapter
   readonly extractResourceIds?: SignalProviderAdapter['extractResourceIds'];
   readonly buildNotification: SignalProviderAdapter['buildNotification'];
   readonly pollForDeliveries?: SignalProviderAdapter['pollForDeliveries'];
+
+  protected override async notify(
+    notification: SendNotificationSignalInput,
+    target: SignalProviderTarget,
+  ): Promise<void> {
+    if (this.agent) await assertSignalRenderCompat(this.agent);
+    return super.notify(notification, target);
+  }
 
   constructor(config: WebhookSignalProviderConfig) {
     super();

@@ -3,7 +3,7 @@
 import {
   Agent,
   type CreatedAgentSignal,
-  signalToXmlMarkup,
+  createSignal,
   type ToolsInput,
 } from '@mastra/core/agent';
 import {
@@ -23,9 +23,11 @@ import {
   ACTOR_CONTEXT_KEY,
   AuditLogger,
   createGuardedAgent,
+  createSignalRenderCompatProcessor,
   denyPatterns,
   type GuardedToolChoice,
   type PolicyEvaluator,
+  renderSignal173,
 } from '@proofoftech/breakwater';
 import {
   afterEach,
@@ -365,11 +367,13 @@ async function registerInProcessRun(
 }
 
 function canonicalMarkup(signal: CreatedAgentSignal): string {
-  const { type, tagName, attributes, contents } = signal;
+  const { tagName, attributes, contents } = signal;
   if (typeof contents !== 'string') {
     throw new Error('this test only renders string-contents signals');
   }
-  return signalToXmlMarkup({ type, tagName, attributes, contents });
+  return renderSignal173(
+    createSignal({ type: 'reactive', tagName, attributes, contents }),
+  ).content as string;
 }
 
 function recordingPolicy(): {
@@ -2148,6 +2152,7 @@ describe('resumed approval that suspends again', () => {
     const rawAgent = new Agent({
       id: 'writer',
       name: 'Writer',
+      inputProcessors: [createSignalRenderCompatProcessor()],
       instructions: 'Request approval before each action.',
       model,
       memory,

@@ -45,6 +45,10 @@ export {
   type SignalRouter,
   type SignalRouterOptions,
 } from './router.js';
+export {
+  assertSignalRenderCompat,
+  SignalRenderCompatMissingError,
+} from './signal-render-compat.js';
 export { createSignalStorageDomains } from './storage.js';
 // Thread-DO signal routes (CI-M-004-001).
 export {
