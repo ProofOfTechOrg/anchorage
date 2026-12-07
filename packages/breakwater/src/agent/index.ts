@@ -36,6 +36,7 @@ import type {
   Processor,
 } from '@mastra/core/processors';
 import {
+  isReservedRequestContextKey as isReservedMastraContextKey,
   MASTRA_INHERITED_MEMORY_KEY,
   RequestContext,
 } from '@mastra/core/request-context';
@@ -89,6 +90,11 @@ import {
   type InputAssetCheck,
 } from './client-tool-output.js';
 import {
+  createSignalRenderCompatProcessor,
+  SIGNAL_RENDER_COMPAT_PROCESSOR,
+  SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
+} from './signal-render-compat.js';
+import {
   type GuardedObjectOutput,
   type GuardedObjectStream,
   type GuardedStructuredOutputOptions,
@@ -119,6 +125,7 @@ const RESERVED_PROCESSOR_IDS = new Set([
   'breakwater-rbac',
   'breakwater-memory',
   'breakwater-input-assets',
+  SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
   CLIENT_TOOL_OUTPUT_PROCESSOR_ID,
   CLIENT_TOOL_OUTCOME_RECORDER_PROCESSOR_ID,
   'breakwater-policy-engine',
@@ -174,6 +181,8 @@ const UNSAFE_CONSTRUCTION_KEYS = new Set([
   'signals',
   'editor',
   'rawConfig',
+  'knowledge',
+  'scopes',
 ]);
 
 // The hooks of core's Processor the guarded surfaces reason about. The
@@ -423,6 +432,8 @@ export type GuardedAgentConfig<
   | 'signals'
   | 'editor'
   | 'rawConfig'
+  | 'knowledge'
+  | 'scopes'
 > & {
   /** Exact actor roles authorized for direct and durable execution. */
   allowedRoles: readonly Role[];
@@ -1575,6 +1586,11 @@ function guardedCallOptions(
       'GuardedAgent: requestContext is required and must be a RequestContext',
     );
   }
+  for (const key of candidate.requestContext.keys()) {
+    if (isReservedMastraContextKey(key)) {
+      throw new TypeError('GuardedAgent: reserved Mastra request context key');
+    }
+  }
   if (candidate.runId !== undefined && typeof candidate.runId !== 'string') {
     throw new TypeError('GuardedAgent: runId must be a string');
   }
@@ -1816,7 +1832,9 @@ class GuardedAgent<
   readonly #allowedProviders?: ReadonlySet<string>;
   readonly #allowedModelHosts?: ReadonlySet<string>;
   readonly #memoryError: InputProcessor;
+  readonly #failedMemoryResolutions = new WeakSet<RequestContext>();
   readonly #clientToolOutcomeRecorder: InputProcessor;
+  readonly #signalRenderCompat = createSignalRenderCompatProcessor();
   readonly #memoryResolutions = new WeakMap<
     RequestContext,
     Promise<
@@ -1840,7 +1858,7 @@ class GuardedAgent<
         )) as InputProcessorOrWorkflow[];
         // Memory merges client tool outcomes into stored parts without
         // preserving their provenance.
-        return [recorder, ...processors];
+        return [recorder, this.#signalRenderCompat, ...processors];
       },
     });
   }
@@ -1980,6 +1998,8 @@ class GuardedAgent<
     const inputAssets = inputAssetProcessor(assetCheck);
     super({
       ...agentConfig,
+      // Mastra-level defaults must not enable snapshotting and recovery here.
+      durable: false,
       // Core's default error processors rewrite model requests and retry with
       // a fixed continuation signal after Breakwater's input chain, which the
       // guarded agent keeps closed.
@@ -2086,6 +2106,9 @@ class GuardedAgent<
       // A resume with a live run registry entry skips processInput; durable steps run processInputStep.
       processInputStep: failMemory,
     };
+    Object.defineProperty(this, SIGNAL_RENDER_COMPAT_PROCESSOR, {
+      value: this.#signalRenderCompat,
+    });
     this.disableBackgroundTasks();
     guardedAgentHandles.set(
       this,
@@ -2273,10 +2296,15 @@ class GuardedAgent<
     const resolution = this.#resolveMemoryProcessors(requestContext);
     this.#memoryResolutions.set(requestContext, resolution);
     const result = await resolution;
-    if (!result) return [this.#rbac, this.#memoryError];
+    if (!result) {
+      this.#failedMemoryResolutions.add(requestContext);
+      return [this.#rbac, this.#signalRenderCompat, this.#memoryError];
+    }
+    this.#failedMemoryResolutions.delete(requestContext);
     return [
       this.#rbac,
       this.#clientToolOutcomeRecorder,
+      this.#signalRenderCompat,
       ...result.input.map((processor) =>
         guardMemoryInputProcessor(processor, `agent:${this.id}`, this.#audit),
       ),
@@ -2311,12 +2339,14 @@ class GuardedAgent<
     requestContext?: RequestContext,
     _errorProcessorOverrides?: ErrorProcessorOrWorkflow[],
   ): Promise<LLMRequestProcessorOrWorkflow[]> {
-    try {
-      return await super.__listLLMRequestProcessors(requestContext);
-    } catch {
-      // Durable preparation keeps its output processors when this secondary memory lookup fails.
-      return [];
+    if (
+      requestContext &&
+      this.#failedMemoryResolutions.delete(requestContext)
+    ) {
+      // The input lane's audited memory tripwire must run before another lookup can reject preparation.
+      return [this.#clientToolOutcomeRecorder, this.#signalRenderCompat];
     }
+    return super.__listLLMRequestProcessors(requestContext);
   }
 
   #assertUnstructuredCallAllowed(): void {

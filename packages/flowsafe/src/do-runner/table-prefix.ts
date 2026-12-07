@@ -3,7 +3,8 @@
 const TABLE_PREFIX_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*)?$/;
 const MASTRA_IDENTIFIER_MAX_LENGTH = 63;
 const LONGEST_PREFIXED_MASTRA_TABLE = 'mastra_workflow_snapshot';
-// The prefix plus Mastra's longest relevant table name must fit its identifier limit.
+// Flowsafe keeps the published snapshot-based prefix limit. D1 1.5.3 validates
+// table names without a length ceiling, so the longer ownership table also fits.
 const MAX_TABLE_PREFIX_LENGTH =
   MASTRA_IDENTIFIER_MAX_LENGTH - LONGEST_PREFIXED_MASTRA_TABLE.length;
 

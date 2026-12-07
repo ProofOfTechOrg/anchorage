@@ -1,0 +1,723 @@
+{
+  "formatVersion": 2,
+  "writer": {
+    "core": "1.73.0",
+    "d1": "1.4.0",
+    "flowsafe": "0.38.0",
+    "breakwater": "0.20.0"
+  },
+  "storageBackend": "sqliteUnitDatabase",
+  "address": {
+    "workflowId": "durable-agentic-loop",
+    "agentId": "flowsafe-writer",
+    "threadId": "flowsafe-schedule-thread",
+    "resourceId": "flowsafe-schedule-resource",
+    "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+    "scheduleId": "flowsafe-agent-schedule",
+    "dispatchId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+  },
+  "principal": {
+    "kind": "system",
+    "id": "flowsafe-schedule-tick",
+    "purpose": "schedule-fire"
+  },
+  "reconstruction": {
+    "module": "../../../../scripts/core-fixture-reconstruction.mjs",
+    "factory": "approvalAgentHost",
+    "toolId": "flowsafe-publish",
+    "toolCallId": "flowsafe-call-1",
+    "toolInput": {
+      "topic": "Flowsafe"
+    },
+    "maxSteps": 1
+  },
+  "summary": {
+    "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+    "status": "suspended",
+    "rootWorkflowId": "durable-agentic-loop",
+    "rootRunId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+    "depth": 0,
+    "createdAt": "2026-12-06T19:59:11.376Z",
+    "updatedAt": "2026-12-06T19:59:11.408Z",
+    "requestedBy": "flowsafe-schedule-tick",
+    "requestedByKind": "system",
+    "suspended": [["durable-agentic-execution"]],
+    "suspendPayload": {
+      "durable-agentic-execution": {
+        "type": "approval",
+        "toolCallId": "flowsafe-call-1",
+        "toolName": "flowsafe-publish",
+        "args": {
+          "topic": "Flowsafe"
+        },
+        "__workflow_meta": {
+          "foreachIndex": 0,
+          "foreachOutput": [
+            {
+              "payload": {
+                "toolCallId": "flowsafe-call-1",
+                "toolName": "flowsafe-publish",
+                "args": {
+                  "topic": "Flowsafe"
+                },
+                "activeTools": null
+              },
+              "startedAt": 1796587151396,
+              "status": "suspended",
+              "suspendPayload": {
+                "type": "approval",
+                "toolCallId": "flowsafe-call-1",
+                "toolName": "flowsafe-publish",
+                "args": {
+                  "topic": "Flowsafe"
+                }
+              },
+              "suspendedAt": 1796587151399
+            }
+          ],
+          "resumeLabels": {
+            "flowsafe-call-1": {
+              "stepId": "durable-tool-call",
+              "foreachIndex": 0
+            }
+          },
+          "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+          "path": ["durable-tool-call"]
+        }
+      }
+    },
+    "suspendedAt": {
+      "durable-agentic-execution": 1796587151405
+    }
+  },
+  "schema": [
+    {
+      "type": "table",
+      "name": "flowsafe_approvals",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE TABLE flowsafe_approvals (\n    id TEXT PRIMARY KEY,\n    workflow_id TEXT NOT NULL,\n    run_id TEXT NOT NULL,\n    step_key TEXT NOT NULL DEFAULT '',\n    step_path TEXT,\n    suspended_at INTEGER,\n    resumed_at INTEGER,\n    resume_count INTEGER,\n    run_scoped INTEGER,\n    resume_target TEXT,\n    title TEXT NOT NULL,\n    summary TEXT,\n    payload TEXT,\n    connectors TEXT NOT NULL DEFAULT '[]',\n    grant_scope TEXT,\n    tool_call_id TEXT,\n    priority TEXT NOT NULL,\n    status TEXT NOT NULL,\n    requested_by TEXT,\n    requested_by_kind TEXT,\n    on_behalf_of TEXT,\n    claimed_by TEXT,\n    decided_by TEXT,\n    decision TEXT,\n    superseded INTEGER,\n    comment TEXT,\n    answers_schema TEXT,\n    answers TEXT,\n    delegated_to TEXT,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    claimed_at TEXT,\n    decided_at TEXT,\n    escalated_at TEXT,\n    notification_escalation_count INTEGER,\n    sla_deadline_at TEXT\n  )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_execution_fence",
+      "tbl_name": "flowsafe_execution_fence",
+      "sql": "CREATE TABLE flowsafe_execution_fence (\n    id TEXT PRIMARY KEY CHECK (id = 'deployment'),\n    state TEXT NOT NULL CHECK (state IN ('open', 'draining', 'migration-locked', 'proof-only')),\n    proof_key TEXT,\n    proof_run_id TEXT,\n    updated_at INTEGER NOT NULL\n  , last_transition_request TEXT, transition_revision INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(transition_revision) = 'integer'\n      AND transition_revision BETWEEN 0 AND 9007199254740991), mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(mutation_epoch) = 'integer'\n      AND mutation_epoch BETWEEN 0 AND 9007199254740991), require_mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(require_mutation_epoch) = 'integer'\n      AND require_mutation_epoch IN (0, 1)), proof_table_prefix TEXT, proof_workflow_id TEXT, proof_start_token TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_resource_owners",
+      "tbl_name": "flowsafe_resource_owners",
+      "sql": "CREATE TABLE flowsafe_resource_owners (\n    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('run', 'thread', 'resource', 'schedule')),\n    resource_id TEXT NOT NULL,\n    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('human', 'service', 'agent', 'system')),\n    owner_id TEXT NOT NULL,\n    reservation_token TEXT,\n    PRIMARY KEY (resource_kind, resource_id)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_background_tasks",
+      "tbl_name": "mastra_background_tasks",
+      "sql": "CREATE TABLE mastra_background_tasks (id TEXT NOT NULL PRIMARY KEY, tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT, resource_id TEXT, status TEXT NOT NULL, args TEXT NOT NULL, result TEXT, error TEXT, suspend_payload TEXT, retry_count INTEGER NOT NULL, max_retries INTEGER NOT NULL, timeout_ms INTEGER NOT NULL, createdAt TIMESTAMP NOT NULL, startedAt TIMESTAMP, suspendedAt TIMESTAMP, completedAt TIMESTAMP, ownerId TEXT, leaseExpiresAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_messages",
+      "tbl_name": "mastra_messages",
+      "sql": "CREATE TABLE mastra_messages (id TEXT NOT NULL PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, createdAt TIMESTAMP NOT NULL, resourceId TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_resources",
+      "tbl_name": "mastra_resources",
+      "sql": "CREATE TABLE mastra_resources (id TEXT NOT NULL PRIMARY KEY, workingMemory TEXT, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_schedule_triggers",
+      "tbl_name": "mastra_schedule_triggers",
+      "sql": "CREATE TABLE mastra_schedule_triggers (\n                   id TEXT PRIMARY KEY,\n                   scheduleId TEXT NOT NULL,\n                   runId TEXT,\n                   scheduledFireAt INTEGER NOT NULL,\n                   actualFireAt INTEGER NOT NULL,\n                   outcome TEXT NOT NULL,\n                   error TEXT,\n                   triggerKind TEXT,\n                   parentTriggerId TEXT,\n                   metadata TEXT\n                 )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_schedules",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE TABLE mastra_schedules (\n               id TEXT PRIMARY KEY,\n               target TEXT NOT NULL,\n               cron TEXT NOT NULL,\n               timezone TEXT,\n               status TEXT NOT NULL,\n               nextFireAt INTEGER NOT NULL,\n               lastFireAt INTEGER,\n               lastRunId TEXT,\n               createdAt INTEGER NOT NULL,\n               updatedAt INTEGER NOT NULL,\n               metadata TEXT,\n               ownerType TEXT,\n               ownerId TEXT,\n               creatorRole TEXT CHECK (creatorRole IN ('admin', 'builder', 'operator', 'reviewer', 'viewer')),\n               deletionRequestedAt INTEGER,\n               at INTEGER,\n               completedAt INTEGER,\n               admissionRefusals INTEGER NOT NULL DEFAULT 0,\n               heldFireAt INTEGER,\n               nominalFireAt INTEGER,\n               fireStateNextFireAt INTEGER,\n               firePolicy TEXT,\n               lastPublishedDispatch TEXT\n             )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_scorers",
+      "tbl_name": "mastra_scorers",
+      "sql": "CREATE TABLE mastra_scorers (id TEXT NOT NULL PRIMARY KEY, scorerId TEXT, traceId TEXT, spanId TEXT, runId TEXT, scorer TEXT, preprocessStepResult TEXT, extractStepResult TEXT, analyzeStepResult TEXT, score FLOAT, reason TEXT, metadata TEXT, preprocessPrompt TEXT, extractPrompt TEXT, generateScorePrompt TEXT, generateReasonPrompt TEXT, analyzePrompt TEXT, reasonPrompt TEXT, input TEXT, output TEXT, additionalContext TEXT, requestContext TEXT, entityType TEXT, entity TEXT, entityId TEXT, source TEXT, resourceId TEXT, threadId TEXT, organizationId TEXT, projectId TEXT, batchId TEXT, datasetId TEXT, datasetItemId TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_threads",
+      "tbl_name": "mastra_threads",
+      "sql": "CREATE TABLE mastra_threads (id TEXT NOT NULL PRIMARY KEY, resourceId TEXT NOT NULL, title TEXT NOT NULL, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_workflow_snapshot",
+      "tbl_name": "mastra_workflow_snapshot",
+      "sql": "CREATE TABLE mastra_workflow_snapshot (workflow_name TEXT, run_id TEXT, resourceId TEXT, snapshot TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP, UNIQUE (workflow_name, run_id))"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_fingerprint_v2",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_fingerprint_v2\n  ON flowsafe_approvals (\n    workflow_id, run_id, step_key, suspended_at,\n    COALESCE(resume_count, 'none')\n  )\n  WHERE step_path IS NOT NULL AND suspended_at IS NOT NULL"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_open_step_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_open_step_v3\n    ON flowsafe_approvals (workflow_id, run_id, step_key)\n    WHERE status IN ('pending', 'claimed', 'escalated')"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_run_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_run_v3\n    ON flowsafe_approvals (workflow_id, run_id)"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_status",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_status ON flowsafe_approvals (status)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedule_triggers_schedule",
+      "tbl_name": "mastra_schedule_triggers",
+      "sql": "CREATE INDEX idx_mastra_schedule_triggers_schedule\n                 ON mastra_schedule_triggers (scheduleId, actualFireAt)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedules_due",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE INDEX idx_mastra_schedules_due\n                 ON mastra_schedules (status, nextFireAt)"
+    },
+    {
+      "type": "index",
+      "name": "idx_mastra_schedules_held",
+      "tbl_name": "mastra_schedules",
+      "sql": "CREATE INDEX idx_mastra_schedules_held\n                 ON mastra_schedules (status, heldFireAt)"
+    }
+  ],
+  "tables": {
+    "flowsafe_approvals": [
+      {
+        "id": "2be07b5a-e95e-495a-b64a-09cb2499b603",
+        "workflow_id": "durable-agentic-loop",
+        "run_id": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "step_key": "durable-agentic-execution",
+        "step_path": "[\"durable-agentic-execution\"]",
+        "suspended_at": 1796587151405,
+        "resumed_at": null,
+        "resume_count": null,
+        "run_scoped": null,
+        "resume_target": "{\"kind\":\"agent-thread\",\"agentId\":\"flowsafe-writer\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"principal\":{\"kind\":\"system\",\"id\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}}",
+        "title": "Approve 'durable-agentic-loop' run",
+        "summary": null,
+        "payload": "{\"durable-agentic-execution\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"__workflow_meta\":{\"foreachIndex\":0,\"foreachOutput\":[{\"payload\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null},\"startedAt\":1796587151396,\"status\":\"suspended\",\"suspendPayload\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"}},\"suspendedAt\":1796587151399}],\"resumeLabels\":{\"flowsafe-call-1\":{\"stepId\":\"durable-tool-call\",\"foreachIndex\":0}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"path\":[\"durable-tool-call\"]}}}",
+        "connectors": "[\"flowsafe-publish\"]",
+        "grant_scope": "tool-call",
+        "tool_call_id": "flowsafe-call-1",
+        "priority": "normal",
+        "status": "pending",
+        "requested_by": "flowsafe-schedule-tick",
+        "requested_by_kind": "system",
+        "on_behalf_of": null,
+        "claimed_by": null,
+        "decided_by": null,
+        "decision": null,
+        "superseded": null,
+        "comment": null,
+        "answers_schema": null,
+        "answers": null,
+        "delegated_to": null,
+        "created_at": "2026-12-06T19:59:11.414Z",
+        "updated_at": "2026-12-06T19:59:11.414Z",
+        "claimed_at": null,
+        "decided_at": null,
+        "escalated_at": null,
+        "notification_escalation_count": null,
+        "sla_deadline_at": null
+      }
+    ],
+    "flowsafe_execution_fence": [
+      {
+        "id": "deployment",
+        "state": "open",
+        "proof_key": null,
+        "proof_run_id": null,
+        "updated_at": 1796587151316,
+        "last_transition_request": null,
+        "transition_revision": 0,
+        "mutation_epoch": 0,
+        "require_mutation_epoch": 0,
+        "proof_table_prefix": null,
+        "proof_workflow_id": null,
+        "proof_start_token": null
+      }
+    ],
+    "flowsafe_resource_owners": [
+      {
+        "resource_kind": "schedule",
+        "resource_id": "flowsafe-agent-schedule",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      },
+      {
+        "resource_kind": "thread",
+        "resource_id": "flowsafe-schedule-thread",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      },
+      {
+        "resource_kind": "resource",
+        "resource_id": "flowsafe-schedule-resource",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      },
+      {
+        "resource_kind": "run",
+        "resource_id": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      }
+    ],
+    "mastra_background_tasks": [],
+    "mastra_messages": [
+      {
+        "id": "bcf63b45-622d-407f-bcc2-8268254f6e4d",
+        "thread_id": "flowsafe-schedule-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}",
+        "role": "signal",
+        "type": "schedule",
+        "createdAt": "2026-12-06T19:59:11.359Z",
+        "resourceId": "flowsafe-schedule-resource"
+      },
+      {
+        "id": "3be7cdb1-ff3f-4194-811a-2102d6a0340b",
+        "thread_id": "flowsafe-schedule-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"tool-invocation\",\"toolInvocation\":{\"state\":\"call\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"}},\"createdAt\":1796587151394}],\"metadata\":{\"modelId\":\"flowsafe-tool-approval\",\"provider\":\"flowsafe-fixture\",\"pendingToolApprovals\":{\"flowsafe-call-1\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"type\":\"approval\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"resumeSchema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"approved\\\":{\\\"type\\\":\\\"boolean\\\"},\\\"reason\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"approved\\\"]}\"}}}}",
+        "role": "assistant",
+        "type": "v2",
+        "createdAt": "2026-12-06T19:59:11.394Z",
+        "resourceId": "flowsafe-schedule-resource"
+      }
+    ],
+    "mastra_resources": [],
+    "mastra_schedule_triggers": [
+      {
+        "id": "bcf63b45-622d-407f-bcc2-8268254f6e4d",
+        "scheduleId": "flowsafe-agent-schedule",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "scheduledFireAt": 1796587150323,
+        "actualFireAt": 1796587151323,
+        "outcome": "succeeded",
+        "error": null,
+        "triggerKind": "schedule-fire",
+        "parentTriggerId": null,
+        "metadata": "{\"action\":\"wake\",\"signalId\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"scheduleOrigin\":{\"id\":\"flowsafe-agent-schedule\",\"owner\":{\"id\":\"flowsafe-operator\",\"kind\":\"human\"},\"creatorRole\":\"operator\",\"metadata\":{},\"scheduledFireAt\":1796587150323,\"timing\":\"cron\"}}"
+      }
+    ],
+    "mastra_schedules": [
+      {
+        "id": "flowsafe-agent-schedule",
+        "target": "{\"type\":\"agent\",\"agentId\":\"flowsafe-writer\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"prompt\":\"Publish the Flowsafe topic.\"}",
+        "cron": "* * * * *",
+        "timezone": null,
+        "status": "active",
+        "nextFireAt": 1796587200000,
+        "lastFireAt": 1796587151323,
+        "lastRunId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "createdAt": 1796587151323,
+        "updatedAt": 1796587151338,
+        "metadata": "{}",
+        "ownerType": null,
+        "ownerId": null,
+        "creatorRole": "operator",
+        "deletionRequestedAt": null,
+        "at": null,
+        "completedAt": null,
+        "admissionRefusals": 0,
+        "heldFireAt": null,
+        "nominalFireAt": 1796587200000,
+        "fireStateNextFireAt": 1796587200000,
+        "firePolicy": "{\"overlapPolicy\":\"skip\"}",
+        "lastPublishedDispatch": null
+      }
+    ],
+    "mastra_scorers": [],
+    "mastra_threads": [
+      {
+        "id": "flowsafe-schedule-thread",
+        "resourceId": "flowsafe-schedule-resource",
+        "title": "",
+        "metadata": null,
+        "createdAt": "2026-12-06T19:59:11.360Z",
+        "updatedAt": "2026-12-06T19:59:11.398Z"
+      }
+    ],
+    "mastra_workflow_snapshot": [
+      {
+        "workflow_name": "durable-agentic-loop",
+        "run_id": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "resourceId": null,
+        "snapshot": "{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"agentName\":\"Flowsafe writer\",\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[],\"userContextMessagesPersisted\":[]},\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"__workflowKind\":\"durable-agent\"},\"init-iteration-state\":{\"payload\":{\"agentName\":\"Flowsafe writer\",\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\"},\"startedAt\":1796587151380,\"status\":\"success\",\"output\":{\"agentName\":\"Flowsafe writer\",\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[],\"userContextMessagesPersisted\":[]},\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"iterationCount\":0,\"accumulatedSteps\":[],\"accumulatedUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0}},\"endedAt\":1796587151381},\"durable-agentic-execution\":{\"payload\":{\"agentName\":\"Flowsafe writer\",\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[],\"userContextMessagesPersisted\":[]},\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"iterationCount\":0,\"accumulatedSteps\":[],\"accumulatedUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0}},\"startedAt\":1796587151381,\"status\":\"suspended\",\"metadata\":{\"iterationCount\":1},\"suspendPayload\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"__workflow_meta\":{\"foreachIndex\":0,\"foreachOutput\":[{\"payload\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null},\"startedAt\":1796587151396,\"status\":\"suspended\",\"suspendPayload\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"}},\"suspendedAt\":1796587151399}],\"resumeLabels\":{\"flowsafe-call-1\":{\"stepId\":\"durable-tool-call\",\"foreachIndex\":0}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"path\":[\"durable-tool-call\"]}},\"suspendedAt\":1796587151405}},\"activePaths\":[1],\"stepExecutionPath\":[\"init-iteration-state\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"mapping\",\"id\":\"init-iteration-state\",\"mapConfig\":\"async ({ inputData }) => {\\n\\t\\t\\treturn {\\n\\t\\t\\t\\t...inputData,\\n\\t\\t\\t\\titerationCount: 0,\\n\\t\\t\\t\\taccumulatedSteps: [],\\n\\t\\t\\t\\taccumulatedUsage: {\\n\\t\\t\\t\\t\\tinputTokens: 0,\\n\\t\\t\\t\\t\\toutputTokens: 0,\\n\\t\\t\\t\\t\\ttotalTokens: 0\\n\\t\\t\\t\\t},\\n\\t\\t\\t\\tlastStepResult: void 0\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"loop\",\"step\":{\"type\":\"workflow\",\"id\":\"durable-agentic-execution\",\"workflowId\":\"durable-agentic-execution\",\"serializedStepFlow\":[{\"type\":\"mapping\",\"id\":\"map-to-llm-input\",\"mapConfig\":\"async ({ inputData }) => {\\n\\t\\t\\tconst state = inputData;\\n\\t\\t\\treturn {\\n\\t\\t\\t\\trunId: state.runId,\\n\\t\\t\\t\\tagentId: state.agentId,\\n\\t\\t\\t\\tagentName: state.agentName,\\n\\t\\t\\t\\tmessageListState: state.messageListState,\\n\\t\\t\\t\\ttoolsMetadata: state.toolsMetadata,\\n\\t\\t\\t\\tmodelConfig: state.modelConfig,\\n\\t\\t\\t\\tmodelList: state.modelList,\\n\\t\\t\\t\\toptions: state.options,\\n\\t\\t\\t\\tstate: state.state,\\n\\t\\t\\t\\tmessageId: state.messageId,\\n\\t\\t\\t\\trequestContextEntries: state.requestContextEntries,\\n\\t\\t\\t\\tstepIndex: state.iterationCount,\\n\\t\\t\\t\\taccumulatedSteps: state.accumulatedSteps,\\n\\t\\t\\t\\tagentSpanData: state.agentSpanData,\\n\\t\\t\\t\\tmodelSpanData: state.modelSpanData\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-llm-execution\",\"canSuspend\":false}},{\"type\":\"mapping\",\"id\":\"extract-tool-calls\",\"mapConfig\":\"async ({ inputData }) => {\\n\\t\\t\\tconst llmOutput = inputData;\\n\\t\\t\\treturn (llmOutput.toolCalls ?? []).map((toolCall) => ({\\n\\t\\t\\t\\t...toolCall,\\n\\t\\t\\t\\tstepSpanData: llmOutput.stepSpanData\\n\\t\\t\\t}));\\n\\t\\t}\"},{\"type\":\"foreach\",\"step\":{\"type\":\"step\",\"step\":{\"id\":\"durable-tool-call\",\"canSuspend\":false}},\"opts\":{\"fn\":\"({ inputData, getInitData }) => {\\n\\t\\t\\tconst state = getInitData();\\n\\t\\t\\treturn resolveDurableToolCallConcurrency({\\n\\t\\t\\t\\toptions: state?.options,\\n\\t\\t\\t\\ttoolsMetadata: state?.toolsMetadata,\\n\\t\\t\\t\\ttoolCalls: inputData\\n\\t\\t\\t});\\n\\t\\t}\"}},{\"type\":\"mapping\",\"id\":\"collect-tool-results\",\"mapConfig\":\"async ({ inputData, getStepResult, getInitData }) => {\\n\\t\\t\\tconst toolResults = inputData;\\n\\t\\t\\tconst llmOutput = getStepResult(llmExecutionStep.id);\\n\\t\\t\\tconst initData = getInitData();\\n\\t\\t\\treturn {\\n\\t\\t\\t\\tllmOutput,\\n\\t\\t\\t\\ttoolResults,\\n\\t\\t\\t\\trunId: initData.runId,\\n\\t\\t\\t\\tagentId: initData.agentId,\\n\\t\\t\\t\\tmessageId: initData.messageId,\\n\\t\\t\\t\\tstate: llmOutput?.state ?? initData.state\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-llm-mapping\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-agentic-execution-bg-task-check\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-agentic-execution-signal-drain\",\"canSuspend\":false}},{\"type\":\"mapping\",\"id\":\"update-iteration-state\",\"mapConfig\":\"async ({ inputData, getInitData }) => {\\n\\t\\t\\tconst executionOutput = inputData;\\n\\t\\t\\tconst initData = getInitData();\\n\\t\\t\\treturn {\\n\\t\\t\\t\\t...createBaseIterationStateUpdate({\\n\\t\\t\\t\\t\\tcurrentState: initData,\\n\\t\\t\\t\\t\\texecutionOutput\\n\\t\\t\\t\\t}),\\n\\t\\t\\t\\tmodelList: initData.modelList\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-is-task-complete\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-goal\",\"canSuspend\":false}}]},\"serializedCondition\":{\"id\":\"durable-agentic-execution-condition\",\"fn\":\"async (params) => {\\n\\t\\t\\tconst state = params.inputData;\\n\\t\\t\\tconst initData = params.getInitData();\\n\\t\\t\\tconst rt = this.resolveRuntime(params);\\n\\t\\t\\tif (rt.abortSignal?.aborted) {\\n\\t\\t\\t\\tconst abortReason = getAbortReason(rt.abortSignal);\\n\\t\\t\\t\\tconst isTotalTimeout = isMastraTimeoutError(abortReason) && abortReason.timeoutType === \\\"total\\\";\\n\\t\\t\\t\\tif (isTotalTimeout && state.lastStepResult?.reason !== \\\"error\\\") return true;\\n\\t\\t\\t\\tif (state.lastStepResult) {\\n\\t\\t\\t\\t\\tstate.lastStepResult.reason = isTotalTimeout ? \\\"error\\\" : \\\"abort\\\";\\n\\t\\t\\t\\t\\tstate.lastStepResult.isContinued = false;\\n\\t\\t\\t\\t}\\n\\t\\t\\t\\treturn false;\\n\\t\\t\\t}\\n\\t\\t\\tlet drainForcedContinue = false;\\n\\t\\t\\tif (rt.pubsub && rt.drainPendingSignals) try {\\n\\t\\t\\t\\tlet drainList;\\n\\t\\t\\t\\tconst list = () => drainList ??= createRunMessageList({ mastra: rt.mastra }).deserialize(state.messageListState);\\n\\t\\t\\t\\tconst drainOutcome = await drainSignalsToTranscript({\\n\\t\\t\\t\\t\\tdrainPendingSignals: rt.drainPendingSignals,\\n\\t\\t\\t\\t\\trotateResponseMessageId: () => list().rotateResponseMessageId(),\\n\\t\\t\\t\\t\\taddSignal: (signal) => list().addSignal(signal),\\n\\t\\t\\t\\t\\temitChunk: (chunk) => this.emitChunk(rt, chunk),\\n\\t\\t\\t\\t\\terrorPolicy: \\\"best-effort\\\",\\n\\t\\t\\t\\t\\tlogger: rt.logger\\n\\t\\t\\t\\t});\\n\\t\\t\\t\\tif (drainOutcome.drained && drainList) {\\n\\t\\t\\t\\t\\tstate.messageId = drainOutcome.nextMessageId;\\n\\t\\t\\t\\t\\tstate.messageListState = drainList.serialize();\\n\\t\\t\\t\\t\\tif (state.lastStepResult) state.lastStepResult.isContinued = true;\\n\\t\\t\\t\\t\\tdrainForcedContinue = true;\\n\\t\\t\\t\\t}\\n\\t\\t\\t} catch {}\\n\\t\\t\\tconst runMaxSteps = rt.maxSteps;\\n\\t\\t\\tlet callbackListInstance;\\n\\t\\t\\tconst callbackList = () => {\\n\\t\\t\\t\\tif (!callbackListInstance) {\\n\\t\\t\\t\\t\\tcallbackListInstance = createRunMessageList({ mastra: rt.mastra });\\n\\t\\t\\t\\t\\ttry {\\n\\t\\t\\t\\t\\t\\tcallbackListInstance.deserialize(state.messageListState);\\n\\t\\t\\t\\t\\t} catch {}\\n\\t\\t\\t\\t}\\n\\t\\t\\t\\treturn callbackListInstance;\\n\\t\\t\\t};\\n\\t\\t\\tconst decision = await decideContinuation({\\n\\t\\t\\t\\tpolicy: { mode: \\\"durable\\\" },\\n\\t\\t\\t\\tpendingFeedbackStop: state.pendingFeedbackStop ?? false,\\n\\t\\t\\t\\tllmWantsToContinue: state.lastStepResult?.isContinued === true || drainForcedContinue,\\n\\t\\t\\t\\tunderMaxSteps: state.iterationCount < runMaxSteps,\\n\\t\\t\\t\\tsteps: state.accumulatedSteps,\\n\\t\\t\\t\\tstopWhen: rt.stopWhen,\\n\\t\\t\\t\\tconsumeDelegationBail: () => {\\n\\t\\t\\t\\t\\tif (state.delegationBailed) {\\n\\t\\t\\t\\t\\t\\tstate.delegationBailed = false;\\n\\t\\t\\t\\t\\t\\treturn true;\\n\\t\\t\\t\\t\\t}\\n\\t\\t\\t\\t\\treturn false;\\n\\t\\t\\t\\t},\\n\\t\\t\\t\\tbackgroundTaskPending: state.backgroundTaskPending,\\n\\t\\t\\t\\tonIterationComplete: rt.onIterationComplete,\\n\\t\\t\\t\\tbuildIterationContext: (isFinal) => {\\n\\t\\t\\t\\t\\tconst lastStep = state.accumulatedSteps[state.accumulatedSteps.length - 1];\\n\\t\\t\\t\\t\\treturn {\\n\\t\\t\\t\\t\\t\\titeration: state.accumulatedSteps.length,\\n\\t\\t\\t\\t\\t\\tmaxIterations: runMaxSteps,\\n\\t\\t\\t\\t\\t\\ttext: lastStep?.text ?? \\\"\\\",\\n\\t\\t\\t\\t\\t\\ttoolCalls: (lastStep?.toolCalls ?? []).map((tc) => ({\\n\\t\\t\\t\\t\\t\\t\\tid: tc.toolCallId || tc.id || \\\"\\\",\\n\\t\\t\\t\\t\\t\\t\\tname: tc.toolName || tc.name || \\\"\\\",\\n\\t\\t\\t\\t\\t\\t\\targs: tc.args || {}\\n\\t\\t\\t\\t\\t\\t})),\\n\\t\\t\\t\\t\\t\\ttoolResults: (lastStep?.toolResults ?? []).map((tr) => ({\\n\\t\\t\\t\\t\\t\\t\\tid: tr.toolCallId || tr.id || \\\"\\\",\\n\\t\\t\\t\\t\\t\\t\\tname: tr.toolName || tr.name || \\\"\\\",\\n\\t\\t\\t\\t\\t\\t\\tresult: tr.result,\\n\\t\\t\\t\\t\\t\\t\\terror: tr.error\\n\\t\\t\\t\\t\\t\\t})),\\n\\t\\t\\t\\t\\t\\tisFinal,\\n\\t\\t\\t\\t\\t\\tfinishReason: lastStep?.finishReason ?? \\\"unknown\\\",\\n\\t\\t\\t\\t\\t\\trunId: state.runId,\\n\\t\\t\\t\\t\\t\\tthreadId: rt.threadId,\\n\\t\\t\\t\\t\\t\\tresourceId: rt.resourceId,\\n\\t\\t\\t\\t\\t\\tagentId: rt.agentId,\\n\\t\\t\\t\\t\\t\\tagentName: rt.agentName ?? rt.agentId,\\n\\t\\t\\t\\t\\t\\tmessages: callbackList().get.all.db()\\n\\t\\t\\t\\t\\t};\\n\\t\\t\\t\\t},\\n\\t\\t\\t\\tinjectFeedback: (feedback) => {\\n\\t\\t\\t\\t\\tconst feedbackId = rt.mastra?.generateId?.() ?? globalThis.crypto?.randomUUID?.() ?? `msg_${Date.now()}`;\\n\\t\\t\\t\\t\\tcallbackList().add({\\n\\t\\t\\t\\t\\t\\tid: feedbackId,\\n\\t\\t\\t\\t\\t\\tcreatedAt: /* @__PURE__ */ new Date(),\\n\\t\\t\\t\\t\\t\\ttype: \\\"text\\\",\\n\\t\\t\\t\\t\\t\\trole: \\\"assistant\\\",\\n\\t\\t\\t\\t\\t\\tcontent: {\\n\\t\\t\\t\\t\\t\\t\\tparts: [{\\n\\t\\t\\t\\t\\t\\t\\t\\ttype: \\\"text\\\",\\n\\t\\t\\t\\t\\t\\t\\t\\ttext: feedback\\n\\t\\t\\t\\t\\t\\t\\t}],\\n\\t\\t\\t\\t\\t\\t\\tmetadata: {\\n\\t\\t\\t\\t\\t\\t\\t\\tmode: \\\"stream\\\",\\n\\t\\t\\t\\t\\t\\t\\t\\tcompletionResult: { suppressFeedback: true }\\n\\t\\t\\t\\t\\t\\t\\t},\\n\\t\\t\\t\\t\\t\\t\\tformat: 2\\n\\t\\t\\t\\t\\t\\t}\\n\\t\\t\\t\\t\\t}, \\\"response\\\");\\n\\t\\t\\t\\t\\tstate.messageListState = callbackList().serialize();\\n\\t\\t\\t\\t},\\n\\t\\t\\t\\tlogger: rt.logger\\n\\t\\t\\t});\\n\\t\\t\\tstate.pendingFeedbackStop = decision.nextPendingFeedbackStop;\\n\\t\\t\\tif (decision.forceContinue && state.lastStepResult) state.lastStepResult.isContinued = true;\\n\\t\\t\\tconst isFinal = decision.isFinal;\\n\\t\\t\\tif (!isFinal) {\\n\\t\\t\\t\\tconst boundaryList = createRunMessageList({ mastra: rt.mastra }).deserialize(state.messageListState);\\n\\t\\t\\t\\tstate.messageId = boundaryList.rotateResponseMessageId();\\n\\t\\t\\t\\tstate.messageListState = boundaryList.serialize();\\n\\t\\t\\t}\\n\\t\\t\\tif (rt.pubsub) {\\n\\t\\t\\t\\tconst lastStep = state.accumulatedSteps[state.accumulatedSteps.length - 1];\\n\\t\\t\\t\\tawait emitIterationCompleteEvent(rt.pubsub, state.runId, {\\n\\t\\t\\t\\t\\titeration: state.iterationCount,\\n\\t\\t\\t\\t\\tmaxIterations: runMaxSteps,\\n\\t\\t\\t\\t\\ttext: lastStep?.text,\\n\\t\\t\\t\\t\\ttoolCalls: lastStep?.toolCalls,\\n\\t\\t\\t\\t\\ttoolResults: lastStep?.toolResults,\\n\\t\\t\\t\\t\\tisFinal,\\n\\t\\t\\t\\t\\tfinishReason: lastStep?.finishReason,\\n\\t\\t\\t\\t\\trunId: state.runId,\\n\\t\\t\\t\\t\\tthreadId: rt.threadId,\\n\\t\\t\\t\\t\\tresourceId: rt.resourceId,\\n\\t\\t\\t\\t\\tagentId: initData.agentId,\\n\\t\\t\\t\\t\\tagentName: initData.agentName\\n\\t\\t\\t\\t});\\n\\t\\t\\t}\\n\\t\\t\\treturn !isFinal;\\n\\t\\t}\"},\"loopType\":\"dowhile\"},{\"type\":\"mapping\",\"id\":\"map-final-output\",\"mapConfig\":\"async (params) => {\\n\\t\\t\\tconst { inputData, mastra, requestContext, tracingContext } = params;\\n\\t\\t\\tconst state = inputData;\\n\\t\\t\\tconst initData = params.getInitData();\\n\\t\\t\\tconst pubsub = params[PUBSUB_SYMBOL];\\n\\t\\t\\tconst logger = mastra?.getLogger?.();\\n\\t\\t\\tconst lastStep = state.accumulatedSteps[state.accumulatedSteps.length - 1];\\n\\t\\t\\tlet finalText = lastStep?.text;\\n\\t\\t\\tconst finishResult = await runDurableFinishSideEffects({\\n\\t\\t\\t\\trunId: state.runId,\\n\\t\\t\\t\\tinitData,\\n\\t\\t\\t\\tmessageListState: state.messageListState,\\n\\t\\t\\t\\tmastra,\\n\\t\\t\\t\\trequestContext,\\n\\t\\t\\t\\ttracingContext,\\n\\t\\t\\t\\tlogger,\\n\\t\\t\\t\\toutputResult: {\\n\\t\\t\\t\\t\\ttext: finalText ?? \\\"\\\",\\n\\t\\t\\t\\t\\tusage: state.accumulatedUsage,\\n\\t\\t\\t\\t\\tfinishReason: state.lastStepResult?.reason ?? \\\"unknown\\\",\\n\\t\\t\\t\\t\\tsteps: state.accumulatedSteps\\n\\t\\t\\t\\t}\\n\\t\\t\\t});\\n\\t\\t\\tif (lastStep && finishResult.outputText && finishResult.outputText !== (finalText ?? \\\"\\\")) {\\n\\t\\t\\t\\tlastStep.text = finishResult.outputText;\\n\\t\\t\\t\\tfinalText = finishResult.outputText;\\n\\t\\t\\t}\\n\\t\\t\\tconst finalOutput = {\\n\\t\\t\\t\\tmessageListState: finish...\\n}\"},{\"type\":\"mapping\",\"id\":\"execute-scorers\",\"mapConfig\":\"async ({ inputData, getInitData, mastra, requestContext, tracingContext }) => {\\n\\t\\t\\texecuteDurableAgentScorers({\\n\\t\\t\\t\\tinitData: getInitData(),\\n\\t\\t\\t\\tfinalOutput: inputData,\\n\\t\\t\\t\\tmastra,\\n\\t\\t\\t\\trequestContext,\\n\\t\\t\\t\\ttracingContext\\n\\t\\t\\t});\\n\\t\\t\\treturn inputData;\\n\\t\\t}\"}],\"suspendedPaths\":{\"durable-agentic-execution\":[1]},\"waitingPaths\":{},\"resumeLabels\":{\"flowsafe-call-1\":{\"stepId\":\"durable-agentic-execution\"}},\"requestContext\":{\"breakwater.workflowScope\":\"durable-agentic-loop\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"caa058ce-7d43-401f-9a72-cc37a664e068\",\"attemptToken\":\"e3721b7e-b5e1-4d6c-8b25-86eca9f5088e\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-schedule-tick\",\"requestedByKind\":\"system\",\"startIdentity\":{\"owner\":{\"kind\":\"system\",\"id\":\"flowsafe-schedule-tick\"},\"target\":{\"kind\":\"agent\",\"id\":\"flowsafe-writer\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"}},\"agentStart\":{\"threaded\":true}},\"flowsafe.runLifecycle\":{\"version\":1,\"revision\":1,\"scheduleDispatch\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"dispatchId\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"durable-agentic-loop\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\"},\"breakwater.connectorGrants\":[],\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"timestamp\":1796587151408,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.376Z",
+        "updatedAt": "2026-12-06T19:59:11.408Z"
+      },
+      {
+        "workflow_name": "durable-agentic-execution",
+        "run_id": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "resourceId": null,
+        "snapshot": "{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"agentName\":\"Flowsafe writer\",\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[],\"userContextMessagesPersisted\":[]},\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"iterationCount\":0,\"accumulatedSteps\":[],\"accumulatedUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0},\"__workflowKind\":\"durable-agent\"},\"map-to-llm-input\":{\"payload\":{\"agentName\":\"Flowsafe writer\",\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"iterationCount\":0,\"accumulatedUsage\":{\"inputTokens\":0,\"outputTokens\":0,\"totalTokens\":0}},\"startedAt\":1796587151384,\"status\":\"success\",\"output\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"agentName\":\"Flowsafe writer\",\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[],\"userContextMessagesPersisted\":[]},\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"stepIndex\":0,\"accumulatedSteps\":[]},\"endedAt\":1796587151384},\"durable-llm-execution\":{\"payload\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"agentId\":\"flowsafe-writer\",\"agentName\":\"Flowsafe writer\",\"toolsMetadata\":[{\"id\":\"flowsafe-publish\",\"name\":\"flowsafe-publish\",\"description\":\"Publish a Flowsafe topic after approval\",\"inputSchema\":{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"}},\"required\":[\"topic\"],\"additionalProperties\":false},\"requireApproval\":true,\"hasSuspendSchema\":false}],\"modelConfig\":{\"provider\":\"flowsafe-fixture\",\"modelId\":\"flowsafe-tool-approval\",\"specificationVersion\":\"v2\",\"originalConfig\":\"flowsafe-fixture/flowsafe-tool-approval\"},\"options\":{\"maxSteps\":1,\"toolChoice\":\"auto\",\"agentMaxRetries\":0,\"agentMaxRetriesConfigured\":false,\"hasErrorProcessors\":false,\"providerOptions\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"disableBackgroundTasks\":true},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"messageId\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"requestContextEntries\":{\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"stepIndex\":0},\"startedAt\":1796587151384,\"status\":\"success\",\"output\":{\"messageListState\":{\"messages\":[{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"role\":\"signal\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"type\":\"schedule\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}},{\"id\":\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\",\"role\":\"assistant\",\"content\":{\"format\":2,\"parts\":[{\"type\":\"tool-invocation\",\"toolInvocation\":{\"state\":\"call\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"}},\"createdAt\":1796587151394}],\"metadata\":{\"modelId\":\"flowsafe-tool-approval\",\"provider\":\"flowsafe-fixture\",\"pendingToolApprovals\":{\"flowsafe-call-1\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"type\":\"approval\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"resumeSchema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"approved\\\":{\\\"type\\\":\\\"boolean\\\"},\\\"reason\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"approved\\\"]}\"}}}},\"createdAt\":\"2026-12-06T19:59:11.394Z\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"}],\"systemMessages\":[{\"role\":\"system\",\"content\":\"Publish the Flowsafe topic after approval.\"}],\"taggedSystemMessages\":{},\"memoryInfo\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"},\"_agentNetworkAppend\":false,\"memoryMessages\":[],\"newUserMessages\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessages\":[\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\"],\"userContextMessages\":[],\"memoryMessagesPersisted\":[],\"newUserMessagesPersisted\":[\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"],\"newResponseMessagesPersisted\":[\"3be7cdb1-ff3f-4194-811a-2102d6a0340b\"],\"userContextMessagesPersisted\":[]},\"text\":\"\",\"toolCalls\":[{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null}],\"stepResult\":{\"reason\":\"tool-calls\",\"warnings\":[],\"isContinued\":true,\"totalUsage\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2,\"raw\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2}}},\"metadata\":{\"modelId\":\"flowsafe-tool-approval\",\"timestamp\":\"2026-12-06T19:59:11.395Z\",\"providerMetadata\":{}},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"deferredStepFinishChunk\":{\"type\":\"step-finish\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"from\":\"AGENT\",\"payload\":{\"stepResult\":{\"reason\":\"tool-calls\"},\"output\":{\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2,\"raw\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2}}},\"metadata\":{},\"messages\":{\"all\":[],\"user\":[],\"nonUser\":[]},\"type\":\"finish\"}}},\"endedAt\":1796587151395},\"extract-tool-calls\":{\"payload\":{\"text\":\"\",\"toolCalls\":[{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null}],\"stepResult\":{\"reason\":\"tool-calls\",\"warnings\":[],\"isContinued\":true,\"totalUsage\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2,\"raw\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2}}},\"metadata\":{\"modelId\":\"flowsafe-tool-approval\",\"timestamp\":\"2026-12-06T19:59:11.395Z\",\"providerMetadata\":{}},\"state\":{\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"threadExists\":true,\"observationalMemory\":false},\"deferredStepFinishChunk\":{\"type\":\"step-finish\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"from\":\"AGENT\",\"payload\":{\"stepResult\":{\"reason\":\"tool-calls\"},\"output\":{\"usage\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2,\"raw\":{\"inputTokens\":1,\"outputTokens\":1,\"totalTokens\":2}}},\"metadata\":{},\"messages\":{\"all\":[],\"user\":[],\"nonUser\":[]},\"type\":\"finish\"}}},\"startedAt\":1796587151395,\"status\":\"success\",\"output\":[{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null}],\"endedAt\":1796587151395},\"durable-tool-call\":{\"payload\":[{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null}],\"startedAt\":1796587151396,\"suspendedAt\":1796587151399,\"status\":\"suspended\",\"suspendPayload\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"__workflow_meta\":{\"foreachIndex\":0,\"foreachOutput\":[{\"payload\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"activeTools\":null},\"startedAt\":1796587151396,\"status\":\"suspended\",\"suspendPayload\":{\"type\":\"approval\",\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"}},\"suspendedAt\":1796587151399}],\"resumeLabels\":{\"flowsafe-call-1\":{\"stepId\":\"durable-tool-call\",\"foreachIndex\":0}}}}}},\"activePaths\":[3],\"stepExecutionPath\":[\"map-to-llm-input\",\"durable-llm-execution\",\"extract-tool-calls\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"mapping\",\"id\":\"map-to-llm-input\",\"mapConfig\":\"async ({ inputData }) => {\\n\\t\\t\\tconst state = inputData;\\n\\t\\t\\treturn {\\n\\t\\t\\t\\trunId: state.runId,\\n\\t\\t\\t\\tagentId: state.agentId,\\n\\t\\t\\t\\tagentName: state.agentName,\\n\\t\\t\\t\\tmessageListState: state.messageListState,\\n\\t\\t\\t\\ttoolsMetadata: state.toolsMetadata,\\n\\t\\t\\t\\tmodelConfig: state.modelConfig,\\n\\t\\t\\t\\tmodelList: state.modelList,\\n\\t\\t\\t\\toptions: state.options,\\n\\t\\t\\t\\tstate: state.state,\\n\\t\\t\\t\\tmessageId: state.messageId,\\n\\t\\t\\t\\trequestContextEntries: state.requestContextEntries,\\n\\t\\t\\t\\tstepIndex: state.iterationCount,\\n\\t\\t\\t\\taccumulatedSteps: state.accumulatedSteps,\\n\\t\\t\\t\\tagentSpanData: state.agentSpanData,\\n\\t\\t\\t\\tmodelSpanData: state.modelSpanData\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-llm-execution\",\"canSuspend\":false}},{\"type\":\"mapping\",\"id\":\"extract-tool-calls\",\"mapConfig\":\"async ({ inputData }) => {\\n\\t\\t\\tconst llmOutput = inputData;\\n\\t\\t\\treturn (llmOutput.toolCalls ?? []).map((toolCall) => ({\\n\\t\\t\\t\\t...toolCall,\\n\\t\\t\\t\\tstepSpanData: llmOutput.stepSpanData\\n\\t\\t\\t}));\\n\\t\\t}\"},{\"type\":\"foreach\",\"step\":{\"type\":\"step\",\"step\":{\"id\":\"durable-tool-call\",\"canSuspend\":false}},\"opts\":{\"fn\":\"({ inputData, getInitData }) => {\\n\\t\\t\\tconst state = getInitData();\\n\\t\\t\\treturn resolveDurableToolCallConcurrency({\\n\\t\\t\\t\\toptions: state?.options,\\n\\t\\t\\t\\ttoolsMetadata: state?.toolsMetadata,\\n\\t\\t\\t\\ttoolCalls: inputData\\n\\t\\t\\t});\\n\\t\\t}\"}},{\"type\":\"mapping\",\"id\":\"collect-tool-results\",\"mapConfig\":\"async ({ inputData, getStepResult, getInitData }) => {\\n\\t\\t\\tconst toolResults = inputData;\\n\\t\\t\\tconst llmOutput = getStepResult(llmExecutionStep.id);\\n\\t\\t\\tconst initData = getInitData();\\n\\t\\t\\treturn {\\n\\t\\t\\t\\tllmOutput,\\n\\t\\t\\t\\ttoolResults,\\n\\t\\t\\t\\trunId: initData.runId,\\n\\t\\t\\t\\tagentId: initData.agentId,\\n\\t\\t\\t\\tmessageId: initData.messageId,\\n\\t\\t\\t\\tstate: llmOutput?.state ?? initData.state\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-llm-mapping\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-agentic-execution-bg-task-check\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-agentic-execution-signal-drain\",\"canSuspend\":false}},{\"type\":\"mapping\",\"id\":\"update-iteration-state\",\"mapConfig\":\"async ({ inputData, getInitData }) => {\\n\\t\\t\\tconst executionOutput = inputData;\\n\\t\\t\\tconst initData = getInitData();\\n\\t\\t\\treturn {\\n\\t\\t\\t\\t...createBaseIterationStateUpdate({\\n\\t\\t\\t\\t\\tcurrentState: initData,\\n\\t\\t\\t\\t\\texecutionOutput\\n\\t\\t\\t\\t}),\\n\\t\\t\\t\\tmodelList: initData.modelList\\n\\t\\t\\t};\\n\\t\\t}\"},{\"type\":\"step\",\"step\":{\"id\":\"durable-is-task-complete\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"durable-goal\",\"canSuspend\":false}}],\"suspendedPaths\":{\"durable-tool-call\":[3]},\"waitingPaths\":{},\"resumeLabels\":{\"flowsafe-call-1\":{\"stepId\":\"durable-tool-call\",\"foreachIndex\":0}},\"requestContext\":{\"breakwater.workflowScope\":\"durable-agentic-loop\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"caa058ce-7d43-401f-9a72-cc37a664e068\",\"attemptToken\":\"e3721b7e-b5e1-4d6c-8b25-86eca9f5088e\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-schedule-tick\",\"requestedByKind\":\"system\",\"startIdentity\":{\"owner\":{\"kind\":\"system\",\"id\":\"flowsafe-schedule-tick\"},\"target\":{\"kind\":\"agent\",\"id\":\"flowsafe-writer\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\"}},\"agentStart\":{\"threaded\":true}},\"flowsafe.runLifecycle\":{\"version\":1,\"revision\":1,\"scheduleDispatch\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"dispatchId\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\"}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"durable-agentic-loop\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\"},\"breakwater.connectorGrants\":[],\"breakwater.principalPermissions\":{\"permissions\":[\"flowsafe.publish\"],\"policyVersion\":\"flowsafe-fixture-v1\"},\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"breakwater.actor\":{\"id\":\"flowsafe-schedule-tick\",\"role\":\"viewer\",\"kind\":\"system\"},\"breakwater.auditContext\":{\"agentId\":\"flowsafe-writer\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"threadId\":\"flowsafe-schedule-thread\",\"resourceId\":\"flowsafe-schedule-resource\",\"entryPath\":\"schedule.fire\",\"principalKind\":\"system\",\"principalId\":\"flowsafe-schedule-tick\",\"purpose\":\"schedule-fire\"}},\"timestamp\":1796587151402,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.382Z",
+        "updatedAt": "2026-12-06T19:59:11.402Z"
+      }
+    ]
+  },
+  "hostState": {
+    "entries": [
+      [
+        "flowsafe:agent-thread-binding:v1",
+        {
+          "version": 1,
+          "agentId": "flowsafe-writer",
+          "resourceId": "flowsafe-schedule-resource"
+        }
+      ],
+      [
+        "flowsafe:agent-run:v1:6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        {
+          "version": 2,
+          "agentId": "flowsafe-writer",
+          "principal": {
+            "kind": "system",
+            "id": "flowsafe-schedule-tick",
+            "purpose": "schedule-fire"
+          },
+          "originEntryPath": "schedule.fire"
+        }
+      ]
+    ],
+    "alarm": 1796587211357
+  },
+  "expectedContinuation": {
+    "route": "ApprovalService.decide -> agent host resume route -> FlowsafeDurableAgent.resumeViaRuntime with thread memory",
+    "startTrustedContext": {
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "threadId": "flowsafe-schedule-thread",
+      "resourceId": "flowsafe-schedule-resource",
+      "breakwater.actor": {
+        "id": "flowsafe-schedule-tick",
+        "role": "viewer",
+        "kind": "system"
+      },
+      "breakwater.principalPermissions": {
+        "permissions": ["flowsafe.publish"],
+        "policyVersion": "flowsafe-fixture-v1"
+      },
+      "breakwater.auditContext": {
+        "agentId": "flowsafe-writer",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "threadId": "flowsafe-schedule-thread",
+        "resourceId": "flowsafe-schedule-resource",
+        "entryPath": "schedule.fire",
+        "principalKind": "system",
+        "principalId": "flowsafe-schedule-tick",
+        "purpose": "schedule-fire"
+      }
+    },
+    "trustedContextOnResume": {
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "threadId": "flowsafe-schedule-thread",
+      "resourceId": "flowsafe-schedule-resource",
+      "breakwater.actor": {
+        "id": "flowsafe-schedule-tick",
+        "role": "viewer",
+        "kind": "system"
+      },
+      "breakwater.principalPermissions": {
+        "permissions": ["flowsafe.publish"],
+        "policyVersion": "flowsafe-fixture-v1"
+      },
+      "breakwater.auditContext": {
+        "agentId": "flowsafe-writer",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "threadId": "flowsafe-schedule-thread",
+        "resourceId": "flowsafe-schedule-resource",
+        "entryPath": "approval.resume",
+        "principalKind": "system",
+        "principalId": "flowsafe-schedule-tick",
+        "purpose": "schedule-fire"
+      }
+    },
+    "approvalId": "2be07b5a-e95e-495a-b64a-09cb2499b603",
+    "decision": {
+      "decision": "approve"
+    },
+    "actor": {
+      "id": "flowsafe-reviewer",
+      "role": "reviewer"
+    },
+    "resumeTarget": {
+      "kind": "agent-thread",
+      "agentId": "flowsafe-writer",
+      "threadId": "flowsafe-schedule-thread",
+      "resourceId": "flowsafe-schedule-resource",
+      "principal": {
+        "kind": "system",
+        "id": "flowsafe-schedule-tick",
+        "purpose": "schedule-fire"
+      }
+    },
+    "resume": {
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "requestedBy": "flowsafe-reviewer",
+      "step": ["durable-agentic-execution"],
+      "expectedSuspension": {
+        "suspendedAt": 1796587151405
+      },
+      "resumeData": {
+        "approved": true,
+        "decidedBy": "flowsafe-reviewer"
+      },
+      "memory": {
+        "thread": "flowsafe-schedule-thread",
+        "resource": "flowsafe-schedule-resource"
+      }
+    },
+    "grant": {
+      "scope": "tool-call",
+      "connectorId": "flowsafe-publish",
+      "toolCallId": "flowsafe-call-1",
+      "workflowId": "durable-agentic-loop",
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "suspension": {
+        "stepPath": ["durable-agentic-execution"],
+        "suspendedAt": 1796587151405
+      }
+    },
+    "status": "success",
+    "connectorResult": {
+      "published": true
+    },
+    "sideEffectsBeforeResume": 0,
+    "sideEffectsAfterResume": 1,
+    "modelCallsOnResume": 0,
+    "repeatedDecisionAdditionalSideEffects": 0,
+    "threadMessages": {
+      "initialRole": "signal",
+      "initialRowUnchanged": true,
+      "assistantIdentityPreserved": true,
+      "assistantToolCallState": "result",
+      "additionalMessages": 0,
+      "toolResults": 1,
+      "userMessages": 0,
+      "connectorResult": {
+        "published": true
+      }
+    },
+    "undecidedResume": {
+      "connectorExecutions": 0,
+      "modelCalls": 0,
+      "grants": [],
+      "successfulToolResults": 0
+    },
+    "negativeCases": {
+      "modes": ["undecided-mismatched-resume", "decided-mismatched-resume"],
+      "changedField": "expectedSuspension.suspendedAt + 1",
+      "error": "SuspensionChangedError",
+      "connectorExecutions": 0,
+      "modelCalls": 0,
+      "databaseUnchanged": true
+    },
+    "scheduleDispatch": {
+      "scheduleId": "flowsafe-agent-schedule",
+      "dispatchId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+    },
+    "scheduleDispatchReceipt": {
+      "action": "wake",
+      "outcome": "succeeded",
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "signalId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+    },
+    "terminalCleanup": {
+      "route": "agent host terminate route",
+      "status": "cancelled",
+      "dispatchDiscardCalls": 1,
+      "connectorExecutions": 0
+    }
+  },
+  "observedStart": {
+    "scheduleWake": {
+      "state": "settled",
+      "receipt": {
+        "action": "wake",
+        "outcome": "succeeded",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "signalId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+      }
+    }
+  },
+  "observedContinuation": {
+    "status": "success",
+    "connectorResult": {
+      "published": true
+    },
+    "sideEffectsOnResume": 1,
+    "modelCallsOnResume": 0,
+    "grant": [
+      {
+        "scope": "tool-call",
+        "connectorId": "flowsafe-publish",
+        "workflowId": "durable-agentic-loop",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "suspension": {
+          "stepPath": ["durable-agentic-execution"],
+          "suspendedAt": 1796587151405
+        },
+        "toolCallId": "flowsafe-call-1"
+      }
+    ],
+    "trustedContext": {
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "threadId": "flowsafe-schedule-thread",
+      "resourceId": "flowsafe-schedule-resource",
+      "breakwater.actor": {
+        "id": "flowsafe-schedule-tick",
+        "role": "viewer",
+        "kind": "system"
+      },
+      "breakwater.principalPermissions": {
+        "permissions": ["flowsafe.publish"],
+        "policyVersion": "flowsafe-fixture-v1"
+      },
+      "breakwater.auditContext": {
+        "agentId": "flowsafe-writer",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "threadId": "flowsafe-schedule-thread",
+        "resourceId": "flowsafe-schedule-resource",
+        "entryPath": "approval.resume",
+        "principalKind": "system",
+        "principalId": "flowsafe-schedule-tick",
+        "purpose": "schedule-fire"
+      }
+    },
+    "scheduleDispatch": {
+      "scheduleId": "flowsafe-agent-schedule",
+      "dispatchId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+    },
+    "scheduleDispatchReceipt": {
+      "action": "wake",
+      "outcome": "succeeded",
+      "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+      "signalId": "bcf63b45-622d-407f-bcc2-8268254f6e4d"
+    },
+    "threadMessages": {
+      "initialRole": "signal",
+      "initialRowUnchanged": true,
+      "assistantIdentityPreserved": true,
+      "assistantToolCallState": "result",
+      "additionalMessages": 0,
+      "toolResults": 1,
+      "userMessages": 0,
+      "connectorResult": {
+        "published": true
+      }
+    },
+    "duplicateDecision": "ApprovalConflictError",
+    "duplicateResume": "RunNotSuspendedError",
+    "repeatedDecisionAdditionalSideEffects": 0,
+    "hostStateAfterResume": {
+      "entries": [
+        [
+          "flowsafe:agent-thread-binding:v1",
+          {
+            "version": 1,
+            "agentId": "flowsafe-writer",
+            "resourceId": "flowsafe-schedule-resource"
+          }
+        ]
+      ],
+      "alarm": 1796587211357
+    },
+    "threadRowsAfterResume": [
+      {
+        "id": "bcf63b45-622d-407f-bcc2-8268254f6e4d",
+        "thread_id": "flowsafe-schedule-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Publish the Flowsafe topic.\",\"createdAt\":1796587151359}],\"providerMetadata\":{\"mastra\":{\"schedule\":{\"scheduleId\":\"flowsafe-agent-schedule\",\"threadId\":\"flowsafe-schedule-thread\"}}},\"metadata\":{\"signal\":{\"id\":\"bcf63b45-622d-407f-bcc2-8268254f6e4d\",\"type\":\"notification\",\"tagName\":\"schedule\",\"createdAt\":\"2026-12-06T19:59:11.359Z\",\"acceptedAt\":\"2026-12-06T19:59:11.349Z\"}}}",
+        "role": "signal",
+        "type": "schedule",
+        "createdAt": "2026-12-06T19:59:11.359Z",
+        "resourceId": "flowsafe-schedule-resource"
+      },
+      {
+        "id": "3be7cdb1-ff3f-4194-811a-2102d6a0340b",
+        "thread_id": "flowsafe-schedule-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"tool-invocation\",\"toolInvocation\":{\"state\":\"result\",\"result\":{\"published\":true},\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"approval\":{\"id\":\"flowsafe-call-1\",\"approved\":true}},\"updatedAt\":1796587151464,\"createdAt\":1796587151469}],\"metadata\":{\"modelId\":\"flowsafe-tool-approval\",\"provider\":\"flowsafe-fixture\",\"pendingToolApprovals\":{\"flowsafe-call-1\":{\"toolCallId\":\"flowsafe-call-1\",\"toolName\":\"flowsafe-publish\",\"args\":{\"topic\":\"Flowsafe\"},\"type\":\"approval\",\"runId\":\"6b41025f-2bbf-4a48-b4d5-0cc68c798667\",\"resumeSchema\":\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{\\\"approved\\\":{\\\"type\\\":\\\"boolean\\\"},\\\"reason\\\":{\\\"type\\\":\\\"string\\\"}},\\\"required\\\":[\\\"approved\\\"]}\"}}}}",
+        "role": "assistant",
+        "type": "v2",
+        "createdAt": "2026-12-06T19:59:11.394Z",
+        "resourceId": "flowsafe-schedule-resource"
+      }
+    ],
+    "undecided-mismatched-resume": {
+      "error": "SuspensionChangedError",
+      "connectorExecutions": 0,
+      "modelCalls": 0,
+      "databaseUnchanged": true
+    },
+    "decided-mismatched-resume": {
+      "error": "SuspensionChangedError",
+      "connectorExecutions": 0,
+      "modelCalls": 0,
+      "databaseUnchanged": true
+    },
+    "undecidedResume": {
+      "status": "success",
+      "grants": [],
+      "connectorExecutions": 0,
+      "modelCalls": 0,
+      "successfulToolResults": 0
+    },
+    "terminalCleanup": {
+      "response": {
+        "agentId": "flowsafe-writer",
+        "threadId": "flowsafe-schedule-thread",
+        "resourceId": "flowsafe-schedule-resource",
+        "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+        "summary": {
+          "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+          "status": "cancelled",
+          "rootWorkflowId": "durable-agentic-loop",
+          "rootRunId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667",
+          "depth": 0,
+          "createdAt": "2026-12-06T19:59:11.376Z",
+          "updatedAt": "2026-12-06T19:59:11.622Z",
+          "errorEnvelope": {
+            "code": "CANCELLED",
+            "message": "run was cancelled"
+          },
+          "requestedBy": "flowsafe-schedule-tick",
+          "requestedByKind": "system"
+        }
+      },
+      "discarded": [
+        {
+          "scheduleId": "flowsafe-agent-schedule",
+          "dispatchId": "bcf63b45-622d-407f-bcc2-8268254f6e4d",
+          "runId": "6b41025f-2bbf-4a48-b4d5-0cc68c798667"
+        }
+      ],
+      "counters": {
+        "effects": 0,
+        "modelCalls": 0
+      }
+    }
+  }
+}

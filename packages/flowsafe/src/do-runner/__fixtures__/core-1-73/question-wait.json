@@ -1,0 +1,329 @@
+{
+  "formatVersion": 2,
+  "writer": {
+    "core": "1.73.0",
+    "d1": "1.4.0",
+    "flowsafe": "0.38.0",
+    "breakwater": "0.20.0"
+  },
+  "storageBackend": "sqliteUnitDatabase",
+  "address": {
+    "workflowId": "flowsafe-question",
+    "runId": "flowsafe-question-run"
+  },
+  "reconstruction": {
+    "module": "../../../../scripts/core-fixture-reconstruction.mjs",
+    "factory": "waitingWorkflow",
+    "question": true,
+    "inputData": {
+      "topic": "Flowsafe"
+    }
+  },
+  "summary": {
+    "runId": "flowsafe-question-run",
+    "status": "suspended",
+    "rootWorkflowId": "flowsafe-question",
+    "rootRunId": "flowsafe-question-run",
+    "depth": 0,
+    "createdAt": "2026-12-06T19:59:11.091Z",
+    "updatedAt": "2026-12-06T19:59:11.114Z",
+    "requestedBy": "flowsafe-operator",
+    "requestedByKind": "human",
+    "suspended": [["question"]],
+    "suspendPayload": {
+      "question": {
+        "flowsafe.question": {
+          "questionId": "flowsafe-note",
+          "schema": {
+            "version": 1,
+            "fields": [
+              {
+                "id": "note",
+                "label": "Note",
+                "required": true,
+                "kind": "text"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "suspendedAt": {
+      "question": 1796587151112
+    }
+  },
+  "schema": [
+    {
+      "type": "table",
+      "name": "flowsafe_approvals",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE TABLE flowsafe_approvals (\n    id TEXT PRIMARY KEY,\n    workflow_id TEXT NOT NULL,\n    run_id TEXT NOT NULL,\n    step_key TEXT NOT NULL DEFAULT '',\n    step_path TEXT,\n    suspended_at INTEGER,\n    resumed_at INTEGER,\n    resume_count INTEGER,\n    run_scoped INTEGER,\n    resume_target TEXT,\n    title TEXT NOT NULL,\n    summary TEXT,\n    payload TEXT,\n    connectors TEXT NOT NULL DEFAULT '[]',\n    grant_scope TEXT,\n    tool_call_id TEXT,\n    priority TEXT NOT NULL,\n    status TEXT NOT NULL,\n    requested_by TEXT,\n    requested_by_kind TEXT,\n    on_behalf_of TEXT,\n    claimed_by TEXT,\n    decided_by TEXT,\n    decision TEXT,\n    superseded INTEGER,\n    comment TEXT,\n    answers_schema TEXT,\n    answers TEXT,\n    delegated_to TEXT,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL,\n    claimed_at TEXT,\n    decided_at TEXT,\n    escalated_at TEXT,\n    notification_escalation_count INTEGER,\n    sla_deadline_at TEXT\n  )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_execution_fence",
+      "tbl_name": "flowsafe_execution_fence",
+      "sql": "CREATE TABLE flowsafe_execution_fence (\n    id TEXT PRIMARY KEY CHECK (id = 'deployment'),\n    state TEXT NOT NULL CHECK (state IN ('open', 'draining', 'migration-locked', 'proof-only')),\n    proof_key TEXT,\n    proof_run_id TEXT,\n    updated_at INTEGER NOT NULL\n  , last_transition_request TEXT, transition_revision INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(transition_revision) = 'integer'\n      AND transition_revision BETWEEN 0 AND 9007199254740991), mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(mutation_epoch) = 'integer'\n      AND mutation_epoch BETWEEN 0 AND 9007199254740991), require_mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(require_mutation_epoch) = 'integer'\n      AND require_mutation_epoch IN (0, 1)), proof_table_prefix TEXT, proof_workflow_id TEXT, proof_start_token TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_human_notification_intents",
+      "tbl_name": "flowsafe_human_notification_intents",
+      "sql": "CREATE TABLE flowsafe_human_notification_intents (\n    id TEXT PRIMARY KEY NOT NULL,\n    operation_key TEXT UNIQUE NOT NULL,\n    record_kind TEXT NOT NULL CHECK (record_kind IN ('approval', 'question')),\n    record_id TEXT NOT NULL,\n    event TEXT NOT NULL CHECK (event IN ('created', 'escalated')),\n    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed')),\n    attempts INTEGER NOT NULL DEFAULT 0,\n    next_attempt_at INTEGER NOT NULL,\n    claimed_until INTEGER,\n    last_error TEXT,\n    created_at INTEGER NOT NULL,\n    updated_at INTEGER NOT NULL\n    )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_question_early_answers",
+      "tbl_name": "flowsafe_question_early_answers",
+      "sql": "CREATE TABLE flowsafe_question_early_answers (\n        workflow_id TEXT NOT NULL,\n        run_id TEXT NOT NULL,\n        question_id TEXT NOT NULL,\n        answers TEXT NOT NULL,\n        answered_by_kind TEXT NOT NULL,\n        answered_by_id TEXT NOT NULL,\n        answered_by_context TEXT NOT NULL,\n        idempotency_key TEXT NOT NULL,\n        received_at TEXT NOT NULL,\n        step_key TEXT,\n        suspended_at INTEGER,\n        resume_count INTEGER,\n        PRIMARY KEY (workflow_id, run_id, question_id)\n      )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_questions",
+      "tbl_name": "flowsafe_questions",
+      "sql": "CREATE TABLE flowsafe_questions (\n        workflow_id TEXT NOT NULL,\n        run_id TEXT NOT NULL,\n        question_id TEXT NOT NULL,\n        step_key TEXT NOT NULL,\n        suspended_at INTEGER NOT NULL,\n        resume_count INTEGER NOT NULL,\n        schema TEXT NOT NULL,\n        state TEXT NOT NULL CHECK (state IN ('open', 'answered', 'expired', 'superseded')),\n        answers TEXT,\n        answered_by_kind TEXT,\n        answered_by_id TEXT,\n        idempotency_key TEXT,\n        created_at TEXT NOT NULL,\n        updated_at TEXT NOT NULL,\n        PRIMARY KEY (workflow_id, run_id, question_id, suspended_at, resume_count)\n      )"
+    },
+    {
+      "type": "table",
+      "name": "flowsafe_resource_owners",
+      "tbl_name": "flowsafe_resource_owners",
+      "sql": "CREATE TABLE flowsafe_resource_owners (\n    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('run', 'thread', 'resource', 'schedule')),\n    resource_id TEXT NOT NULL,\n    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('human', 'service', 'agent', 'system')),\n    owner_id TEXT NOT NULL,\n    reservation_token TEXT,\n    PRIMARY KEY (resource_kind, resource_id)\n  )"
+    },
+    {
+      "type": "table",
+      "name": "mastra_background_tasks",
+      "tbl_name": "mastra_background_tasks",
+      "sql": "CREATE TABLE mastra_background_tasks (id TEXT NOT NULL PRIMARY KEY, tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT, resource_id TEXT, status TEXT NOT NULL, args TEXT NOT NULL, result TEXT, error TEXT, suspend_payload TEXT, retry_count INTEGER NOT NULL, max_retries INTEGER NOT NULL, timeout_ms INTEGER NOT NULL, createdAt TIMESTAMP NOT NULL, startedAt TIMESTAMP, suspendedAt TIMESTAMP, completedAt TIMESTAMP, ownerId TEXT, leaseExpiresAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_messages",
+      "tbl_name": "mastra_messages",
+      "sql": "CREATE TABLE mastra_messages (id TEXT NOT NULL PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, createdAt TIMESTAMP NOT NULL, resourceId TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_resources",
+      "tbl_name": "mastra_resources",
+      "sql": "CREATE TABLE mastra_resources (id TEXT NOT NULL PRIMARY KEY, workingMemory TEXT, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_scorers",
+      "tbl_name": "mastra_scorers",
+      "sql": "CREATE TABLE mastra_scorers (id TEXT NOT NULL PRIMARY KEY, scorerId TEXT, traceId TEXT, spanId TEXT, runId TEXT, scorer TEXT, preprocessStepResult TEXT, extractStepResult TEXT, analyzeStepResult TEXT, score FLOAT, reason TEXT, metadata TEXT, preprocessPrompt TEXT, extractPrompt TEXT, generateScorePrompt TEXT, generateReasonPrompt TEXT, analyzePrompt TEXT, reasonPrompt TEXT, input TEXT, output TEXT, additionalContext TEXT, requestContext TEXT, entityType TEXT, entity TEXT, entityId TEXT, source TEXT, resourceId TEXT, threadId TEXT, organizationId TEXT, projectId TEXT, batchId TEXT, datasetId TEXT, datasetItemId TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_threads",
+      "tbl_name": "mastra_threads",
+      "sql": "CREATE TABLE mastra_threads (id TEXT NOT NULL PRIMARY KEY, resourceId TEXT NOT NULL, title TEXT NOT NULL, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_workflow_snapshot",
+      "tbl_name": "mastra_workflow_snapshot",
+      "sql": "CREATE TABLE mastra_workflow_snapshot (workflow_name TEXT, run_id TEXT, resourceId TEXT, snapshot TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP, UNIQUE (workflow_name, run_id))"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_fingerprint_v2",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_fingerprint_v2\n  ON flowsafe_approvals (\n    workflow_id, run_id, step_key, suspended_at,\n    COALESCE(resume_count, 'none')\n  )\n  WHERE step_path IS NOT NULL AND suspended_at IS NOT NULL"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_open_step_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE UNIQUE INDEX flowsafe_approvals_open_step_v3\n    ON flowsafe_approvals (workflow_id, run_id, step_key)\n    WHERE status IN ('pending', 'claimed', 'escalated')"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_run_v3",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_run_v3\n    ON flowsafe_approvals (workflow_id, run_id)"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_approvals_status",
+      "tbl_name": "flowsafe_approvals",
+      "sql": "CREATE INDEX flowsafe_approvals_status ON flowsafe_approvals (status)"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_human_notification_intents_due",
+      "tbl_name": "flowsafe_human_notification_intents",
+      "sql": "CREATE INDEX flowsafe_human_notification_intents_due\n      ON flowsafe_human_notification_intents (record_kind, next_attempt_at, id) WHERE state = 'pending'"
+    },
+    {
+      "type": "index",
+      "name": "flowsafe_human_notification_intents_record",
+      "tbl_name": "flowsafe_human_notification_intents",
+      "sql": "CREATE INDEX flowsafe_human_notification_intents_record\n      ON flowsafe_human_notification_intents (record_kind, record_id, event)"
+    }
+  ],
+  "tables": {
+    "flowsafe_approvals": [],
+    "flowsafe_execution_fence": [
+      {
+        "id": "deployment",
+        "state": "open",
+        "proof_key": null,
+        "proof_run_id": null,
+        "updated_at": 1796587151080,
+        "last_transition_request": null,
+        "transition_revision": 0,
+        "mutation_epoch": 0,
+        "require_mutation_epoch": 0,
+        "proof_table_prefix": null,
+        "proof_workflow_id": null,
+        "proof_start_token": null
+      }
+    ],
+    "flowsafe_human_notification_intents": [],
+    "flowsafe_question_early_answers": [],
+    "flowsafe_questions": [
+      {
+        "workflow_id": "flowsafe-question",
+        "run_id": "flowsafe-question-run",
+        "question_id": "flowsafe-note",
+        "step_key": "question",
+        "suspended_at": 1796587151112,
+        "resume_count": 0,
+        "schema": "{\"version\":1,\"fields\":[{\"id\":\"note\",\"label\":\"Note\",\"required\":true,\"kind\":\"text\"}]}",
+        "state": "open",
+        "answers": null,
+        "answered_by_kind": null,
+        "answered_by_id": null,
+        "idempotency_key": null,
+        "created_at": "2026-12-06T19:59:11.119Z",
+        "updated_at": "2026-12-06T19:59:11.119Z"
+      }
+    ],
+    "flowsafe_resource_owners": [
+      {
+        "resource_kind": "run",
+        "resource_id": "flowsafe-question-run",
+        "owner_kind": "human",
+        "owner_id": "flowsafe-operator",
+        "reservation_token": null
+      }
+    ],
+    "mastra_background_tasks": [],
+    "mastra_messages": [],
+    "mastra_resources": [],
+    "mastra_scorers": [],
+    "mastra_threads": [],
+    "mastra_workflow_snapshot": [
+      {
+        "workflow_name": "flowsafe-question",
+        "run_id": "flowsafe-question-run",
+        "resourceId": null,
+        "snapshot": "{\"runId\":\"flowsafe-question-run\",\"status\":\"suspended\",\"value\":{},\"context\":{\"input\":{\"topic\":\"Flowsafe\"},\"prepare\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151099,\"status\":\"success\",\"output\":{\"topic\":\"Flowsafe\"},\"endedAt\":1796587151101},\"question\":{\"payload\":{\"topic\":\"Flowsafe\"},\"startedAt\":1796587151107,\"status\":\"suspended\",\"suspendPayload\":{\"flowsafe.question\":{\"questionId\":\"flowsafe-note\",\"schema\":{\"version\":1,\"fields\":[{\"id\":\"note\",\"label\":\"Note\",\"required\":true,\"kind\":\"text\"}]}}},\"suspendedAt\":1796587151112}},\"activePaths\":[1],\"stepExecutionPath\":[\"prepare\",\"question\"],\"activeStepsPath\":{},\"serializedStepGraph\":[{\"type\":\"step\",\"step\":{\"id\":\"prepare\",\"canSuspend\":false}},{\"type\":\"step\",\"step\":{\"id\":\"question\",\"canSuspend\":true}}],\"suspendedPaths\":{\"question\":[1]},\"waitingPaths\":{},\"resumeLabels\":{},\"requestContext\":{\"breakwater.workflowScope\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\",\"flowsafe.runProvenance\":{\"version\":2,\"startToken\":\"1978f791-62ed-42ad-857d-edd2cc9c4c10\",\"attemptToken\":\"3f087824-2297-44bd-82c0-789d9b9072eb\",\"resumeCounts\":[],\"requestedBy\":\"flowsafe-operator\",\"requestedByKind\":\"human\",\"startIdentity\":{\"owner\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\"},\"target\":{\"kind\":\"workflow\",\"id\":\"flowsafe-question\"}}},\"breakwater.connectorExecution\":{\"kind\":\"start\",\"workflowId\":\"flowsafe-question\",\"runId\":\"flowsafe-question-run\"},\"breakwater.connectorGrants\":[],\"breakwater.actor\":{\"kind\":\"human\",\"id\":\"flowsafe-operator\",\"role\":\"operator\"}},\"timestamp\":1796587151114,\"tracingContext\":{}}",
+        "createdAt": "2026-12-06T19:59:11.091Z",
+        "updatedAt": "2026-12-06T19:59:11.114Z"
+      }
+    ]
+  },
+  "expectedContinuation": {
+    "route": "answerQuestion -> QUESTION_ANSWER_RESUME_KEY -> RunnerRuntime.resume",
+    "question": {
+      "workflowId": "flowsafe-question",
+      "runId": "flowsafe-question-run",
+      "questionId": "flowsafe-note",
+      "stepKey": "question",
+      "suspendedAt": 1796587151112,
+      "resumeCount": 0,
+      "schema": {
+        "version": 1,
+        "fields": [
+          {
+            "id": "note",
+            "label": "Note",
+            "required": true,
+            "kind": "text"
+          }
+        ]
+      }
+    },
+    "principal": {
+      "kind": "human",
+      "id": "flowsafe-operator",
+      "role": "operator"
+    },
+    "answers": {
+      "note": "Flowsafe answer"
+    },
+    "idempotencyKey": "flowsafe-question-answer",
+    "resume": {
+      "runId": "flowsafe-question-run",
+      "requestedBy": "flowsafe-operator",
+      "requestedByKind": "human",
+      "step": ["question"],
+      "expectedSuspension": {
+        "suspendedAt": 1796587151112
+      },
+      "resumeData": {
+        "flowsafe.questionAnswer": {
+          "questionId": "flowsafe-note",
+          "answered": true,
+          "answers": {
+            "note": "Flowsafe answer"
+          },
+          "answeredBy": {
+            "kind": "human",
+            "id": "flowsafe-operator"
+          }
+        }
+      }
+    },
+    "status": "success",
+    "result": {
+      "note": "Flowsafe answer"
+    },
+    "prepareExecutionsBeforeResume": 1,
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsBeforeResume": 0,
+    "sideEffectsAfterResume": 1,
+    "repeatedAnswerAdditionalSideEffects": 0
+  },
+  "observedContinuation": {
+    "status": "success",
+    "result": {
+      "note": "Flowsafe answer"
+    },
+    "prepareExecutionsOnResume": 0,
+    "sideEffectsOnResume": 1,
+    "repeatedAnswerAdditionalSideEffects": 0,
+    "duplicateResume": "RunNotSuspendedError",
+    "answeredQuestion": {
+      "workflowId": "flowsafe-question",
+      "runId": "flowsafe-question-run",
+      "questionId": "flowsafe-note",
+      "stepKey": "question",
+      "suspendedAt": 1796587151112,
+      "resumeCount": 0,
+      "schema": {
+        "version": 1,
+        "fields": [
+          {
+            "id": "note",
+            "label": "Note",
+            "required": true,
+            "kind": "text"
+          }
+        ]
+      },
+      "state": "answered",
+      "answers": {
+        "note": "Flowsafe answer"
+      },
+      "answeredBy": {
+        "kind": "human",
+        "id": "flowsafe-operator"
+      },
+      "createdAt": "2026-12-06T19:59:11.119Z",
+      "updatedAt": "2026-12-06T19:59:11.127Z"
+    }
+  }
+}

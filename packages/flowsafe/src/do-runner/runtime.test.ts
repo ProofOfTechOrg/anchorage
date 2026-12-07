@@ -1225,7 +1225,16 @@ function assertRootSummary(
   if (snapshot.status === 'suspended') {
     expect(summary?.suspended).toEqual(keys.map((key) => key.split('.')));
     expect(summary?.suspendPayload).toEqual(
-      project((key) => entry(key)?.suspendPayload),
+      project((key) => {
+        const payload = structuredClone(entry(key)?.suspendPayload);
+        if (payload && typeof payload === 'object') {
+          const meta = (payload as Record<string, Record<string, unknown>>)[
+            MASTRA_WORKFLOW_META_KEY
+          ];
+          if (meta) delete meta.startState;
+        }
+        return payload;
+      }),
     );
     expect(summary?.suspendedAt).toEqual(
       project((key) => entry(key)?.suspendedAt),
@@ -1649,6 +1658,17 @@ describe('summary compatibility', () => {
             rejected: [],
           });
         if (mode === 'nested-1' || mode === 'nested-2') {
+          const step = mode === 'nested-1' ? 'inner' : 'middle';
+          expect(summary?.suspendPayload).toEqual({
+            [step]: {
+              reason: 'nested',
+              [SUSPENSION_DEADLINE_PAYLOAD_KEY]: 900_000,
+              [MASTRA_WORKFLOW_META_KEY]: {
+                path: mode === 'nested-1' ? ['gate'] : ['inner', 'gate'],
+                runId: expect.any(String),
+              },
+            },
+          });
           const deadlines = suspensionDeadlinesOf(summary as RunSummary);
           expect(deadlines.entries).toEqual([]);
           expect(deadlines.rejected).toEqual([
@@ -2638,8 +2658,9 @@ describe('RunnerRuntime run state SQLite cannot store', () => {
     const persist = f.workflows.persistWorkflowSnapshot.bind(f.workflows);
     vi.spyOn(f.workflows, 'persistWorkflowSnapshot').mockImplementation(
       async (args) => {
-        await persist(args);
+        const written = await persist(args);
         landed.push(args.snapshot.status);
+        return written;
       },
     );
 
@@ -6157,7 +6178,7 @@ describe('RunnerRuntime run lifecycle', () => {
         ] as Record<string, unknown> | undefined;
         if (
           !droppedIntent &&
-          input.snapshot.status === 'success' &&
+          input.snapshot.status === 'canceled' &&
           lifecycle?.transitionIntent
         ) {
           droppedIntent = true;
@@ -6166,6 +6187,7 @@ describe('RunnerRuntime run lifecycle', () => {
             ...input,
             snapshot: {
               ...input.snapshot,
+              status: 'success',
               requestContext: {
                 ...input.snapshot.requestContext,
                 'flowsafe.runLifecycle': staleLifecycle,
@@ -6178,7 +6200,6 @@ describe('RunnerRuntime run lifecycle', () => {
     });
     const { runtime, entered, release } = heldRuntime({
       storage,
-      cancelNoop: true,
     });
     const starting = runtime.start('held-workflow', {
       runId: 'stale-success-intent-repair',
@@ -6194,7 +6215,7 @@ describe('RunnerRuntime run lifecycle', () => {
       ),
     ).resolves.toBe(true);
     release();
-    await expect(starting).resolves.toMatchObject({ status: 'success' });
+    await expect(starting).resolves.toMatchObject({ status: 'canceled' });
     expect(droppedIntent).toBe(true);
 
     const repaired = await workflows.loadWorkflowSnapshot({
@@ -9004,7 +9025,7 @@ describe('Runtime activation', () => {
               entered.resolve();
               await release.promise;
             }
-            await persist(input);
+            return persist(input);
           },
         );
       }
@@ -9957,7 +9978,7 @@ describe('Runtime activation', () => {
         f.workflow.options.shouldPersistSnapshot = () => false;
       if (mode === 'swallow')
         vi.spyOn(f.workflows, 'persistWorkflowSnapshot').mockResolvedValueOnce(
-          undefined,
+          true,
         );
       if (mode === 'reject')
         vi.spyOn(f.capability.database, 'batch').mockRejectedValueOnce(
@@ -12987,6 +13008,89 @@ function abortableApp(
 }
 
 describe('RunnerRuntime leg liveness touch', () => {
+  it.each([
+    'cancelled',
+    'timed_out',
+  ] as const)('finishes once with the decided status for %s between steps', async (status) => {
+    const { storage } = await d1Storage();
+    const leg = abortableApp(storage);
+    const onFinish = vi.fn();
+    const statuses: string[] = [];
+    leg.workflow.options.onFinish = onFinish;
+    leg.workflow.options.shouldPersistSnapshot = ({ workflowStatus }) => {
+      statuses.push(workflowStatus);
+      return true;
+    };
+    const store = await storage.getStore('workflows');
+    assert(store);
+    const persist = store.persistWorkflowSnapshot.bind(store);
+    const boundary = deferredSignal();
+    const proceed = deferredSignal();
+    let held = false;
+    vi.spyOn(store, 'persistWorkflowSnapshot').mockImplementation(
+      async (input) => {
+        const result = await persist(input);
+        if (
+          !held &&
+          input.snapshot.status === 'running' &&
+          input.snapshot.context?.hold?.status === 'success'
+        ) {
+          held = true;
+          boundary.resolve();
+          await proceed.promise;
+        }
+        return result;
+      },
+    );
+    const started = leg.app.runtime.start(WORKFLOW_ID, {
+      runId: RUN_ID,
+      inputData: {},
+    });
+    onTestFinished(async () => {
+      leg.release.resolve();
+      proceed.resolve();
+      await started.catch(() => undefined);
+    });
+    await leg.entered.promise;
+    leg.release.resolve();
+    await boundary.promise;
+    await leg.app.runtime.cancelActiveExecution(WORKFLOW_ID, RUN_ID, status, [
+      { kind: 'human', id: 'operator-1' },
+    ]);
+    proceed.resolve();
+    await expect(started).resolves.toMatchObject({ status: 'canceled' });
+    expect(leg.observed.afterRuns).toBe(0);
+    expect(onFinish).toHaveBeenCalledTimes(1);
+    expect(onFinish).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'canceled' }),
+    );
+    expect(statuses).toContain('canceled');
+    expect(statuses).not.toContain('waiting');
+  });
+
+  it.each([
+    { onLost: 1 },
+    { onLost: () => undefined },
+  ])('refuses a malformed execution lease without retaining an active run: %j', async (executionLease) => {
+    const leg = abortableApp(new InMemoryStore({ id: 'invalid-lease' }));
+    leg.release.resolve();
+    await expect(
+      leg.app.runtime.start(WORKFLOW_ID, {
+        runId: RUN_ID,
+        inputData: {},
+        executionLease:
+          executionLease as unknown as StartRunOptions['executionLease'],
+      }),
+    ).rejects.toBeInstanceOf(InvalidRunRequestError);
+    expect(leg.app.runtime.isRunActive(WORKFLOW_ID, RUN_ID)).toBe(false);
+    await expect(
+      leg.app.runtime.start(WORKFLOW_ID, {
+        runId: RUN_ID,
+        inputData: {},
+      }),
+    ).resolves.toMatchObject({ status: 'success' });
+  });
+
   /** Starts a leg that stays in `hold` until the test ends or releases it. */
   function startHeldLeg(
     storage: MastraCompositeStore,

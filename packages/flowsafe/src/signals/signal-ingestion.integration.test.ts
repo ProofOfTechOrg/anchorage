@@ -10,6 +10,7 @@ import {
   AGENT_AUDIT_CONTEXT_KEY,
   AuditLogger,
   createContentPolicyGate,
+  createSignalRenderCompatProcessor,
   denyPatterns,
 } from '@proofoftech/breakwater';
 import { assert, describe, expect, it, vi } from 'vitest';
@@ -229,6 +230,9 @@ function reserveAgent(accepted?: Promise<unknown>) {
   );
   const agent = {
     id: 'reserve',
+    __listLLMRequestProcessors: async () => [
+      createSignalRenderCompatProcessor(),
+    ],
     [RUNTIME_DRIVEN_AGENT]: true,
     getMemory: () => ({ saveMessages: vi.fn() }),
     sendSignal,

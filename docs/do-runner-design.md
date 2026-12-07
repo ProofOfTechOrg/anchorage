@@ -104,7 +104,7 @@ Send `POST /runs/:workflowId/:runId/pause` with `{ "reason": "operator requested
 
 The current top-level graph entry finishes before the run pauses. A parallel group, branch, loop, `foreach`, or nested workflow counts as one entry. When the engine persists a boundary with another entry remaining, Flowsafe saves the finished entry's progress and stops the leg before the next entry starts. A workflow that filters out its running snapshots with `shouldPersistSnapshot` can leave a request pending until it completes.
 
-A request against a suspended run keeps the suspension and its approval binding. The pause takes effect at the first eligible boundary Mastra persists after resume. Mastra 1.73.0 can skip the top-level boundary when resuming inside a parallel group or branch, so the pause can take effect after a later entry. A suspension inside `foreach` rejects new pause requests with `PAUSE_UNSUPPORTED`. An intent recorded earlier stays pending through a `foreach` resume leg and can take effect at the first boundary of a later eligible leg.
+A request against a suspended run keeps the suspension and its approval binding. The pause takes effect at the first eligible boundary Mastra persists after resume. Mastra can skip the top-level boundary when resuming inside a parallel group or branch, so the pause can take effect after a later entry. A suspension inside `foreach` rejects new pause requests with `PAUSE_UNSUPPORTED`. An intent recorded earlier stays pending through a `foreach` resume leg and can take effect at the first boundary of a later eligible leg.
 
 Storage without the fenced workflow capability and agent-target runs also return `PAUSE_UNSUPPORTED`.
 

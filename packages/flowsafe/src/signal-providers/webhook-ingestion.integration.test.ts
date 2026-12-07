@@ -9,6 +9,7 @@
 import { Agent } from '@mastra/core/agent';
 import { Mastra } from '@mastra/core/mastra';
 import { MockMemory } from '@mastra/core/memory';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
 import { describe, expect, it } from 'vitest';
 
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
@@ -65,7 +66,7 @@ async function githubSign(secret: string, body: string): Promise<string> {
 // structural content policy the thread routes accept.
 async function wireWebhookChain(
   contentPolicy?: SignalContentPolicy,
-  options: { recordOnly?: boolean } = {},
+  options: { recordOnly?: boolean; compatible?: boolean } = {},
 ) {
   // #given — one shared D1 with the composed signal domains
   const d1 = sqliteUnitDatabase(openSqlite()) as never;
@@ -78,6 +79,8 @@ async function wireWebhookChain(
   const bareAgent = new Agent({
     id: 'sig-agent',
     name: 'sig-agent',
+    inputProcessors:
+      options.compatible === false ? [] : [createSignalRenderCompatProcessor()],
     instructions: 'webhook delivery target',
     model: 'openai/gpt-4o-mini', // never invoked — no LLM in this proof
     memory: new MockMemory(),
@@ -186,6 +189,26 @@ async function signedWebhook(): Promise<Request> {
 }
 
 describe('webhook ingestion — full chain (router → topology → thread DO → inbox)', () => {
+  it.each([
+    true,
+    false,
+  ])('defers a signed webhook without storing a notification when render compatibility is missing (record only: %s)', async (recordOnly) => {
+    const { router, threadId, notifications } = await wireWebhookChain(
+      undefined,
+      { recordOnly, compatible: false },
+    );
+
+    const response = await router(await signedWebhook());
+
+    expect(response?.status).toBe(503);
+    expect(await response?.json()).toMatchObject({
+      matched: 1,
+      delivered: 0,
+      deferred: 1,
+    });
+    expect(await notifications.listNotifications({ threadId })).toEqual([]);
+  });
+
   it('lands a signed webhook in mastra_notifications, keyed to the subscribed thread', async () => {
     const { router, threadId, notifications } = await wireWebhookChain();
 

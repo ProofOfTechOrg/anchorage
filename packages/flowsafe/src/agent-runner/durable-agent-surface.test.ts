@@ -84,27 +84,38 @@ const blockedEntries = Object.keys(BLOCKED_RUN_ENTRIES) as ReadonlyArray<
  * outside DurableAgent.prototype.
  */
 const blockedOnAgentPrototype = [
+  '__abortLocalRun',
+  '__abortRunAcknowledged',
+  '__abortThreadStreamAcrossProcesses',
+  '__inheritMastraForFork',
   '__setThreadRuntimeAgent',
+  'abortRunStream',
+  'abortThreadStream',
   'approveNetworkToolCall',
+  'approveToolCall',
+  'approveToolCallGenerate',
   'declineNetworkToolCall',
+  'declineToolCall',
+  'declineToolCallGenerate',
+  'deleteRunSnapshots',
   'discoverThreadPeers',
   'generateLegacy',
+  'listActiveRuns',
   'listActiveThreadRuns',
   'listSuspendedRuns',
   'network',
+  'recover',
+  'recoverActiveRuns',
+  'recoverResume',
+  'resume',
+  'resumeGenerate',
   'resumeNetwork',
+  'resumeStream',
   'sendToolApproval',
   'streamLegacy',
 ] as const;
 
-/**
- * The blocked entries that ARE own members of DurableAgent.prototype — this
- * inventory's share of the partition: own overrides that THROW, each for the
- * reason its BLOCKED_RUN_ENTRIES entry gives. Core calls deleteRunSnapshots
- * only from the base executeWorkflow, resume() and recover(), which this class
- * overrides or refuses, and recoverActiveRuns reaches it through recover()
- * alone.
- */
+/** Blocked members owned by DurableAgent.prototype. */
 const blockedByRunner = blockedEntries.filter(
   (method) => !(blockedOnAgentPrototype as readonly string[]).includes(method),
 );
@@ -127,18 +138,28 @@ const nonExecution = [
   '__fork',
   '__getEditorConfig',
   '__getGoalConfig',
+  '__getMaxProcessorRetries',
+  '__getMaxRetriesConfigured',
+  // Resolves and prepares models, including dynamic model functions, as
+  // getModel does; starts no run.
+  '__getModelAndModelList',
   '__getOverridableFields',
   // Returns the wrapped agent's configured sub-agents, whose own stream() and
   // generate() run outside RunnerRuntime and carry none of this class's
   // refusals.
   '__getStaticAgents',
+  '__getStreamBus',
+  '__hasFixedMemory',
   '__hasSubAgentsConfigured',
   // Delegates the LLM-request processor listing to the wrapped agent; starts
   // no run.
   '__listLLMRequestProcessors',
+  '__resetToOriginalModel',
   // May call the wrapped agent's configured errorProcessors function and
   // instantiate defaults; returns processors without running them.
   '__resolveRunErrorProcessors',
+  '__setKnowledge',
+  '__setLogger',
   // Writes in-memory raw-config metadata on the wrapped agent for tracing,
   // snapshots and the blocked resume/recover paths; starts nothing.
   '__setRawConfig',
@@ -151,24 +172,14 @@ const nonExecution = [
   // Agent-level members. isDurableAgentLike and Mastra.addAgent read this getter,
   // so it cannot throw.
   'agent',
+  'agentForExecution',
   'browser',
   'cache',
   'cleanupTimeoutMs',
   'constructor',
-  // Compiles an unregistered loop workflow without starting a run. Its
-  // createRun() can mint a run id and start execution outside RunnerRuntime.
-  'createWorkflow',
   'disableBackgroundTasks',
-  // Publishes an error onto a caller-named run's feed; the runner uses it for
-  // terminal errors.
-  'emitError',
-  // The fire-and-forget form of emitError, used by core's failure paths; it
-  // publishes onto a run's feed without starting a run.
-  'emitErrorInBackground',
+  'durable',
   'enableBackgroundTasks',
-  // Starts execution workers only for the evented engine; this class's
-  // workflowEngine is the constant default, so this call starts nothing.
-  'ensureEngineWorkersStarted',
   'getBackgroundTasksConfig',
   // Returns the wrapped agent's channels, whose dispatch target is that agent.
   // Inbound messages reach its sendMessage, and approvals reach its
@@ -195,6 +206,7 @@ const nonExecution = [
   // getWorkflow reason names.
   'getDurableWorkflows',
   'getInstructions',
+  'getKnowledge',
   // Returns the wrapped agent's LLM wrapper, whose stream() runs the multi-step
   // model loop with the caller's tools and run id outside RunnerRuntime. It
   // does not apply the agent's instructions, memory or processors.
@@ -206,6 +218,11 @@ const nonExecution = [
   'getMetadata',
   'getModel',
   'getModelList',
+  // Returns this agent's pubsub, which keys the thread runtime's state. The
+  // runtime's listActiveThreadRuns(pubsub) exposes the unscoped run identities
+  // that the runner's blocked member refuses.
+  'getPubSub',
+  'getScopes',
   'getSkill',
   'getToolPayloadTransform',
   'getTracingPolicy',
@@ -218,7 +235,6 @@ const nonExecution = [
   // runtime's refusal; the runner reads this getter, so it cannot throw.
   'getWorkflow',
   'getWorkspace',
-  'guardrailLogger',
   'hasOwnBrowser',
   'hasOwnMemory',
   'hasOwnPubSub',
@@ -241,48 +257,25 @@ const nonExecution = [
   // create, start, restart, list and delete runs outside RunnerRuntime.
   'listWorkflows',
   'maxSteps',
-  // Reattaches to an existing run's pubsub replay; it cannot drive one.
-  'observe',
   // Returns the stream bus, normally a CachingPubSub over the agent-level
   // pubsub; publishing reaches its run-addressed abort and event topics. The
   // thread runtime also exposes state keyed by pubsub through the blocked
   // listActiveThreadRuns.
   'pubsub',
-  'pubsubInternal',
+  'reorderModels',
   'requestContextSchema',
-  // The remote abort primitive reached by the abort closures core returns
-  // with durable stream results.
-  'requestRemoteAbort',
   'resolveProcessorById',
-  // Returns the snapshot-persistence predicate createWorkflow compiles into
-  // the loop without writing or deleting snapshots.
-  'resolveShouldPersistSnapshot',
-  // Resolves and caches this class's constant default engine; starts no run or
-  // worker.
-  'resolveWorkflowEngine',
-  // runRegistry and runRegistryInternal expose this instance's live registry:
-  // unscoped run ids, live state by reference, and cleanup affecting isRunLive().
-  // Core execution uses private registry fields, and globalRunRegistry exposes
-  // the same runs isolate-wide; the runner reads runRegistryInternal.
+  'returnsDurableStreamResult',
   'runRegistry',
-  'runRegistryInternal',
   'setBrowser',
+  'storesRunsInJournal',
   'toRawConfig',
+  'updateModelInModelList',
   // Returns the voice getVoice returns, which reaches what that reason names.
   'voice',
-  // Probes the configured shouldPersistSnapshot predicate with synthetic
-  // statuses and logs warnings without persisting or starting a run.
-  'warnOnRiskyPersistencePolicy',
-  // Returns the constant default engine.
-  'workflowEngine',
 ] as const;
 
-const classified: readonly string[] = [
-  ...guardedByRunner,
-  ...guardedByDelegation,
-  ...blockedByRunner,
-  ...nonExecution,
-];
+const classified: readonly string[] = [...blockedByRunner, ...nonExecution];
 
 /**
  * ---------------------------------------------------------------------------
@@ -314,18 +307,25 @@ const agentSurface = Object.getOwnPropertyNames(Agent.prototype).filter(
  * which is what keeps that target this instance.
  */
 const delegatingToGuard = [
+  '__notifyBackgroundTaskFinished',
   // Registers this agent as a remote wake target, so an idle signal reaches
   // its guarded stream() with the pubsub-supplied run id. Containment comes from
   // executeWorkflow refusing ids without a #pendingStarts entry, since a
   // pubsub-supplied id can satisfy the caller-id pattern.
   'claimThreadOwnership',
+  // Core's timeout helper calls settleExecution, whose snapshot cleanup
+  // dispatches to the runner's refused deleteRunSnapshots override.
+  'installAbortWithTotalTimeout',
   'queueMessage',
+  'queueSignal',
   'resumeStreamUntilIdle',
   'sendMessage',
   'sendNotificationSignal',
   'sendSignal',
   'sendStateSignal',
   'sendStreamResume',
+  'settleExecution',
+  'streamUntilIdle',
   // Subscribes to the thread the caller names. Its listener
   // drains the thread's queued idle signals into the queuing agent's stream()
   // under the run id core mints when the signal is queued, so a signal this
@@ -344,45 +344,58 @@ const delegatingToGuard = [
  * applies here too. Read individually; the ones that LOOK execution-shaped
  * carry their reason inline.
  *
- * Not here: the base durable delegators DurableAgent shadows, which are not in
- * this surface at all — 'keeps the base durable delegators out of the
- * inherited surface' asserts that rather than trusting it.
- *
  */
 const agentNonExecution = [
   '__getDrainPendingSignals',
+  '__getEnqueuePendingSignal',
+  '__getExecutionEnginePolicy',
   '__getLogger',
-  '__getMaxProcessorRetries',
-  '__getMaxRetriesConfigured',
-  // Resolves and prepares models, including dynamic model functions, as
-  // getModel does; starts no run.
-  '__getModelAndModelList',
+  '__getNotificationConfig',
+  '__getPublishedRunOwner',
+  '__getReplayOwner',
+  '__getRunOwner',
+  '__getRunRecord',
+  '__getSubscribePendingSignals',
+  '__getSuspendedRunRequestContextValue',
+  '__hasDurableExecution',
+  '__initializeDurableExecution',
   '__isStoredVersionApplied',
   // Sets the stored-version flag without starting execution.
   '__markStoredVersionApplied',
+  '__ownsPlainStreamPublisher',
+  '__registerExecutionEnginePolicy',
   '__registerPrimitives',
-  '__resetToOriginalModel',
   // Run the processor chain, not an agent run.
   '__runInputProcessors',
   '__runOutputProcessors',
   '__runProcessInputStep',
+  '__subscribeToRunStream',
   '__supportsThreadSignalCancellation',
+  '__untilIdleHandlesBackgroundTask',
+  '__usesSharedRunLog',
+  '__validateStaticModelTimeoutSettings',
   'assertSupportsPreparedModels',
+  'attachStreamPublisher',
   // Removes queued signals by the caller's thread and signal ids, or by this
   // agent and queue owner. Core passes `this` rather than the thread-runtime
   // target, so cancellation does not redirect execution.
   'cancelQueuedMessages',
   // Objective read/write over thread state; drives nothing.
   'clearObjective',
+  'clearPubsubTopic',
   // Returns a processor workflow registered on this agent's Mastra. Its
   // `mastra` accessor reaches what getMastraInstance below names.
   'combineProcessorsIntoWorkflow',
   // Includes the tools listAgentTools and listWorkflowTools build, with the
   // execution capabilities their reasons name.
   'convertTools',
+  'coverMemory',
   'deriveSubAgentBackgroundConfig',
-  // Field accessor for the durable flag.
-  'durable',
+  // Publishes an error onto a caller-named run's feed; the runner uses it for
+  // terminal errors.
+  'emitError',
+  'executionEngine',
+  'fenceRunPubSub',
   // Filters the message list for title generation without starting a run.
   'filterUiMessagesByThread',
   'formatMessagePartsForTitle',
@@ -413,16 +426,15 @@ const agentNonExecution = [
   // Returns a ProcessorRunner holding the processor workflows
   // combineProcessorsIntoWorkflow builds, which reach what its reason names.
   'getProcessorRunner',
-  // Returns this agent's pubsub, which keys the thread runtime's state. The
-  // runtime's listActiveThreadRuns(pubsub) exposes the unscoped run identities
-  // that the runner's blocked member refuses.
-  'getPubSub',
   'getSkillsProcessors',
   'getSubAgentToolSchemas',
+  'getThreadRunTarget',
   // Calls convertTools and returns the execution capabilities its reason
   // names.
   'getToolsForExecution',
   'getWorkspaceInstructionsProcessors',
+  'guardrailLogger',
+  'hasResumableStreams',
   'isModelFallbacks',
   // Builds tools whose execute starts a sub-agent's generate() or stream()
   // with a minted run id, or resumes the caller's run id. A plain sub-agent
@@ -432,6 +444,7 @@ const agentNonExecution = [
   'listBrowserTools',
   'listClientTools',
   'listInputProcessorLoadedTools',
+  'listKnowledgeTools',
   'listMemoryTools',
   // listResolvedInputProcessors and listResolvedOutputProcessors return the
   // processor workflow combineProcessorsIntoWorkflow builds, which reaches what
@@ -439,15 +452,24 @@ const agentNonExecution = [
   'listResolvedInputProcessors',
   'listResolvedLLMRequestProcessors',
   'listResolvedOutputProcessors',
+  'listSignalProviders',
   'listSkillTools',
   'listToolsets',
   // Builds tools whose execute creates a workflow run using the caller's id
   // or a minted one, then starts or resumes it outside RunnerRuntime.
   'listWorkflowTools',
   'listWorkspaceTools',
+  'loadLatestMessageListState',
+  'loadRecalledMessages',
   'normalizeModelFallbacks',
+  // Reattaches to an existing run's pubsub replay; it cannot drive one.
+  'observe',
+  'owningReaderTerminal',
   'prepareModels',
-  'reorderModels',
+  'redeliverDeadlineError',
+  // The remote abort primitive reached by the abort closures core returns
+  // with durable stream results.
+  'requestRemoteAbort',
   // The authorization gate itself, not an entry point through it.
   'requireAgentExecutionFGA',
   'resolveFallbackDynamic',
@@ -466,22 +488,24 @@ const agentNonExecution = [
   'resolveTitleGenerationConfig',
   'resolveTitleInstructions',
   'resolveToolHooks',
+  'scheduleReaderCleanup',
   'setObjective',
   'stripParentToolParts',
   // Registers a listener for queued-message counts on the caller's thread
   // without starting a run.
   'subscribeThreadEvents',
-  'updateModelInModelList',
   'updateObjectiveOptions',
   // Edits the label, title and metadata on an existing ownership claim's
   // advertisement. It cannot change the id or sourceId or redirect execution,
   // and run paths do not read the edited fields.
   'updateThreadPeerAdvertisement',
+  'workflowEngine',
   'wrapToolWithHooks',
   'wrapToolsWithHooks',
 ] as const;
 
 const agentClassified: readonly string[] = [
+  ...guardedByRunner,
   ...blockedOnAgentPrototype,
   ...delegatingToGuard,
   ...agentNonExecution,
@@ -783,9 +807,9 @@ async function registerWithSpies<TAgent extends DurableAgent>(
 function registryFor(agent: FlowsafeDurableAgent): ExtendedRunRegistry {
   return (
     agent as unknown as {
-      readonly runRegistryInternal: ExtendedRunRegistry;
+      readonly runRegistry: ExtendedRunRegistry;
     }
-  ).runRegistryInternal;
+  ).runRegistry;
 }
 
 /** `deleteRunSnapshots` is protected on the base; reach it the way core does. */
@@ -802,6 +826,32 @@ const blockedCalls: ReadonlyArray<{
   method: keyof typeof BLOCKED_RUN_ENTRIES;
   invoke: (agent: FlowsafeDurableAgent) => Promise<unknown>;
 }> = [
+  {
+    method: 'recoverResume',
+    invoke: (agent) => agent.recoverResume({ runId: RUN_ID }),
+  },
+  {
+    method: '__inheritMastraForFork',
+    invoke: async (agent) => agent.__inheritMastraForFork({} as Mastra),
+  },
+  {
+    method: '__abortThreadStreamAcrossProcesses',
+    invoke: (agent) =>
+      agent.__abortThreadStreamAcrossProcesses({
+        threadId: 'thread-1',
+        resourceId: 'resource-1',
+        localOnly: true,
+      }),
+  },
+  {
+    method: '__abortRunAcknowledged',
+    invoke: (agent) => agent.__abortRunAcknowledged(RUN_ID),
+  },
+  {
+    method: '__abortLocalRun',
+    invoke: async (agent) =>
+      protectedEntry(agent, '__abortLocalRun').call(agent, RUN_ID),
+  },
   { method: 'recover', invoke: (agent) => agent.recover(RUN_ID) },
   {
     method: 'recoverActiveRuns',
@@ -1146,27 +1196,6 @@ describe('FlowsafeDurableAgent prototype surface inventory', () => {
     }
   });
 
-  it('keeps the base durable delegators out of the inherited surface', () => {
-    // #given core also defines the delegators below on Agent as standalone
-    // members. DurableAgent shadows them, so they never reach this instance
-    // through the base — assert that rather than trusting it, because if core
-    // ever stopped shadowing one, the base delegator would become a live
-    // unguarded path.
-    for (const method of [
-      'listActiveRuns',
-      'observe',
-      'prepare',
-      'recover',
-      'recoverActiveRuns',
-      'resume',
-    ]) {
-      expect(
-        agentSurface,
-        `${method}() is no longer shadowed by DurableAgent, so the base Agent delegator is now reachable on this instance — read it and classify it`,
-      ).not.toContain(method);
-    }
-  });
-
   it('overrides every blocked Agent-level member and no delegator', () => {
     // #then the blocked ones must be OWN properties here: inherited from
     // Agent, they run core's implementation unrefused
@@ -1355,6 +1384,9 @@ describe('FlowsafeDurableAgent blocked recovery entry points', () => {
    * notes give, so what is worth asserting about them is that absence.
    */
   const vacuousByConstruction: readonly (keyof typeof BLOCKED_RUN_ENTRIES)[] = [
+    '__inheritMastraForFork',
+    '__abortThreadStreamAcrossProcesses',
+    '__abortLocalRun',
     '__registerMastra',
     '__setDeclaredSchedules',
     '__setMastra',

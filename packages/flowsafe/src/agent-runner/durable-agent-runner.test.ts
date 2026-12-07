@@ -15,6 +15,7 @@ import {
   DurableAgent,
   type DurableAgenticWorkflowInput,
   type ExtendedRunRegistry,
+  getRunRegistryEntry,
   globalRunRegistry,
   type RunRegistryEntry,
 } from '@mastra/core/agent/durable';
@@ -119,6 +120,7 @@ function fakeRuntime(
   } = {},
 ) {
   const registered: string[] = [];
+  let registryMastra: Mastra | undefined;
   const registerAgent = vi.fn();
   const register = vi.fn((wf: { id: string }) => {
     registered.push(wf.id);
@@ -151,6 +153,7 @@ function fakeRuntime(
     },
   );
   const runtime = {
+    registryMastra: () => (registryMastra ??= new Mastra()),
     registerAgent,
     register,
     workflowIds,
@@ -214,9 +217,9 @@ function actorContext(role: Role = 'operator'): RequestContext {
 function registryFor(agent: FlowsafeDurableAgent): ExtendedRunRegistry {
   return (
     agent as unknown as {
-      readonly runRegistryInternal: ExtendedRunRegistry;
+      readonly runRegistry: ExtendedRunRegistry;
     }
-  ).runRegistryInternal;
+  ).runRegistry;
 }
 
 function evictCoreRunEntry(fillers: string[]): void {
@@ -1648,7 +1651,7 @@ describe('agent bridge capture', () => {
     const persistence = vi
       .spyOn(f.workflows, 'persistWorkflowSnapshot')
       .mockImplementation(async (input) => {
-        await persist(input);
+        const written = await persist(input);
         if (
           loseReceipt &&
           input.workflowName === workflow.id &&
@@ -1659,6 +1662,7 @@ describe('agent bridge capture', () => {
           lostReceipts++;
           throw fault;
         }
+        return written;
       });
     const streams: Array<Awaited<ReturnType<typeof f.agent.stream>>> = [];
     const nativeStream = f.agent.stream.bind(f.agent);
@@ -2460,6 +2464,9 @@ describe('createFlowsafeDurableAgent', () => {
     }
 
     const refusedOptions = [
+      ['model', 'openai/gpt-4o-mini'],
+      ['scopes', []],
+      ['stepOwner', {}],
       ['structuredOutput', { schema: z.object({ answer: z.string() }) }],
       ['errorProcessors', []],
       ['clientTools', {}],
@@ -2487,6 +2494,72 @@ describe('createFlowsafeDurableAgent', () => {
       ['maxProcessorRetries', 3],
       ['eagerToolExecution', true],
     ] as const;
+
+    it.each(
+      (
+        ['stream', 'streamUntilPersisted', 'generate', 'prepare'] as const
+      ).flatMap((method) =>
+        [
+          'mastra__scopes',
+          'mastra__threadId',
+          '__mastra_runDeadline',
+          '__mastra_requireToolApproval',
+        ].map((key) => ({ method, key })),
+      ),
+    )('refuses reserved context $key on $method before core dispatch', async ({
+      method,
+      key,
+    }) => {
+      const { durable, core } = guardedCore(
+        method === 'streamUntilPersisted' ? 'stream' : method,
+      );
+      const requestContext = actorContext();
+      requestContext.set(key, 'forged');
+      const options = { runId: 'run-1', requestContext };
+      const pending =
+        method === 'streamUntilPersisted'
+          ? durable.streamUntilPersisted(
+              'hello',
+              options,
+              'operator-1',
+              'human',
+              undefined,
+              undefined,
+              undefined,
+              startAuthority(),
+            )
+          : durable[method]('hello', options);
+      await expectRefusedBeforeCore(pending, core, `reserved key '${key}'`);
+    });
+
+    it('isolates caller context from core state while accepting the core re-entry context', async () => {
+      const { durable, core } = guardedCore('stream');
+      const requestContext = actorContext();
+      await durable.stream('hello', { runId: 'run-1', requestContext });
+      const executionContext = core.mock.calls[0]?.[1]?.requestContext;
+      expect(executionContext).toBeInstanceOf(RequestContext);
+      expect(executionContext).not.toBe(requestContext);
+      expect(executionContext?.get(ACTOR_CONTEXT_KEY)).toEqual(
+        requestContext.get(ACTOR_CONTEXT_KEY),
+      );
+      executionContext?.set('mastra__durableExecutions', { 'run-1': {} });
+      expect(requestContext.has('mastra__durableExecutions')).toBe(false);
+      await durable.stream('queued', {
+        runId: 'run-2',
+        requestContext: executionContext,
+        _detachObserverOnCancel: true,
+      });
+      expect(core.mock.calls[1]?.[1]?.requestContext).toBe(executionContext);
+      expect(core.mock.calls[1]?.[1]?._detachObserverOnCancel).toBe(true);
+
+      core.mockClear();
+      requestContext.set('mastra__scopes', ['resource:forged']);
+      await expectRefusedBeforeCore(
+        durable.stream('hello', { runId: 'run-3', requestContext }),
+        core,
+        "reserved key 'mastra__scopes'",
+      );
+    });
 
     it.each([
       { method: 'stream', coreMethod: 'stream' },
@@ -3906,6 +3979,82 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     vi.restoreAllMocks();
   });
 
+  it('refuses a foreign live run across two runtimes without replacing its entry', async () => {
+    const firstRuntime = new RunnerRuntime({
+      storage: new InMemoryStore({ id: 'registry-first' }),
+      pubsub: new EventEmitterPubSub(),
+    });
+    const secondRuntime = new RunnerRuntime({
+      storage: new InMemoryStore({ id: 'registry-second' }),
+      pubsub: new EventEmitterPubSub(),
+    });
+    const first = createFlowsafeDurableAgent({
+      agent: testAgent(),
+      runtime: firstRuntime,
+      cache: false,
+    });
+    const second = createFlowsafeDurableAgent({
+      agent: testAgent(),
+      runtime: secondRuntime,
+      cache: false,
+    });
+    const runId = 'foreign-live-run';
+    vi.spyOn(firstRuntime, 'start').mockResolvedValue({
+      runId,
+      status: 'suspended',
+      suspended: [['gate']],
+    });
+    const secondStart = vi.spyOn(secondRuntime, 'start');
+    vi.spyOn(secondRuntime, 'authoritativeStatus').mockResolvedValue(null);
+    const secondExecution = vi.fn();
+    vi.spyOn(secondRuntime, 'resume').mockImplementation(
+      async (_workflowId, id, options) => {
+        await options?.prepareExecution?.(new RequestContext(), undefined);
+        secondExecution();
+        return { runId: id, status: 'success' };
+      },
+    );
+    const observe = vi.spyOn(second, 'observe');
+    const output = await first.streamUntilPersisted(
+      'hello',
+      { runId },
+      'operator-1',
+      'human',
+      undefined,
+      undefined,
+      undefined,
+      startAuthority(),
+    );
+    try {
+      const entry = globalRunRegistry.get(runId);
+      expect(entry?.mastra).toBe(first.getWorkflow().mastra);
+      expect(getRunRegistryEntry(runId, firstRuntime.registryMastra())).toBe(
+        entry,
+      );
+      expect(
+        getRunRegistryEntry(runId, secondRuntime.registryMastra()),
+      ).toBeUndefined();
+
+      await expect(
+        second.stream('duplicate', { runId }),
+      ).rejects.toBeInstanceOf(InvalidRunRequestError);
+      await expect(
+        second.resumeViaRuntime({ runId, requestedBy: 'reviewer-1' }),
+      ).rejects.toBeInstanceOf(InvalidRunRequestError);
+
+      expect(globalRunRegistry.get(runId)).toBe(entry);
+      expect(registryFor(first).has(runId)).toBe(true);
+      expect(registryFor(second).has(runId)).toBe(false);
+      expect(secondStart).not.toHaveBeenCalled();
+      expect(secondExecution).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+    } finally {
+      output.cleanup();
+      registryFor(first).clear();
+      registryFor(second).clear();
+    }
+  });
+
   it('prepares guarded durable registries without error processors', async () => {
     const agent = createFlowsafeDurableAgent({
       agent: guardedTestAgent(),
@@ -4154,6 +4303,7 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(instanceEntry?.inputProcessors?.map(({ id }) => id)).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'application-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -4162,6 +4312,7 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(globalEntry?.inputProcessors?.map(({ id }) => id)).toEqual([
       'breakwater-rbac',
       'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
       'application-input',
       'breakwater-input-assets',
       'breakwater-client-tool-output',
@@ -4169,9 +4320,17 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     ]);
     expect(
       instanceEntry?.llmRequestInputProcessors?.map(({ id }) => id),
-    ).toEqual(['breakwater-client-tool-outcome-recorder', 'application-input']);
+    ).toEqual([
+      'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
+      'application-input',
+    ]);
     expect(globalEntry?.llmRequestInputProcessors?.map(({ id }) => id)).toEqual(
-      ['breakwater-client-tool-outcome-recorder', 'application-input'],
+      [
+        'breakwater-client-tool-outcome-recorder',
+        'signal-render-compat',
+        'application-input',
+      ],
     );
     expect(instanceEntry?.outputProcessors?.map(({ id }) => id)).toEqual([
       'application-output',
@@ -4428,6 +4587,39 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
     expect(processLLMRequest).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses unguarded rehydration when a host memory-named processor precedes an error-processor resolution failure', async () => {
+    const rawAgent = new Agent({
+      id: 'raw-writer',
+      name: 'Raw writer',
+      instructions: 'Answer the request.',
+      model: 'openai/gpt-4o-mini',
+    });
+    const { runtime, resumeExecution } = fakeRuntime();
+    const agent = createFlowsafeDurableAgent({ agent: rawAgent, runtime });
+    const observe = vi.spyOn(agent, 'observe').mockResolvedValue({
+      output: { id: 'rehydrated' },
+    } as never);
+    const resolutionFailure = new Error('error processor resolution failed');
+    vi.spyOn(rawAgent, 'listInputProcessors').mockResolvedValue([
+      { id: 'breakwater-memory', processInput: ({ messages }) => messages },
+    ]);
+    vi.spyOn(rawAgent, '__resolveRunErrorProcessors').mockRejectedValue(
+      resolutionFailure,
+    );
+
+    await expect(
+      agent.resumeViaRuntime({
+        runId: 'run-raw',
+        requestedBy: 'reviewer-1',
+      }),
+    ).rejects.toThrow(resolutionFailure);
+
+    expect(resumeExecution).not.toHaveBeenCalled();
+    expect(observe).not.toHaveBeenCalled();
+    expect(registryFor(agent).has('run-raw')).toBe(false);
+    expect(globalRunRegistry.has('run-raw')).toBe(false);
+  });
+
   it.each([
     ['missing actor', undefined],
     ['disallowed actor', 'viewer' as const],
@@ -4642,6 +4834,54 @@ describe('FlowsafeDurableAgent thread runtime registration and rehydration', () 
 });
 
 describe('FlowsafeDurableAgent.executeWorkflow failed run', () => {
+  it('publishes a failed start terminal error before settling its execution claim', async () => {
+    const { runtime, start } = fakeRuntime();
+    const agent = createFlowsafeDurableAgent({ agent: testAgent(), runtime });
+    let claimSettled = false;
+    let settled: Promise<unknown> | undefined;
+    start.mockImplementation(async () => {
+      const fence = registryFor(agent).get('run-1')?.executionFence;
+      assert(fence);
+      settled = fence.whenSettled.then(() => {
+        claimSettled = true;
+      });
+      return { runId: 'run-1', status: 'failed', error: 'boom' } as never;
+    });
+    const executable = agent as unknown as {
+      emitError: (runId: string, error: Error) => Promise<void>;
+    };
+    const publish = executable.emitError.bind(agent);
+    const settlementAtPublication: boolean[] = [];
+    vi.spyOn(executable, 'emitError').mockImplementation(
+      async (runId, error) => {
+        settlementAtPublication.push(claimSettled);
+        await publish(runId, error);
+      },
+    );
+
+    const result = await agent.streamUntilPersisted(
+      'hello',
+      { runId: 'run-1' },
+      'operator-1',
+      'human',
+      undefined,
+      undefined,
+      undefined,
+      startAuthority(),
+    );
+    try {
+      await result.output.consumeStream();
+      await settled;
+      expect(settlementAtPublication).toEqual([false]);
+      expect(claimSettled).toBe(true);
+    } finally {
+      result.cleanup();
+      registryFor(agent).clear();
+      globalRunRegistry.clear();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('emits an error onto the stream when the run fails', async () => {
     // #given a runtime whose start() resolves to a failed run
     const { runtime } = fakeRuntime({
@@ -4995,6 +5235,92 @@ describe('FlowsafeDurableAgent abort of the model and tool calls in flight', () 
     await expect(leg).resolves.toMatchObject({ runId: RUN_ID });
     expect(await h.runtime.status(h.workflowId, RUN_ID)).toMatchObject({
       status: 'failed',
+    });
+    expect(h.observed.modelCalls).toBe(1);
+  });
+
+  it('ends a start leg total deadline through the failed model step', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = await heldToolAgent({ totalMs: TOTAL_BUDGET_MS });
+    let execution: ReturnType<RunnerRuntime['start']> | undefined;
+    h.start.mockImplementation((workflowId, options) => {
+      execution = RunnerRuntime.prototype.start.call(
+        h.runtime,
+        workflowId,
+        options,
+      );
+      void execution.catch(() => undefined);
+      return execution;
+    });
+    const leg = h.startLeg();
+    await h.entered.promise;
+    await vi.advanceTimersByTimeAsync(TOTAL_BUDGET_MS);
+    expect(h.observed.signal?.reason).toBeInstanceOf(MastraTimeoutError);
+    vi.useRealTimers();
+    h.release.resolve();
+    await expect(leg).rejects.toMatchObject({ name: 'MastraTimeoutError' });
+    assert(execution);
+    await expect(execution).resolves.toMatchObject({
+      status: 'success',
+      result: { stepResult: { reason: 'error' } },
+    });
+    expect(
+      await h.runtime.authoritativeStatus(h.workflowId, RUN_ID),
+    ).toMatchObject({ status: 'success' });
+    expect(h.observed.modelCalls).toBe(1);
+  });
+
+  it.each([
+    'DURABLE_AGENT_EXECUTION_SUPERSEDED',
+    'DURABLE_AGENT_EXECUTION_UNVERIFIED',
+    'DURABLE_AGENT_EXECUTION_ABANDONED',
+  ])('leaves a start leg interrupted on execution lease loss %s and recovers without executing it again', async (id) => {
+    const h = await heldToolAgent();
+    h.agent.getWorkflow().options.shouldPersistSnapshot = () => true;
+    let lose: ((error: Error) => void) | undefined;
+    h.start.mockImplementation((workflowId, options) => {
+      const lease = options.executionLease;
+      assert(lease);
+      const listen = lease.onLost.bind(lease);
+      vi.spyOn(lease, 'onLost').mockImplementation((listener) => {
+        lose = listener;
+        return listen(listener);
+      });
+      return RunnerRuntime.prototype.start.call(h.runtime, workflowId, options);
+    });
+    const leg = h.startLeg();
+    await h.entered.promise;
+    const before = h.sql
+      .prepare(
+        'SELECT * FROM mastra_workflow_snapshot ORDER BY workflow_name, run_id',
+      )
+      .all();
+    const lost = Object.assign(new Error('execution lease lost'), { id });
+    assert(lose);
+    lose(lost);
+    expect(h.observed.signal?.aborted).toBe(true);
+    expect(h.observed.signal?.reason).toBe(lost);
+    h.release.resolve();
+    await expect(leg).rejects.toBe(lost);
+    expect(
+      h.sql
+        .prepare(
+          'SELECT * FROM mastra_workflow_snapshot ORDER BY workflow_name, run_id',
+        )
+        .all(),
+    ).toEqual(before);
+    expect(
+      await h.runtime.authoritativeStatus(h.workflowId, RUN_ID),
+    ).toMatchObject({ status: 'running' });
+    await expect(
+      h.runtime.settleInterruptedRun(
+        h.workflowId,
+        RUN_ID,
+        Date.now() + 360_001,
+      ),
+    ).resolves.toMatchObject({
+      kind: 'interrupted',
+      summary: { status: 'failed', errorEnvelope: { code: 'INTERRUPTED' } },
     });
     expect(h.observed.modelCalls).toBe(1);
   });

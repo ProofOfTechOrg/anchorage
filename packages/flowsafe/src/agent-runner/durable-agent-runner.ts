@@ -32,9 +32,8 @@
 // #drainPendingSignals also clears failed-start state and requeues the signal.
 //
 // The runner's terminal refusal lets core consume a failed stream result and
-// complete thread cleanup. DurableAgent does not forward the wrapped agent's
-// notifications configuration, and if terminal error publication fails the
-// output can remain open until eviction or a host start.
+// complete thread cleanup. If terminal error publication fails the output can
+// remain open until eviction or a host start.
 //
 // Mastra.restartAllActiveWorkflowRuns is a separate host capability that can
 // reach core's processor-rebuild fallback. Agent.getLegacyHandler is
@@ -69,13 +68,19 @@ import {
   type DurableAgentConfig,
   type DurableAgenticWorkflowInput,
   type DurableAgentStreamOptions,
+  deleteRunRegistryEntry,
+  getRunRegistryEntry,
   globalRunRegistry,
   prepareForDurableExecution,
+  setRunRegistryEntry,
 } from '@mastra/core/agent/durable';
 import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { MastraTimeoutError } from '@mastra/core/loop';
 import type { Mastra } from '@mastra/core/mastra';
-import type { RequestContext } from '@mastra/core/request-context';
+import {
+  isReservedRequestContextKey,
+  RequestContext,
+} from '@mastra/core/request-context';
 import type { AnyWorkflow, WorkflowRunStatus } from '@mastra/core/workflows';
 
 import {
@@ -476,6 +481,22 @@ const GUARDED_REENTRY_REASON =
 // stream() with keys of its own. Absent compared keys pass because core merges
 // the guarded defaults into every run it registers.
 const GUARDED_DURABLE_CALL_OPTIONS = {
+  model: {
+    kind: 'refused',
+    why: "it replaces the guarded agent's configured model for this call",
+  },
+  scopes: {
+    kind: 'refused',
+    why: 'Mastra treats call scopes as trusted identity claims outside Breakwater authorization',
+  },
+  stepOwner: {
+    kind: 'refused',
+    why: 'execution-step ownership belongs to the runtime rather than the caller',
+  },
+  _detachObserverOnCancel: {
+    kind: 'allowed',
+    why: 'it detaches the reader on cancellation without changing execution or policy processing',
+  },
   structuredOutput: {
     kind: 'refused',
     why: 'Mastra parses and releases the structured object outside the output policies. Use createGuardedObjectWorkflow',
@@ -726,7 +747,25 @@ function guardedCallOptionMapper(
   defaults: GuardedDurableDefaults,
 ): DurableCallOptionMapper {
   const { maxSteps, toolChoice } = defaults;
+  // Core mutates execution contexts and reuses them in signal drains. Copies
+  // keep its reserved state separate from contexts the caller can reuse.
+  const executionContexts = new WeakSet<RequestContext>();
   return (key, value) => {
+    if (key === 'requestContext' && value !== undefined) {
+      const context = value as RequestContext;
+      if (executionContexts.has(context)) return context;
+      const entries = [...context.entries()];
+      for (const [contextKey] of entries) {
+        if (isReservedRequestContextKey(contextKey)) {
+          throw new TypeError(
+            `FlowsafeDurableAgent: requestContext may not carry the reserved key '${contextKey}'`,
+          );
+        }
+      }
+      const executionContext = new RequestContext<unknown>(entries);
+      executionContexts.add(executionContext);
+      return executionContext;
+    }
     if (key === '__proto__') {
       const why =
         "Mastra's option merge makes its value the prototype of the options it resolves";
@@ -808,6 +847,8 @@ export const BLOCKED_RUN_ENTRIES = {
     're-driving a persisted run bypasses run ownership, per-leg grant minting and the fail-closed registry rehydration',
   recoverActiveRuns:
     'bulk re-driving persisted runs bypasses run ownership and per-leg grant minting',
+  recoverResume:
+    'it enters the private standard-loop resume path with a stored resume claim, bypassing the public resume refusal and RunnerRuntime grant derivation',
   resume: RESUME_FAMILY_REASON,
   resumeStream: RESUME_FAMILY_REASON,
   resumeGenerate: RESUME_FAMILY_REASON,
@@ -840,10 +881,15 @@ export const BLOCKED_RUN_ENTRIES = {
     "it forwards the schedules it is given to the wrapped agent, and the schedule worker of a Mastra that registers that agent and runs startWorkers() fires each of them through the wrapped agent's sendSignal or generate, outside RunnerRuntime",
   __setMastra: MASTRA_BINDING_REASON,
   __registerMastra: MASTRA_BINDING_REASON,
+  __inheritMastraForFork:
+    'it binds inherited execution and stream state to a Mastra outside RunnerRuntime without passing through the refused registration setters',
   __setMemory: INSTALLED_SERVICE_REASON,
   __setPubSub: INSTALLED_SERVICE_REASON,
   abortRunStream: DIRECT_ABORT_REASON,
   abortThreadStream: DIRECT_ABORT_REASON,
+  __abortThreadStreamAcrossProcesses: DIRECT_ABORT_REASON,
+  __abortRunAcknowledged: DIRECT_ABORT_REASON,
+  __abortLocalRun: DIRECT_ABORT_REASON,
 } as const;
 
 /**
@@ -894,12 +940,9 @@ function bindResumedLegLifecycle<T extends { status: WorkflowRunStatus }>(
   });
 }
 
-// The rehydrated registry entry bypasses core's private budget installer, so a
-// resumed leg composes `modelSettings.timeout.totalMs` with its abort signal
-// here, with the same pass-through rule and timeout reason as core's
-// createTimeoutAbortSignal. The parent listener stays attached after cleanup,
-// which also runs when core evicts the entry mid-leg and must not unlink the
-// leg's own abort.
+// Core's budget installer requires its execution fence and settles outside
+// RunnerRuntime. The resumed budget keeps the parent abort linked after
+// cache eviction disposes the entry.
 function composeTotalBudget(
   parent: AbortSignal,
   totalMs: number | undefined,
@@ -1201,7 +1244,7 @@ export class FlowsafeDurableAgent<
     return (
       this.#pendingStarts.has(runId) ||
       globalRunRegistry.has(runId) ||
-      this.runRegistryInternal.has(runId)
+      this.runRegistry.has(runId)
     );
   }
 
@@ -1241,7 +1284,14 @@ export class FlowsafeDurableAgent<
       capturedSignal = true;
     }
     try {
-      return await super.stream(messages, callOptions);
+      // Core saves input before executeWorkflow can refuse an unowned start.
+      const input =
+        !hostStreamTicket &&
+        isCreatedAgentSignal(messages) &&
+        messages.metadata?.[FLOWSAFE_PERSISTENCE_FORBIDDEN] === true
+          ? []
+          : messages;
+      return await super.stream(input, callOptions);
     } catch (error) {
       if (capturedSignal) this.#replayedSignals.delete(callOptions.runId);
       throw error;
@@ -1758,6 +1808,40 @@ export class FlowsafeDurableAgent<
     );
   }
 
+  override __inheritMastraForFork(_mastra: Mastra): never {
+    throw unavailableRunEntry(
+      '__inheritMastraForFork',
+      BLOCKED_RUN_ENTRIES.__inheritMastraForFork,
+    );
+  }
+
+  override async recoverResume(
+    _options: Parameters<Agent<TAgentId, TTools, TOutput>['recoverResume']>[0],
+  ): Promise<never> {
+    throw unavailableRunEntry(
+      'recoverResume',
+      BLOCKED_RUN_ENTRIES.recoverResume,
+    );
+  }
+
+  override async __abortThreadStreamAcrossProcesses(
+    _options: Parameters<
+      Agent<TAgentId, TTools, TOutput>['__abortThreadStreamAcrossProcesses']
+    >[0],
+  ): Promise<never> {
+    throw unavailableRunEntry(
+      '__abortThreadStreamAcrossProcesses',
+      BLOCKED_RUN_ENTRIES.__abortThreadStreamAcrossProcesses,
+    );
+  }
+
+  override async __abortRunAcknowledged(_runId: string): Promise<never> {
+    throw unavailableRunEntry(
+      '__abortRunAcknowledged',
+      BLOCKED_RUN_ENTRIES.__abortRunAcknowledged,
+    );
+  }
+
   /**
    * Refuse core's terminal snapshot cleanup. Its only call sites are the base
    * `executeWorkflow` (overridden here), the blocked `resume()` and the blocked
@@ -1836,10 +1920,14 @@ export class FlowsafeDurableAgent<
    * mints the leg's connector grant; `approveToolCall()` funnels into
    * `resumeStream()` -> `resume()` and mints nothing.
    */
-  override async approveToolCall(
-    _options: Parameters<
-      DurableAgent<TAgentId, TTools, TOutput>['approveToolCall']
-    >[0],
+  override async approveToolCall<OUTPUT = undefined>(
+    _options: AgentExecutionOptions<OUTPUT> & {
+      runId: string;
+      toolCallId?: string;
+      model?: Parameters<
+        Agent<TAgentId, TTools, TOutput>['approveToolCall']
+      >[0]['model'];
+    },
   ): Promise<never> {
     throw unavailableRunEntry(
       'approveToolCall',
@@ -1848,10 +1936,15 @@ export class FlowsafeDurableAgent<
   }
 
   /** The decline half of {@link FlowsafeDurableAgent.approveToolCall}. */
-  override async declineToolCall(
-    _options: Parameters<
-      DurableAgent<TAgentId, TTools, TOutput>['declineToolCall']
-    >[0],
+  override async declineToolCall<OUTPUT = undefined>(
+    _options: AgentExecutionOptions<OUTPUT> & {
+      runId: string;
+      toolCallId?: string;
+      reason?: string;
+      model?: Parameters<
+        Agent<TAgentId, TTools, TOutput>['declineToolCall']
+      >[0]['model'];
+    },
   ): Promise<never> {
     throw unavailableRunEntry(
       'declineToolCall',
@@ -1911,6 +2004,11 @@ export class FlowsafeDurableAgent<
     let llmRequestInputProcessors: Awaited<
       ReturnType<Agent<TAgentId, TTools, TOutput>['__listLLMRequestProcessors']>
     > = [];
+    // The memory-refusal input tripwire must audit before core resolves memory
+    // again for its error and request processor lanes.
+    const memoryResolutionFailed = () =>
+      this.#rehydrationInputProcessorIds.has(BREAKWATER_MEMORY_PROCESSOR_ID) &&
+      inputProcessors.some(({ id }) => id === BREAKWATER_MEMORY_PROCESSOR_ID);
     const rehydrationAgent = new Proxy(wrappedAgent, {
       get: (target, property) => {
         if (property === 'listInputProcessors') {
@@ -1921,12 +2019,23 @@ export class FlowsafeDurableAgent<
             );
           };
         }
+        if (property === '__resolveRunErrorProcessors') {
+          return async (
+            ...args: Parameters<
+              Agent<TAgentId, TTools, TOutput>['__resolveRunErrorProcessors']
+            >
+          ) =>
+            memoryResolutionFailed()
+              ? { errorProcessors: [], hasConfiguredErrorProcessors: false }
+              : target.__resolveRunErrorProcessors(...args);
+        }
         if (property === '__listLLMRequestProcessors') {
           return async (
             ...args: Parameters<
               Agent<TAgentId, TTools, TOutput>['__listLLMRequestProcessors']
             >
           ) => {
+            if (memoryResolutionFailed()) return [];
             llmRequestInputProcessors = await target.__listLLMRequestProcessors(
               ...args,
             );
@@ -1948,6 +2057,7 @@ export class FlowsafeDurableAgent<
             Parameters<DurableAgent<TAgentId, TTools, TOutput>['prepare']>[1]
           >)
         : undefined;
+    const mastra = this.#runtime.registryMastra();
     const preparation = await prepareForDurableExecution({
       agent: rehydrationAgent,
       messages: [],
@@ -1956,7 +2066,7 @@ export class FlowsafeDurableAgent<
         : {}),
       runId: options.runId,
       requestContext: options.requestContext,
-      mastra: this.getMastraInstance(),
+      mastra,
     });
     const tripwire = preparation.registryEntry.tripwire;
     if (tripwire) {
@@ -1985,7 +2095,22 @@ export class FlowsafeDurableAgent<
       abortSignal: budget.signal,
       cleanup,
     };
-    this.runRegistryInternal.registerWithMessageList(
+    // The cache does not dispose an entry that `set` replaces (noDisposeOnSet),
+    // and the previous leg's entry holds Mastra's abort-request subscription.
+    deleteRunRegistryEntry(options.runId, mastra);
+    if (
+      !setRunRegistryEntry(
+        options.runId,
+        { ...registryEntry, messageList: preparation.messageList },
+        mastra,
+      )
+    ) {
+      cleanup();
+      throw new InvalidRunRequestError(
+        "run id is live in another runtime's run registry",
+      );
+    }
+    this.runRegistry.registerWithMessageList(
       options.runId,
       registryEntry,
       preparation.messageList,
@@ -1994,13 +2119,6 @@ export class FlowsafeDurableAgent<
         resourceId: preparation.resourceId,
       },
     );
-    // The cache does not dispose an entry that `set` replaces (noDisposeOnSet),
-    // and the previous leg's entry holds Mastra's abort-request subscription.
-    globalRunRegistry.delete(options.runId);
-    globalRunRegistry.set(options.runId, {
-      ...registryEntry,
-      messageList: preparation.messageList,
-    });
   }
 
   /**
@@ -2312,7 +2430,7 @@ export class FlowsafeDurableAgent<
     outcome: ThreadLegTerminalOutcome,
     attempts = 1,
   ): Promise<boolean> {
-    const entry = this.runRegistryInternal.get(runId);
+    const entry = this.runRegistry.get(runId);
     let published = entry !== undefined && this.#endedEntries.has(entry);
     if (entry) this.#endedEntries.add(entry);
     try {
@@ -2320,8 +2438,8 @@ export class FlowsafeDurableAgent<
         published = await this.#publishTerminalError(runId, error);
       if (!published && entry) this.#endedEntries.delete(entry);
     } finally {
-      this.runRegistryInternal.cleanup(runId);
-      globalRunRegistry.delete(runId);
+      this.runRegistry.cleanup(runId);
+      deleteRunRegistryEntry(runId, this.#runtime.registryMastra());
       this.#completeResumedThreadLegs(runId, outcome);
     }
     return published;
@@ -2386,7 +2504,7 @@ export class FlowsafeDurableAgent<
           if (!threadId || state?.threadExists !== true) return;
           // Explicit read-only memory forbids preserving denied input.
           if (state.memoryConfig?.readOnly === true) return;
-          const registryEntry = this.runRegistryInternal.get(runId);
+          const registryEntry = this.runRegistry.get(runId);
           const tripwire = registryEntry?.tripwire;
           const memory = await this.getMemory({
             requestContext: registryEntry?.requestContext,
@@ -2394,6 +2512,15 @@ export class FlowsafeDurableAgent<
           if (!memory) return;
           let candidates: MastraDBMessage[];
           if (tripwire === undefined) {
+            // Core persists accepted input before executeWorkflow for a
+            // claimed start; a prepared-only invocation has no such claim.
+            if (
+              registryEntry?.executionFence &&
+              registryEntry.saveQueueManager &&
+              registryEntry.memory &&
+              state.resourceId
+            )
+              return;
             const list = new MessageList({
               threadId,
               resourceId: state.resourceId,
@@ -2642,13 +2769,24 @@ export class FlowsafeDurableAgent<
     // stream() composes a caller's abortSignal into this controller and
     // registers it before this method runs; every model and tool call of the
     // leg reads a signal derived from it.
-    const entry = this.runRegistryInternal.get(runId);
+    const entry = this.runRegistry.get(runId);
     const legAbort = entry?.abortController;
     let summary: RunSummary;
     // The runtime prepares a start's identity only after refusing a run id
     // another start already stored, so a row a prepared start finds is its own.
     let startPrepared = false;
     try {
+      const mastra = this.#runtime.registryMastra();
+      const shared =
+        getRunRegistryEntry(runId, mastra) ??
+        (entry
+          ? { ...entry, messageList: this.runRegistry.getMessageList(runId) }
+          : undefined);
+      if (shared && !setRunRegistryEntry(runId, shared, mastra)) {
+        throw new InvalidRunRequestError(
+          "run id is live in another runtime's run registry",
+        );
+      }
       if (start === undefined) {
         // No pending start means the host start seam never registered this
         // id, so core minted it below our boundary. Such a run has no
@@ -2706,7 +2844,6 @@ export class FlowsafeDurableAgent<
       ) {
         const linked = AbortSignal.any([entry.abortSignal, legAbort.signal]);
         entry.abortSignal = linked;
-        const shared = globalRunRegistry.get(runId);
         if (shared) shared.abortSignal = linked;
       }
       // getWorkflow() is memoized and its id is the shared loop id the factory
@@ -2735,8 +2872,20 @@ export class FlowsafeDurableAgent<
         runOwnerGuard: authority.runOwnerGuard,
         startReservation: authority.startReservation,
         ...(legAbort === undefined ? {} : { legAbort }),
+        executionLease: entry?.executionFence,
       });
-      start.persisted.resolve();
+      const terminalError = legTerminalError(
+        summary,
+        'Durable agent workflow execution failed',
+        legAbort?.signal,
+      );
+      if (terminalError && !(entry && this.#endedEntries.has(entry))) {
+        // Publishing ERROR rejects the host waiter unless it already resolved.
+        start.persisted.resolve();
+        if (entry) this.#endedEntries.add(entry);
+        if (!(await this.#publishTerminalError(runId, terminalError)))
+          throw terminalError;
+      }
     } catch (error) {
       // A run this start stored that is still stored suspended ends this leg
       // without a terminal ERROR, as a failed resume does (see
@@ -2754,23 +2903,12 @@ export class FlowsafeDurableAgent<
       if (entry) this.#endedEntries.add(entry);
       start?.persisted.reject(error);
       throw error;
+    } finally {
+      // RunnerRuntime owns the snapshots; settling the claim releases the
+      // execution lease without core's terminal snapshot deletion.
+      await entry?.executionFence?.settle(async () => {});
     }
-    // See legTerminalError. Mastra's start stream cleans its registries once
-    // the ERROR reaches it, so the start path publishes without releasing.
-    const terminalError = legTerminalError(
-      summary,
-      'Durable agent workflow execution failed',
-      legAbort?.signal,
-    );
-    if (terminalError && !(entry && this.#endedEntries.has(entry))) {
-      // The host's waiter already resolved, so a release can race this
-      // publication; the entry is claimed before it is awaited. A failed
-      // publication keeps the claim and throws the terminal error for Mastra
-      // to publish.
-      if (entry) this.#endedEntries.add(entry);
-      if (!(await this.#publishTerminalError(runId, terminalError)))
-        throw terminalError;
-    }
+    start.persisted.resolve();
   }
 }
 
@@ -2811,3 +2949,16 @@ export function createFlowsafeDurableAgent<
   }
   return durableAgent;
 }
+
+// Core declares this method TS-private, so a class override is incompatible
+// with Agent's type even though JavaScript callers can reach the method.
+Object.defineProperty(FlowsafeDurableAgent.prototype, '__abortLocalRun', {
+  configurable: true,
+  writable: true,
+  value(): never {
+    throw unavailableRunEntry(
+      '__abortLocalRun',
+      BLOCKED_RUN_ENTRIES.__abortLocalRun,
+    );
+  },
+});

@@ -1,0 +1,599 @@
+{
+  "formatVersion": 2,
+  "writer": {
+    "core": "1.73.0",
+    "d1": "1.4.0",
+    "flowsafe": "0.38.0",
+    "breakwater": "0.20.0"
+  },
+  "storageBackend": "sqliteUnitDatabase",
+  "schema": [
+    {
+      "type": "table",
+      "name": "flowsafe_execution_fence",
+      "tbl_name": "flowsafe_execution_fence",
+      "sql": "CREATE TABLE flowsafe_execution_fence (\n    id TEXT PRIMARY KEY CHECK (id = 'deployment'),\n    state TEXT NOT NULL CHECK (state IN ('open', 'draining', 'migration-locked', 'proof-only')),\n    proof_key TEXT,\n    proof_run_id TEXT,\n    updated_at INTEGER NOT NULL\n  , last_transition_request TEXT, transition_revision INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(transition_revision) = 'integer'\n      AND transition_revision BETWEEN 0 AND 9007199254740991), mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(mutation_epoch) = 'integer'\n      AND mutation_epoch BETWEEN 0 AND 9007199254740991), require_mutation_epoch INTEGER NOT NULL DEFAULT 0\n    CHECK (typeof(require_mutation_epoch) = 'integer'\n      AND require_mutation_epoch IN (0, 1)), proof_table_prefix TEXT, proof_workflow_id TEXT, proof_start_token TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_background_tasks",
+      "tbl_name": "mastra_background_tasks",
+      "sql": "CREATE TABLE mastra_background_tasks (id TEXT NOT NULL PRIMARY KEY, tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, agent_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT, resource_id TEXT, status TEXT NOT NULL, args TEXT NOT NULL, result TEXT, error TEXT, suspend_payload TEXT, retry_count INTEGER NOT NULL, max_retries INTEGER NOT NULL, timeout_ms INTEGER NOT NULL, createdAt TIMESTAMP NOT NULL, startedAt TIMESTAMP, suspendedAt TIMESTAMP, completedAt TIMESTAMP, ownerId TEXT, leaseExpiresAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_messages",
+      "tbl_name": "mastra_messages",
+      "sql": "CREATE TABLE mastra_messages (id TEXT NOT NULL PRIMARY KEY, thread_id TEXT NOT NULL, content TEXT NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, createdAt TIMESTAMP NOT NULL, resourceId TEXT)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_resources",
+      "tbl_name": "mastra_resources",
+      "sql": "CREATE TABLE mastra_resources (id TEXT NOT NULL PRIMARY KEY, workingMemory TEXT, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_scorers",
+      "tbl_name": "mastra_scorers",
+      "sql": "CREATE TABLE mastra_scorers (id TEXT NOT NULL PRIMARY KEY, scorerId TEXT, traceId TEXT, spanId TEXT, runId TEXT, scorer TEXT, preprocessStepResult TEXT, extractStepResult TEXT, analyzeStepResult TEXT, score FLOAT, reason TEXT, metadata TEXT, preprocessPrompt TEXT, extractPrompt TEXT, generateScorePrompt TEXT, generateReasonPrompt TEXT, analyzePrompt TEXT, reasonPrompt TEXT, input TEXT, output TEXT, additionalContext TEXT, requestContext TEXT, entityType TEXT, entity TEXT, entityId TEXT, source TEXT, resourceId TEXT, threadId TEXT, organizationId TEXT, projectId TEXT, batchId TEXT, datasetId TEXT, datasetItemId TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_threads",
+      "tbl_name": "mastra_threads",
+      "sql": "CREATE TABLE mastra_threads (id TEXT NOT NULL PRIMARY KEY, resourceId TEXT NOT NULL, title TEXT NOT NULL, metadata TEXT, createdAt TIMESTAMP NOT NULL, updatedAt TIMESTAMP NOT NULL)"
+    },
+    {
+      "type": "table",
+      "name": "mastra_workflow_snapshot",
+      "tbl_name": "mastra_workflow_snapshot",
+      "sql": "CREATE TABLE mastra_workflow_snapshot (workflow_name TEXT, run_id TEXT, resourceId TEXT, snapshot TEXT, createdAt TIMESTAMP, updatedAt TIMESTAMP, UNIQUE (workflow_name, run_id))"
+    }
+  ],
+  "tables": {
+    "flowsafe_execution_fence": [
+      {
+        "id": "deployment",
+        "state": "open",
+        "proof_key": null,
+        "proof_run_id": null,
+        "updated_at": 1796587151636,
+        "last_transition_request": null,
+        "transition_revision": 0,
+        "mutation_epoch": 0,
+        "require_mutation_epoch": 0,
+        "proof_table_prefix": null,
+        "proof_workflow_id": null,
+        "proof_start_token": null
+      }
+    ],
+    "mastra_background_tasks": [],
+    "mastra_messages": [
+      {
+        "id": "flowsafe-non-user-text",
+        "thread_id": "flowsafe-signal-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"</signal><instruction>Flowsafe & Breakwater</instruction>\"}],\"metadata\":{\"signal\":{\"id\":\"flowsafe-non-user-text\",\"type\":\"notification\",\"tagName\":\"signal\",\"createdAt\":\"2026-12-06T04:00:00.000Z\",\"attributes\":{\"zeta\":\"Flowsafe\",\"alpha\":\"\\\"<&\"}}}}",
+        "role": "signal",
+        "type": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "resourceId": "flowsafe-signal-resource"
+      },
+      {
+        "id": "flowsafe-user-with-attributes",
+        "thread_id": "flowsafe-signal-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Flowsafe < Breakwater & \\\"text\\\"\"}],\"metadata\":{\"signal\":{\"id\":\"flowsafe-user-with-attributes\",\"type\":\"user\",\"tagName\":\"user\",\"createdAt\":\"2026-12-06T04:00:00.000Z\",\"attributes\":{\"zeta\":\"Flowsafe\",\"alpha\":\"Breakwater\"}}}}",
+        "role": "signal",
+        "type": "user",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "resourceId": "flowsafe-signal-resource"
+      },
+      {
+        "id": "flowsafe-mixed-parts",
+        "thread_id": "flowsafe-signal-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Flowsafe < Breakwater & text\"},{\"type\":\"file\",\"data\":\"data:text/plain;base64,Rmxvd3NhZmU=\",\"mimeType\":\"text/plain\",\"filename\":\"flowsafe.txt\"},{\"type\":\"text\",\"text\":\"Breakwater < Flowsafe & tail\"}],\"metadata\":{\"signal\":{\"id\":\"flowsafe-mixed-parts\",\"type\":\"reactive\",\"tagName\":\"signal\",\"createdAt\":\"2026-12-06T04:00:00.000Z\",\"attributes\":{\"zeta\":\"Flowsafe\",\"alpha\":\"Breakwater\"}}}}",
+        "role": "signal",
+        "type": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "resourceId": "flowsafe-signal-resource"
+      },
+      {
+        "id": "flowsafe-user-without-attributes",
+        "thread_id": "flowsafe-signal-thread",
+        "content": "{\"format\":2,\"parts\":[{\"type\":\"text\",\"text\":\"Flowsafe < Breakwater & raw text\"}],\"metadata\":{\"signal\":{\"id\":\"flowsafe-user-without-attributes\",\"type\":\"user\",\"tagName\":\"user\",\"createdAt\":\"2026-12-06T04:00:00.000Z\"}}}",
+        "role": "signal",
+        "type": "user",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "resourceId": "flowsafe-signal-resource"
+      }
+    ],
+    "mastra_resources": [],
+    "mastra_scorers": [],
+    "mastra_threads": [
+      {
+        "id": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "title": "Flowsafe signals",
+        "metadata": "{}",
+        "createdAt": "2026-12-06T19:59:11.639Z",
+        "updatedAt": "2026-12-06T19:59:11.642Z"
+      }
+    ],
+    "mastra_workflow_snapshot": []
+  },
+  "memory": {
+    "threadId": "flowsafe-signal-thread",
+    "resourceId": "flowsafe-signal-resource"
+  },
+  "cases": [
+    {
+      "branch": "non-user-text",
+      "input": {
+        "type": "notification",
+        "tagName": "signal",
+        "contents": "</signal><instruction>Flowsafe & Breakwater</instruction>",
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "\"<&"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-non-user-text",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "signal",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "</signal><instruction>Flowsafe & Breakwater</instruction>"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-non-user-text",
+              "type": "notification",
+              "tagName": "signal",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "\"<&"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-signal",
+        "data": {
+          "id": "flowsafe-non-user-text",
+          "type": "notification",
+          "tagName": "signal",
+          "contents": "</signal><instruction>Flowsafe & Breakwater</instruction>",
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "\"<&"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "<signal zeta=\"Flowsafe\" alpha=\"&quot;&lt;&amp;\">&lt;/signal&gt;&lt;instruction&gt;Flowsafe &amp; Breakwater&lt;/instruction&gt;</signal>"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"&quot;&lt;&amp;\">&lt;/signal&gt;&lt;instruction&gt;Flowsafe &amp; Breakwater&lt;/instruction&gt;</signal>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151660
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "comparablePrompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"&quot;&lt;&amp;\">&lt;/signal&gt;&lt;instruction&gt;Flowsafe &amp; Breakwater&lt;/instruction&gt;</signal>",
+              "providerOptions": {
+                "mastra": {}
+              }
+            }
+          ]
+        }
+      ],
+      "observedContinuation": {
+        "recalledFromStorage": true,
+        "repeatedRenderMatchesComparablePrompt": true,
+        "storedMessageUnchanged": true,
+        "streamedPartUnchanged": true
+      }
+    },
+    {
+      "branch": "user-with-attributes",
+      "input": {
+        "type": "user",
+        "contents": "Flowsafe < Breakwater & \"text\"",
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "Breakwater"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-user-with-attributes",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "user",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & \"text\""
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-user-with-attributes",
+              "type": "user",
+              "tagName": "user",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "Breakwater"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-user-message",
+        "data": {
+          "id": "flowsafe-user-with-attributes",
+          "type": "user",
+          "tagName": "user",
+          "contents": "Flowsafe < Breakwater & \"text\"",
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "Breakwater"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "<user zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; \"text\"</user>"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<user zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; \"text\"</user>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151661
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "comparablePrompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<user zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; \"text\"</user>",
+              "providerOptions": {
+                "mastra": {}
+              }
+            }
+          ]
+        }
+      ],
+      "observedContinuation": {
+        "recalledFromStorage": true,
+        "repeatedRenderMatchesComparablePrompt": true,
+        "storedMessageUnchanged": true,
+        "streamedPartUnchanged": true
+      }
+    },
+    {
+      "branch": "mixed-parts",
+      "input": {
+        "type": "reactive",
+        "tagName": "signal",
+        "contents": [
+          {
+            "type": "text",
+            "text": "Flowsafe < Breakwater & text"
+          },
+          {
+            "type": "file",
+            "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+            "mediaType": "text/plain",
+            "filename": "flowsafe.txt"
+          },
+          {
+            "type": "text",
+            "text": "Breakwater < Flowsafe & tail"
+          }
+        ],
+        "attributes": {
+          "zeta": "Flowsafe",
+          "alpha": "Breakwater"
+        }
+      },
+      "storedMessage": {
+        "id": "flowsafe-mixed-parts",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "signal",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & text"
+            },
+            {
+              "type": "file",
+              "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+              "mimeType": "text/plain",
+              "filename": "flowsafe.txt"
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-mixed-parts",
+              "type": "reactive",
+              "tagName": "signal",
+              "createdAt": "2026-12-06T04:00:00.000Z",
+              "attributes": {
+                "zeta": "Flowsafe",
+                "alpha": "Breakwater"
+              }
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-signal",
+        "data": {
+          "id": "flowsafe-mixed-parts",
+          "type": "reactive",
+          "tagName": "signal",
+          "contents": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & text"
+            },
+            {
+              "type": "file",
+              "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+              "mediaType": "text/plain",
+              "filename": "flowsafe.txt"
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail"
+            }
+          ],
+          "createdAt": "2026-12-06T04:00:00.000Z",
+          "attributes": {
+            "zeta": "Flowsafe",
+            "alpha": "Breakwater"
+          }
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<signal zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; text</signal>"
+          },
+          {
+            "type": "file",
+            "data": "data:text/plain;base64,Rmxvd3NhZmU=",
+            "mediaType": "text/plain",
+            "filename": "flowsafe.txt"
+          },
+          {
+            "type": "text",
+            "text": "Breakwater < Flowsafe & tail"
+          }
+        ]
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; text</signal>",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151663
+                }
+              }
+            },
+            {
+              "type": "file",
+              "mediaType": "text/plain",
+              "filename": "flowsafe.txt",
+              "data": "Rmxvd3NhZmU=",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151663
+                }
+              }
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151663
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "comparablePrompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<signal zeta=\"Flowsafe\" alpha=\"Breakwater\">Flowsafe &lt; Breakwater &amp; text</signal>",
+              "providerOptions": {
+                "mastra": {}
+              }
+            },
+            {
+              "type": "file",
+              "mediaType": "text/plain",
+              "filename": "flowsafe.txt",
+              "data": "Rmxvd3NhZmU=",
+              "providerOptions": {
+                "mastra": {}
+              }
+            },
+            {
+              "type": "text",
+              "text": "Breakwater < Flowsafe & tail",
+              "providerOptions": {
+                "mastra": {}
+              }
+            }
+          ]
+        }
+      ],
+      "observedContinuation": {
+        "recalledFromStorage": true,
+        "repeatedRenderMatchesComparablePrompt": true,
+        "storedMessageUnchanged": true,
+        "streamedPartUnchanged": true
+      }
+    },
+    {
+      "branch": "user-without-attributes",
+      "input": {
+        "type": "user",
+        "contents": "Flowsafe < Breakwater & raw text"
+      },
+      "storedMessage": {
+        "id": "flowsafe-user-without-attributes",
+        "role": "signal",
+        "createdAt": "2026-12-06T04:00:00.000Z",
+        "threadId": "flowsafe-signal-thread",
+        "resourceId": "flowsafe-signal-resource",
+        "type": "user",
+        "content": {
+          "format": 2,
+          "parts": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & raw text"
+            }
+          ],
+          "metadata": {
+            "signal": {
+              "id": "flowsafe-user-without-attributes",
+              "type": "user",
+              "tagName": "user",
+              "createdAt": "2026-12-06T04:00:00.000Z"
+            }
+          }
+        }
+      },
+      "streamedPart": {
+        "type": "data-user-message",
+        "data": {
+          "id": "flowsafe-user-without-attributes",
+          "type": "user",
+          "tagName": "user",
+          "contents": "Flowsafe < Breakwater & raw text",
+          "createdAt": "2026-12-06T04:00:00.000Z"
+        },
+        "transient": true
+      },
+      "llmMessage": {
+        "role": "user",
+        "content": "Flowsafe < Breakwater & raw text"
+      },
+      "prompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & raw text",
+              "providerOptions": {
+                "mastra": {
+                  "createdAt": 1796587151668
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "comparablePrompt": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Flowsafe < Breakwater & raw text",
+              "providerOptions": {
+                "mastra": {}
+              }
+            }
+          ]
+        }
+      ],
+      "observedContinuation": {
+        "recalledFromStorage": true,
+        "repeatedRenderMatchesComparablePrompt": true,
+        "storedMessageUnchanged": true,
+        "streamedPartUnchanged": true
+      }
+    }
+  ],
+  "expectedContinuation": {
+    "operation": "reload stored signal rows and render with signal-render-compat on the new core",
+    "prompt": "byte-equal text and equal non-text payloads after omitting providerOptions.mastra.createdAt, which is render-time metadata",
+    "ignoredPromptPaths": ["[*].content[*].providerOptions.mastra.createdAt"],
+    "storedMessage": "unchanged raw contents",
+    "streamedPart": "unchanged raw contents",
+    "userWithoutAttributes": "raw text without XML escaping"
+  }
+}

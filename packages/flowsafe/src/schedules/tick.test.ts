@@ -3,7 +3,11 @@
 // fail-closed fallback, in-process single-claim CAS, lost-claim classification,
 // and the stored-context barrier.
 
-import type { Schedule, ScheduleTrigger } from '@mastra/core/storage';
+import type {
+  Schedule,
+  ScheduleStatus,
+  ScheduleTrigger,
+} from '@mastra/core/storage';
 import { describe, expect, it, vi } from 'vitest';
 import {
   nestedArray,
@@ -119,6 +123,7 @@ class FakeStore implements ScheduleTickStore {
     next: number,
     lastFireAt: number,
     lastRunId: string,
+    _newStatus?: ScheduleStatus,
   ): Promise<boolean> {
     // Atomic check+set (no await between) — mirrors the D1 CAS, INCLUDING its
     // `status === 'active'` guard (a paused schedule cannot be claimed).
