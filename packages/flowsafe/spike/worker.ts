@@ -62,6 +62,7 @@ import type {
 import { Mastra } from '@mastra/core/mastra';
 import { RequestContext } from '@mastra/core/request-context';
 import { readObjective, resolveGoalStore } from '@mastra/core/tools';
+import { createSignalRenderCompatProcessor } from '@proofoftech/breakwater';
 import { createGuardedAgent } from '@proofoftech/breakwater/agent';
 import {
   AGENT_AUDIT_CONTEXT_KEY,
@@ -1530,6 +1531,7 @@ export class DemoThread extends ThreadDurableObject<Env> {
         name: 'demo-thread-signal-agent',
         instructions: 'signal affinity + notification delivery target',
         model: 'openai/gpt-4o-mini',
+        inputProcessors: [createSignalRenderCompatProcessor()],
       });
       const mastra = new Mastra({
         storage: this.#storage,
