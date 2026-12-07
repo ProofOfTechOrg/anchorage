@@ -3016,6 +3016,14 @@ describe('guarded durable interop and brand', () => {
       ),
     ).toEqual(['breakwater-policy-engine']);
     expect(
+      (await raw.__listLLMRequestProcessors(context)).map(
+        (processor) => processor.id,
+      ),
+    ).toEqual([
+      'breakwater-client-tool-outcome-recorder',
+      'signal-render-compat',
+    ]);
+    expect(
       (await raw.listInputProcessors(context)).map((processor) => processor.id),
     ).toEqual([
       'breakwater-rbac',

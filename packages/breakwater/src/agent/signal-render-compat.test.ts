@@ -113,6 +113,162 @@ describe('signal render compatibility', () => {
     );
   });
 
+  it.each([
+    'getMemory',
+    'missing-storage',
+    'getStore',
+    'read',
+    'invalid-row',
+  ] as const)('keeps the sealed live render when order recovery fails at %s', async (failure) => {
+    const signal = createSignal({
+      type: 'reactive',
+      tagName: 'turn',
+      contents: '<instruction>raw & text</instruction>',
+      attributes: { alpha: 'first', zeta: 'last' },
+    });
+    const list = new MessageList();
+    const message = signal.toDBMessage();
+    list.add([message], 'memory');
+    const prompt = await list.get.all.aiV5.llmPrompt();
+    const getMemory = vi.fn(async () => {
+      if (failure === 'getMemory') throw new Error('memory lookup failed');
+      if (failure === 'missing-storage')
+        return {
+          get storage() {
+            throw new Error('storage unavailable');
+          },
+        };
+      return {
+        storage: {
+          getStore: async () => {
+            if (failure === 'getStore') throw new Error('store lookup failed');
+            return {
+              listMessagesById: async () => {
+                if (failure === 'read') throw new Error('read failed');
+                return {
+                  messages: [
+                    {
+                      ...message,
+                      content: {
+                        ...message.content,
+                        metadata: { signal: { type: 'invalid' } },
+                      },
+                    },
+                  ],
+                };
+              },
+            };
+          },
+        },
+      };
+    });
+    const result = await createSignalRenderCompatProcessor().processLLMRequest({
+      ...args(prompt, list),
+      agent: { getMemory } as never,
+    });
+    expect(getMemory).toHaveBeenCalledOnce();
+    expect(result?.prompt ?? prompt).toMatchObject([
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '&lt;turn alpha="first" zeta="last"&gt;&lt;instruction&gt;raw &amp; text&lt;/instruction&gt;&lt;/turn&gt;',
+          },
+        ],
+      },
+    ]);
+  });
+
+  it.each([
+    { attributes: {}, expected: '<signal>&lt;&amp;</signal>' },
+    {
+      attributes: { alpha: 'first' },
+      expected: '<signal alpha="first">&lt;&amp;</signal>',
+    },
+    {
+      attributes: { zeta: 'last', alpha: 'first' },
+      expected: '<signal zeta="last" alpha="first">&lt;&amp;</signal>',
+    },
+  ])('skips order-recovery reads when live keys cannot need restoration: $expected', async ({
+    attributes,
+    expected,
+  }) => {
+    const signal = createSignal({
+      type: 'reactive',
+      tagName: 'signal',
+      contents: '<&',
+      attributes,
+    });
+    const list = new MessageList();
+    list.add([signal.toDBMessage()], 'memory');
+    const prompt = await list.get.all.aiV5.llmPrompt();
+    const getMemory = vi.fn();
+    const result = await createSignalRenderCompatProcessor().processLLMRequest({
+      ...args(prompt, list),
+      agent: { getMemory } as never,
+    });
+    expect(getMemory).not.toHaveBeenCalled();
+    expect(result?.prompt ?? prompt).toMatchObject([
+      { role: 'user', content: [{ type: 'text', text: expected }] },
+    ]);
+  });
+
+  it('restores an input-source signal after sorted transcript hydration', async () => {
+    const signal = createSignal({
+      id: 'input-signal',
+      type: 'reactive',
+      tagName: 'signal',
+      contents: '<&',
+      attributes: { zeta: 'last', alpha: 'first' },
+    });
+    const stored = signal.toDBMessage({
+      threadId: 'thread',
+      resourceId: 'resource',
+    });
+    const hydrated = createSignal({
+      id: signal.id,
+      type: 'reactive',
+      tagName: 'signal',
+      contents: '<&',
+      attributes: { alpha: 'first', zeta: 'last' },
+    }).toDBMessage({ threadId: 'thread', resourceId: 'resource' });
+    const listMessagesById = vi.fn(async () => ({ messages: [stored] }));
+    const getMemory = vi.fn(async () => ({
+      storage: { getStore: async () => ({ listMessagesById }) },
+    }));
+    const texts = [];
+    for (const message of [stored, hydrated]) {
+      const list = new MessageList({
+        threadId: 'thread',
+        resourceId: 'resource',
+      });
+      list.add([message], 'input');
+      const prompt = await list.get.all.aiV5.llmPrompt();
+      const result =
+        await createSignalRenderCompatProcessor().processLLMRequest({
+          ...args(prompt, list),
+          agent: { getMemory } as never,
+        });
+      texts.push(
+        (result?.prompt ?? prompt).flatMap((entry) =>
+          entry.role === 'user'
+            ? entry.content.flatMap((part) =>
+                part.type === 'text' ? [part.text] : [],
+              )
+            : [],
+        ),
+      );
+    }
+    expect(texts).toEqual([
+      ['<signal zeta="last" alpha="first">&lt;&amp;</signal>'],
+      ['<signal zeta="last" alpha="first">&lt;&amp;</signal>'],
+    ]);
+    expect(listMessagesById).toHaveBeenCalledExactlyOnceWith({
+      messageIds: ['input-signal'],
+    });
+  });
+
   it('refuses a durable run when skills processor resolution fails before the model call', async () => {
     const doStream = vi.fn();
     const skills = vi.fn(() => {
@@ -163,7 +319,8 @@ describe('signal render compatibility', () => {
   )('matches the stored core 1.73 $branch prompt without changing storage or stream data', async (captured) => {
     const row = fixture.tables.mastra_messages.find(
       (entry) => entry.id === captured.storedMessage.id,
-    )!;
+    );
+    if (!row) throw new Error('stored fixture row unavailable');
     const stored = {
       ...captured.storedMessage,
       content: JSON.parse(row.content),

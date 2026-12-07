@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { CreatedAgentSignal } from '@mastra/core/agent';
+import type { MastraDBMessage } from '@mastra/core/agent/message-list';
 import { sealTurnMarkup, sealUserTurnMessage } from '@mastra/core/memory';
 import type { InputProcessor } from '@mastra/core/processors';
 import { mastraDBMessageToSignal } from '@mastra/core/signals';
@@ -75,24 +76,34 @@ export function createSignalRenderCompatProcessor(): Required<
     id: SIGNAL_RENDER_COMPAT_PROCESSOR_ID,
     async processLLMRequest({ prompt, messageList, agent, requestContext }) {
       if (!messageList) return;
-      const attributed = messageList.get.remembered.db().filter((message) => {
+      const messages = messageList.get.all.db();
+      const attributed = messages.filter((message) => {
         if (message.role !== 'signal') return false;
         const signal = mastraDBMessageToSignal(message);
-        return Object.keys(signal.attributes ?? {}).length > 1;
+        const keys = Object.keys(signal.attributes ?? {});
+        const sorted = [...keys].sort();
+        return (
+          keys.length > 1 && keys.every((key, index) => key === sorted[index])
+        );
       });
-      const memory = attributed.length
-        ? await agent?.getMemory({ requestContext })
-        : undefined;
-      const store = await memory?.storage.getStore('memory');
-      const stored = store
-        ? (
-            await store.listMessagesById({
-              messageIds: attributed.map((message) => message.id),
-            })
-          ).messages
-        : [];
+      let stored: MastraDBMessage[] = [];
+      if (attributed.length) {
+        try {
+          const memory = await agent?.getMemory({ requestContext });
+          const store = await memory?.storage.getStore('memory');
+          if (store) {
+            stored = (
+              await store.listMessagesById({
+                messageIds: attributed.map((message) => message.id),
+              })
+            ).messages;
+          }
+        } catch {
+          // Storage supplies key order; escaping and turn sealing use the live signal.
+        }
+      }
       const pairs: { current: string; legacy: string }[] = [];
-      for (const message of messageList.get.all.db()) {
+      for (const message of messages) {
         // Raw user text consumes its own match when it equals a signal render.
         if (message.role === 'user') {
           for (const part of sealUserTurnMessage(message).content.parts) {
@@ -111,20 +122,24 @@ export function createSignalRenderCompatProcessor(): Required<
             candidate.threadId === message.threadId &&
             candidate.resourceId === message.resourceId,
         );
-        const attributes = row && mastraDBMessageToSignal(row).attributes;
-        // Durable memory refs hydrate sorted JSON; only the stored key order
-        // is restored, so processor changes to values and contents stay live.
-        if (
-          attributes &&
-          Object.keys(attributes).length ===
-            Object.keys(signal.attributes ?? {}).length &&
-          Object.entries(attributes).every(
-            ([key, value]) =>
-              Object.hasOwn(signal.attributes ?? {}, key) &&
-              signal.attributes?.[key] === value,
-          )
-        ) {
-          signal.attributes = { ...attributes };
+        try {
+          const attributes = row && mastraDBMessageToSignal(row).attributes;
+          // Durable memory refs hydrate sorted JSON; only the stored key order
+          // is restored, so processor changes to values and contents stay live.
+          if (
+            attributes &&
+            Object.keys(attributes).length ===
+              Object.keys(signal.attributes ?? {}).length &&
+            Object.entries(attributes).every(
+              ([key, value]) =>
+                Object.hasOwn(signal.attributes ?? {}, key) &&
+                signal.attributes?.[key] === value,
+            )
+          ) {
+            signal.attributes = { ...attributes };
+          }
+        } catch {
+          // An unreadable stored signal leaves the live attribute order intact.
         }
         const legacy = renderSignal173(signal).content;
         // Core seals user-role prompt text before the request hook.

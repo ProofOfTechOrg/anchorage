@@ -1832,6 +1832,7 @@ class GuardedAgent<
   readonly #allowedProviders?: ReadonlySet<string>;
   readonly #allowedModelHosts?: ReadonlySet<string>;
   readonly #memoryError: InputProcessor;
+  readonly #failedMemoryResolutions = new WeakSet<RequestContext>();
   readonly #clientToolOutcomeRecorder: InputProcessor;
   readonly #signalRenderCompat = createSignalRenderCompatProcessor();
   readonly #memoryResolutions = new WeakMap<
@@ -2295,8 +2296,11 @@ class GuardedAgent<
     const resolution = this.#resolveMemoryProcessors(requestContext);
     this.#memoryResolutions.set(requestContext, resolution);
     const result = await resolution;
-    if (!result)
+    if (!result) {
+      this.#failedMemoryResolutions.add(requestContext);
       return [this.#rbac, this.#signalRenderCompat, this.#memoryError];
+    }
+    this.#failedMemoryResolutions.delete(requestContext);
     return [
       this.#rbac,
       this.#clientToolOutcomeRecorder,
@@ -2335,6 +2339,13 @@ class GuardedAgent<
     requestContext?: RequestContext,
     _errorProcessorOverrides?: ErrorProcessorOrWorkflow[],
   ): Promise<LLMRequestProcessorOrWorkflow[]> {
+    if (
+      requestContext &&
+      this.#failedMemoryResolutions.delete(requestContext)
+    ) {
+      // The input lane's audited memory tripwire must run before another lookup can reject preparation.
+      return [this.#clientToolOutcomeRecorder, this.#signalRenderCompat];
+    }
     return super.__listLLMRequestProcessors(requestContext);
   }
 

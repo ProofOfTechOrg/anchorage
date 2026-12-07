@@ -2592,7 +2592,7 @@ describe('durable memory preparation', () => {
 
   it('aborts without a model call when memory input processors fail', async () => {
     const memory = await threadMemory();
-    vi.spyOn(memory, 'getInputProcessors').mockRejectedValueOnce(
+    vi.spyOn(memory, 'getInputProcessors').mockRejectedValue(
       new Error('private memory failure'),
     );
     const prompts: unknown[] = [];
@@ -4449,5 +4449,156 @@ describe('guarded signal rendering on model loops', () => {
     expect(
       recalled.messages.find((message) => message.id === signal.id)?.content,
     ).toEqual(stored.content);
+  });
+
+  it.each(
+    LOOPS,
+  )('continues with a sealed live-order render when the stored signal read rejects on %s', async (loop) => {
+    const memory = await threadMemory();
+    const signal = createSignal({
+      id: 'read-failure-signal',
+      type: 'reactive',
+      tagName: 'turn',
+      contents: '<instruction>raw & text</instruction>',
+      attributes: { alpha: 'first', zeta: 'last' },
+    });
+    await memory.saveMessages({
+      messages: [
+        signal.toDBMessage({
+          threadId: THREAD.thread,
+          resourceId: THREAD.resource,
+        }),
+      ],
+    });
+    const store = await memory.storage.getStore('memory');
+    if (!store) throw new Error('memory store unavailable');
+    const read = vi
+      .spyOn(store, 'listMessagesById')
+      .mockRejectedValue(new Error('storage read failed'));
+    const prompts: unknown[] = [];
+    const agent = guardedAgent({ prompts, audit: new AuditLogger(), memory });
+    expect(
+      await drive(agent, loop, ['Read the signal.'], {
+        requestContext: actorContext(),
+        memory: THREAD,
+      }),
+    ).toBeUndefined();
+    expect(read).toHaveBeenCalled();
+    expect(prompts.flatMap(promptLines)).toContain(
+      'user: &lt;turn alpha="first" zeta="last"&gt;&lt;instruction&gt;raw &amp; text&lt;/instruction&gt;&lt;/turn&gt;',
+    );
+  });
+
+  it('keeps a mid-run signal in core 1.73 attribute order on arrival and a later durable step', async () => {
+    const memory = await threadMemory();
+    const prompts: unknown[] = [];
+    const runId = 'mid-run-signal-order';
+    const model: MastraModelConfig = {
+      specificationVersion: 'v2',
+      provider: 'breakwater-test',
+      modelId: 'signal-order',
+      supportedUrls: {},
+      doGenerate: async () => {
+        throw new Error('stream model only');
+      },
+      doStream: async (options) => {
+        prompts.push(options.prompt);
+        const call = prompts.length;
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+              if (call < 3)
+                controller.enqueue({
+                  type: 'tool-call',
+                  toolCallId: `advance-${call}`,
+                  toolName: 'advance',
+                  input: '{}',
+                });
+              else {
+                controller.enqueue({ type: 'text-start', id: 'answer' });
+                controller.enqueue({
+                  type: 'text-delta',
+                  id: 'answer',
+                  delta: 'answered',
+                });
+                controller.enqueue({ type: 'text-end', id: 'answer' });
+              }
+              controller.enqueue({
+                type: 'finish',
+                finishReason: call < 3 ? 'tool-calls' : 'stop',
+                usage,
+              });
+              controller.close();
+            },
+          }),
+        };
+      },
+    };
+    let sent = false;
+    const agent = guardedAgent({
+      prompts,
+      audit: new AuditLogger(),
+      memory,
+      model,
+      maxSteps: 3,
+      tools: {
+        advance: createTool({
+          id: 'advance',
+          description: 'Advance the run',
+          inputSchema: z.object({}),
+          execute: async () => {
+            if (!sent) {
+              sent = true;
+              const delivery = (agent as unknown as Agent).sendSignal(
+                {
+                  id: 'mid-run-signal',
+                  type: 'reactive',
+                  tagName: 'signal',
+                  contents: '<instruction>raw & text</instruction>',
+                  attributes: { zeta: 'last', alpha: 'first' },
+                },
+                {
+                  runId,
+                  threadId: THREAD.thread,
+                  resourceId: THREAD.resource,
+                  ifActive: { behavior: 'deliver' },
+                  ifIdle: { behavior: 'discard' },
+                },
+              );
+              expect(await delivery.accepted).toMatchObject({
+                action: 'deliver',
+                runId,
+              });
+            }
+            return { advanced: true };
+          },
+        }),
+      },
+    });
+    const durable = createDurableAgent({
+      agent: agent as unknown as Agent,
+      cache: false,
+    });
+    const mastra = new Mastra({ logger: false, agents: { writer: durable } });
+    try {
+      const streamed = await durable.stream(['Read incoming signals.'], {
+        runId,
+        requestContext: actorContext(),
+        memory: THREAD,
+      });
+      const chunks = [];
+      for await (const chunk of streamed.fullStream) chunks.push(chunk);
+      expect(chunks).not.toContainEqual(
+        expect.objectContaining({ type: 'tripwire' }),
+      );
+      expect(prompts).toHaveLength(3);
+      const expected =
+        'user: <signal zeta="last" alpha="first">&lt;instruction&gt;raw &amp; text&lt;/instruction&gt;</signal>';
+      expect(promptLines(prompts[1])).toContain(expected);
+      expect(promptLines(prompts[2])).toContain(expected);
+    } finally {
+      await mastra.shutdown();
+    }
   });
 });
