@@ -66,7 +66,7 @@ Target `dev` and require `verify-core` and `verify` to pass against the exact `1
 
 Review the compatibility rows named in the [core bump maintenance contract](#core-bump-maintenance-contract), including first-leg cancellation, cooperative pause, terminate, client tool outcomes, guarded snapshot writes, registry ownership, lease loss, and the outgoing-pin continuation fixtures. Expect the schema inventory to include the inert fencing tables, nested summaries to omit `startState`, and the durable drained-asset refusal to retain the accepted initial user message. Signal-render assertions compare the processed prompt with the captured core 1.73 render. Keep a reason for each changed expectation in the pull request.
 
-The separate `mastra-compat` canary probes core `1.87.0` and D1 `1.5.3` for this upgrade; it does not verify the supported `1.86.0` pin and does not gate the merge. After that pull request's canary runs, record its probe outcomes in the [canary results](#core-1870-canary-results-pending).
+The separate `mastra-compat` canary probes core `1.87.0` and D1 `1.5.3` for this upgrade; it does not verify the supported `1.86.0` pin and does not gate the merge. Its probe outcomes are in [Expected failures with core 1.87.0](#expected-failures-with-core-1870).
 
 ## Tooling conventions
 
