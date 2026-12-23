@@ -538,7 +538,7 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       });
     const fence = new ExecutionFenceStore(binding as never);
     await fence.seed('open');
-    await new RemoteStepJournal({
+    const journal = new RemoteStepJournal({
       db: binding as never,
       fence,
       runtime,
@@ -546,7 +546,11 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       tablePrefix: '',
       allowedToolIds: ['census-tool'],
       verifyCompletion: async () => undefined,
-    }).initialize();
+    });
+    await journal.initialize();
+    await journal.settleClosedRunInvocations('gated', 'absent', {
+      closeNotices: true,
+    });
     sqlite.exec(
       `CREATE TABLE IF NOT EXISTS ${DEPLOYMENT_SENTINEL_TABLE} (
          id INTEGER PRIMARY KEY CHECK (id = 1),

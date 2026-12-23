@@ -14,7 +14,7 @@ import {
   createConnector,
   invokeConnector,
 } from '@proofoftech/breakwater';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { nestedArray } from '../../test-support/deep-json.js';
 import {
@@ -92,6 +92,12 @@ import {
   QUESTION_ANSWER_RESUME_KEY,
   questionSuspendPayload,
 } from './questions.js';
+import {
+  REMOTE_STEP_CLOSE_NOTICE_TABLE,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepCloseNotifier,
+  type WorkflowRemoteStepHost,
+} from './remote-step-close-notice.js';
 import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
@@ -464,9 +470,11 @@ class TestRunner extends DurableObjectRunner<TestEnv> {
 async function workflowRemoteFixture({
   retainResult = true,
   deadlineMs,
+  host,
 }: {
   retainResult?: boolean;
   deadlineMs?: number;
+  host?: () => WorkflowRemoteStepHost;
 } = {}) {
   const env = makeProductionEnv();
   const fence = env.fence;
@@ -556,6 +564,10 @@ async function workflowRemoteFixture({
   class RemoteRunner extends TestRunner {
     protected workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
       return initializeReader(runtime);
+    }
+
+    protected workflowRemoteStepHost() {
+      return host?.();
     }
   }
   const { storage } = durableKeyValueStorageFixture();
@@ -659,6 +671,13 @@ describe('workflow remote step settlement on run close', () => {
       status: 'failed',
       settlementOutcome: 'terminal-not-success',
     });
+    // Without a close callback the run object keeps no delivery state.
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+    const tables = await testDatabase(h.env.storage)
+      .prepare('SELECT name FROM sqlite_schema WHERE name = ?')
+      .bind(REMOTE_STEP_CLOSE_NOTICE_TABLE)
+      .all();
+    expect(tables.results).toEqual([]);
   });
 
   it('settles a recorded result on terminate and keeps its audit data out of drain work', async () => {
@@ -813,6 +832,321 @@ describe('workflow remote step settlement on run close', () => {
       log.mockRestore();
       now.mockRestore();
     }
+  });
+});
+
+const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
+
+describe('workflow remote step close notices', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function closeNoticeFixture(retainResult = false) {
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(async () => undefined);
+    const hostHook = vi.fn((): WorkflowRemoteStepHost => ({ notifyClosed }));
+    const h = await workflowRemoteFixture({ retainResult, host: hostHook });
+    const closedAt = Date.now();
+    const at = async <T>(offset: number, work: () => Promise<T>) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(closedAt + offset);
+      try {
+        return await work();
+      } finally {
+        now.mockRestore();
+      }
+    };
+    return {
+      ...h,
+      at,
+      hostHook,
+      notifyClosed,
+      closedAt,
+      terminate: async () => {
+        const response = await at(0, () =>
+          h.runner.fetch(post('/runs/remote/remote-run/terminate', {})),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ status: 'cancelled' });
+      },
+      wake: (offset: number) => at(offset, () => h.reopen().alarm()),
+      notices: () => notifyClosed.mock.calls.map(([notice]) => notice),
+      count: async (
+        offset: number,
+        category:
+          | 'pending-remote-step-close-notices'
+          | 'undelivered-remote-step-close-notices',
+      ) =>
+        (
+          await new DeploymentInventory(testDatabase(h.env.storage), {
+            now: () => closedAt + offset,
+          }).read(category)
+        ).count,
+    };
+  }
+
+  it('settles from the alarm and notifies once when settlement failed after the run closed', async () => {
+    const h = await closeNoticeFixture();
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+    await h.terminate();
+    expect(
+      await h.journal.getWorkflow(h.invocation.invocationId),
+    ).toMatchObject({ status: 'dispatched' });
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+
+    await h.wake(2_000);
+    await h.wake(4_000);
+
+    expect(h.notices()).toEqual([
+      {
+        phase: 'closed',
+        workflowId: 'remote',
+        runId: 'remote-run',
+        runStatus: 'cancelled',
+        invocations: [
+          {
+            invocationId: h.invocation.invocationId,
+            writeGeneration: expect.any(Number),
+            targetKind: 'workflow',
+            priorStatus: 'dispatched',
+            permitGeneration: 1,
+            permitConsumed: true,
+            settlementOutcome: 'terminal-not-success',
+            settledAt: h.closedAt + 2_000,
+          },
+        ],
+      },
+    ]);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+  });
+
+  it('keeps the prior status when the settlement committed and its response was lost', async () => {
+    const h = await closeNoticeFixture(true);
+    h.settleClosedRunInvocations.mockImplementationOnce(async (...args) => {
+      await RemoteStepJournal.prototype.settleClosedRunInvocations.apply(
+        h.journal,
+        args,
+      );
+      throw new Error('response lost');
+    });
+    await h.terminate();
+
+    await h.wake(2_000);
+
+    expect(h.notices()).toMatchObject([
+      {
+        invocations: [
+          {
+            invocationId: h.invocation.invocationId,
+            priorStatus: 'result-retained',
+            settledAt: h.closedAt,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it.each([
+    'callback',
+    'acknowledgement',
+  ] as const)('redelivers the same notice after backoff when the %s fails', async (failing) => {
+    const h = await closeNoticeFixture();
+    if (failing === 'callback')
+      h.notifyClosed.mockRejectedValueOnce(new Error('host unavailable'));
+    else
+      vi.spyOn(
+        RemoteStepJournal.prototype,
+        'acknowledgeCloseNotice',
+      ).mockRejectedValueOnce(new Error('acknowledgement lost'));
+    await h.terminate();
+
+    await h.wake(2_000);
+    await h.wake(61_999);
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+    expect(await h.count(61_999, 'pending-remote-step-close-notices')).toBe(1);
+
+    await h.wake(62_000);
+    await h.wake(200_000);
+
+    const [first, second, ...rest] = h.notices();
+    expect(second).toEqual(first);
+    expect(rest).toEqual([]);
+    expect(await h.count(200_000, 'pending-remote-step-close-notices')).toBe(0);
+  });
+
+  it('stops retrying after the window and leaves the notice for inspection', async () => {
+    const h = await closeNoticeFixture();
+    h.notifyClosed.mockRejectedValue(new Error('host unavailable'));
+    await h.terminate();
+    await h.wake(2_000);
+
+    await h.wake(REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining('remote-step-close-notice-abandoned'),
+    );
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+    expect(await h.storage.getAlarm?.()).toBeNull();
+    const elapsed = REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    expect(await h.count(elapsed, 'pending-remote-step-close-notices')).toBe(0);
+    expect(
+      await h.count(elapsed, 'undelivered-remote-step-close-notices'),
+    ).toBe(1);
+  });
+
+  it('backs off while the fence refuses settlement and keeps the retry window', async () => {
+    const h = await closeNoticeFixture();
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+    await h.terminate();
+    await h.fence.transition({ expected: 'open', next: 'migration-locked' });
+    let offset = 2_000;
+    for (const delay of [60_000, 120_000, 240_000, 480_000, 480_000]) {
+      await h.wake(offset);
+      offset += delay;
+      expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toMatchObject({
+        attempts: 0,
+        nextAttemptAt: h.closedAt + offset,
+      });
+    }
+    offset += REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    await h.wake(offset);
+    await h.fence.transition({ expected: 'migration-locked', next: 'open' });
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+
+    await h.wake(offset + 480_000);
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+    await h.wake(offset + 540_000);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps retrying until the cleanup of a terminated run completes', async () => {
+    const h = await closeNoticeFixture();
+    const cleanup = vi
+      .spyOn(h.runtime, 'completeTerminalCleanup')
+      .mockRejectedValueOnce(new Error('object stopped'));
+    await h
+      .at(0, () =>
+        h.runner.fetch(post('/runs/remote/remote-run/terminate', {})),
+      )
+      .catch(() => undefined);
+    const attempted = cleanup.mock.calls[0];
+    if (!attempted) throw new Error('cleanup was not attempted');
+
+    await h.wake(2_000);
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+    await h.runtime.completeTerminalCleanup(...attempted);
+    await h.wake(62_000);
+
+    expect(h.notices()).toMatchObject([
+      {
+        runStatus: 'cancelled',
+        invocations: [{ invocationId: h.invocation.invocationId }],
+      },
+    ]);
+  });
+
+  it('completes termination and notifies later when the host hook throws', async () => {
+    const h = await closeNoticeFixture();
+    h.hostHook.mockImplementation(() => {
+      throw new Error('host binding missing');
+    });
+    await h.terminate();
+    h.hostHook.mockImplementation(() => ({ notifyClosed: h.notifyClosed }));
+
+    await h.wake(2_000);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a callback that hangs and schedules a retry', async () => {
+    const h = await closeNoticeFixture();
+    const controller = new AbortController();
+    h.notifyClosed.mockImplementationOnce(() => {
+      controller.abort(new Error('call timed out'));
+      return new Promise(() => {});
+    });
+    await h.terminate();
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(controller.signal);
+
+    await h.wake(2_000);
+
+    expect(timeout).toHaveBeenCalledWith(25_000);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toMatchObject({
+      attempts: 1,
+      nextAttemptAt: h.closedAt + 62_000,
+    });
+  });
+
+  it('delivers more than 100 invocations in successive notices', async () => {
+    const h = await closeNoticeFixture();
+    const db = testDatabase(h.env.storage);
+    const [stored] = (
+      await db
+        .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE}`)
+        .all<Record<string, unknown>>()
+    ).results;
+    if (!stored) throw new Error('invocation row missing');
+    const columns = Object.keys(stored);
+    for (let copy = 1; copy <= 100; copy += 1) {
+      const row: Record<string, unknown> = {
+        ...stored,
+        invocation_id: `copy-${copy}`,
+        suspended_at: Number(stored.suspended_at) + copy,
+      };
+      await db
+        .prepare(
+          `INSERT INTO ${REMOTE_STEP_TABLE} (${columns.join(', ')})
+            VALUES (${columns.map(() => '?').join(', ')})`,
+        )
+        .bind(...columns.map((column) => row[column]))
+        .run();
+    }
+    await h.terminate();
+
+    await h.wake(2_000);
+    await h.wake(4_000);
+
+    const pages = h.notices().map(({ invocations }) => invocations);
+    expect(pages.map(({ length }) => length)).toEqual([100, 1]);
+    expect(
+      new Set(pages.flat().map(({ invocationId }) => invocationId)).size,
+    ).toBe(101);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+  });
+
+  it('shares the alarm with a duty that is due earlier', async () => {
+    const h = await closeNoticeFixture();
+    h.notifyClosed.mockRejectedValue(new Error('host unavailable'));
+    await h.terminate();
+    const parentNotice = 'flowsafe:parent-notify:v1';
+    await h.storage.put(parentNotice, {
+      workflowId: 'remote',
+      runId: 'remote-run',
+      settledAt: h.closedAt,
+      nextAttemptAt: h.closedAt + 30_000,
+      attempts: 0,
+    });
+
+    await h.wake(2_000);
+    expect(await h.storage.getAlarm?.()).toBe(h.closedAt + 30_000);
+
+    await h.storage.delete(parentNotice);
+    await h.wake(10_000);
+    expect(await h.storage.getAlarm?.()).toBe(h.closedAt + 62_000);
   });
 });
 

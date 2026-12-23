@@ -265,6 +265,14 @@ export {
   type QuestionRecord,
   questionSuspendPayload,
 } from './questions.js';
+export {
+  REMOTE_STEP_CLOSE_NOTICE_TABLE,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepClosedInvocation,
+  type RemoteStepCloseNotice,
+  type RemoteStepCloseNotifier,
+  type WorkflowRemoteStepHost,
+} from './remote-step-close-notice.js';
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,

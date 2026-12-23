@@ -70,6 +70,12 @@ export {
   type QuestionRecord,
   questionSuspendPayload,
 } from '../do-runner/questions.js';
+export type {
+  RemoteStepClosedInvocation,
+  RemoteStepCloseNotice,
+  RemoteStepCloseNotifier,
+  WorkflowRemoteStepHost,
+} from '../do-runner/remote-step-close-notice.js';
 export { createRemoteStepExpirySweep } from '../do-runner/remote-step-expiry.js';
 export type { RunTerminalCleanup } from '../do-runner/run-lifecycle.js';
 export {
