@@ -5124,10 +5124,12 @@ describe('DurableObjectRunner interrupted closes', () => {
         return wakes;
       },
       unregisterWorkflow: () => {
+        const fence = env.fence;
+        if (!fence) throw new Error('execution fence unavailable');
         env.runtime = init(
           { storage: env.storage },
           {
-            executionFence: env.fence,
+            executionFence: fence,
             startIdempotency: newTestStartIdempotency(env.storage),
           },
         ).runtime;
