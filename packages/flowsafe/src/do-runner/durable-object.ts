@@ -9,9 +9,10 @@
 // (idFromName(`${workflowId}:${runId}`)) makes those locks authoritative,
 // since all traffic for a run lands on one instance. The object's alarm is
 // reserved for settling a run whose execution leg stopped mid-step, for
-// recovering run-owner claims that outlive an interrupted start, and for the
-// per-suspension deadlines of this run (suspension-deadline.ts); the duties
-// share one wake, armed at the earliest due time.
+// recovering run-owner claims that outlive an interrupted start, for the
+// per-suspension deadlines of this run (suspension-deadline.ts), and for the
+// host's close notices (remote-step-close-notice.ts); the duties share one
+// wake, armed at the earliest due time.
 
 import { AnswersInvalidError } from '../answer-schema.js';
 import type {
@@ -105,6 +106,13 @@ import {
   supersedeOpenQuestions,
   supersedeQuestion,
 } from './questions.js';
+import {
+  REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepCloseNotifier,
+  type WorkflowRemoteStepHost,
+  waitForSignal,
+} from './remote-step-close-notice.js';
 import {
   RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
@@ -343,6 +351,34 @@ const QUESTION_RECOVERY_KEY = 'flowsafe:question-recovery:v1';
 const PARENT_NOTIFY_KEY = 'flowsafe:parent-notify:v1';
 const CHILD_CASCADE_KEY = 'flowsafe:child-cascade:v1';
 const CHILD_RUN_RETRY_LIMIT_MS = 86_400_000;
+const RUN_CLOSE_KEY = 'flowsafe:run-close:v1';
+const RUN_CLOSE_RETRY_MS = 60_000;
+const RUN_CLOSE_RETRY_MAX_MS = 900_000;
+// How long a record is kept for a run that has no stored intent yet.
+const RUN_CLOSE_INTENT_WAIT_MS = 900_000;
+
+interface RunClose {
+  workflowId: string;
+  runId: string;
+  armedAt: number;
+  nextAttemptAt: number;
+  attempts: number;
+  /** The latest attempt was refused by the execution fence. */
+  fenceRefused?: boolean;
+}
+
+const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
+
+interface RemoteStepCloseDelivery {
+  workflowId: string;
+  runId: string;
+  /** Start of the retry window. A fence refusal restarts it. */
+  startedAt: number;
+  nextAttemptAt: number;
+  attempts: number;
+  /** Consecutive fence refusals, which back off without spending `attempts`. */
+  fenceRefusals: number;
+}
 
 interface ParentNotice {
   workflowId: string;
@@ -628,6 +664,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     _env: TEnv,
     _runtime: RunnerRuntime,
   ): Promise<WorkflowRemoteStepContinuationReader | undefined> {
+    return undefined;
+  }
+
+  /**
+   * Callbacks into the host's record of remote work. With `notifyClosed`, the
+   * alarm reports each remote-step invocation that closing the run settled.
+   */
+  protected workflowRemoteStepHost(
+    _env: TEnv,
+  ): WorkflowRemoteStepHost | undefined {
     return undefined;
   }
 
@@ -1265,6 +1311,143 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
   }
 
+  /** Record that this run is being closed, so the alarm can finish the close. */
+  async #armRunClose(workflowId: string, runId: string): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage?.setAlarm) return;
+    try {
+      const previous = await storage.get<RunClose>(RUN_CLOSE_KEY);
+      const now = Date.now();
+      const nextAttemptAt = now + RUN_CLOSE_RETRY_MS;
+      // An earlier record supplies its own due time to the arm. Passing it here
+      // would replace the recovery cadence with a wake up to 15 minutes out.
+      await this.#armNextAlarm(previous ? undefined : nextAttemptAt);
+      await storage.put<RunClose>(RUN_CLOSE_KEY, {
+        attempts: 0,
+        nextAttemptAt,
+        ...previous,
+        workflowId,
+        runId,
+        armedAt: now,
+      });
+    } catch (error) {
+      console.error('run close could not be recorded', error);
+    }
+  }
+
+  async #clearRunClose(): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage) return;
+    try {
+      if ((await storage.get<RunClose>(RUN_CLOSE_KEY)) === undefined) return;
+      await storage.delete(RUN_CLOSE_KEY);
+      // A run with no suspension deadline gets no later arm, so the record's
+      // own wake would remain.
+      await this.#armNextAlarm();
+    } catch (error) {
+      // The run has ended, and the alarm drops a record it finds afterwards.
+      console.error('run close record could not be cleared', error);
+    }
+  }
+
+  /**
+   * Finish a cancellation or expiry that stopped before the run ended. Answers
+   * whether a due attempt could not read the run.
+   */
+  async #finishRunClose(): Promise<boolean> {
+    const storage = this.state?.storage;
+    const record = await storage?.get<RunClose>(RUN_CLOSE_KEY);
+    const now = Date.now();
+    if (!storage || !record || record.nextAttemptAt > now) return false;
+    const { workflowId, runId, armedAt, attempts, fenceRefused } = record;
+    // Stored before any work, so an attempt that stops or throws leaves a
+    // future due time.
+    await storage.put<RunClose>(RUN_CLOSE_KEY, {
+      ...record,
+      attempts: attempts + 1,
+      fenceRefused: false,
+      nextAttemptAt:
+        now +
+        Math.min(RUN_CLOSE_RETRY_MS * 2 ** attempts, RUN_CLOSE_RETRY_MAX_MS),
+    });
+    // Requests arm outside the operation lock. A record armed since the read
+    // above belongs to a close this duty has not seen.
+    const drop = async () => {
+      const current = await storage.get<RunClose>(RUN_CLOSE_KEY);
+      if (current?.armedAt === armedAt) await storage.delete(RUN_CLOSE_KEY);
+    };
+    try {
+      this.#assertRunIdentity(workflowId, runId);
+      const runtime = this.#ensureRuntime();
+      const current = await runtime
+        .authoritativeStartState(workflowId, runId, { includeLegacy: true })
+        .catch((error: unknown) => {
+          console.error('run close recovery could not read the run', error);
+          return 'unreadable' as const;
+        });
+      // Kept without a time limit: the run may hold an accepted intent.
+      if (current === 'unreadable') return true;
+      const lifecycle = lifecycleFromRequestContext(
+        current?.snapshot.requestContext,
+      );
+      const intent = lifecycle?.transitionIntent;
+      const terminal = lifecycle?.terminal;
+      const pending = intent ?? terminal;
+      if (
+        !current ||
+        terminal?.cleanupCompletedAt !== undefined ||
+        (!pending && isTerminalRunStatus(current.summary?.status))
+      ) {
+        await drop();
+        return false;
+      }
+      if (!pending) {
+        if (now >= armedAt + RUN_CLOSE_INTENT_WAIT_MS) await drop();
+        return false;
+      }
+      if (
+        intent?.childCascadeStarted &&
+        (await storage.get(CHILD_CASCADE_KEY)) !== undefined
+      )
+        return false;
+      const [principal] = pending.replayPrincipals;
+      if (!principal) throw new RunStateUnreadableError(workflowId, runId);
+      const owner =
+        (await this.runOwnership(this.env).owner('run', runId)) ?? principal;
+      const result = await runtime.cascadeTerminateAsPrincipal(
+        workflowId,
+        runId,
+        pending.status,
+        owner,
+        (status, commitIntent) =>
+          this.#cascadeChildren(workflowId, runId, status, commitIntent),
+      );
+      await this.#finalizeAndPublishTerminal(
+        runtime,
+        workflowId,
+        runId,
+        owner,
+        result,
+      );
+    } catch (error) {
+      if (!isExecutionFenceRefusal(error)) throw error;
+      if (!fenceRefused)
+        console.error(
+          'run close recovery refused by the execution fence',
+          error,
+        );
+      const current = await storage.get<RunClose>(RUN_CLOSE_KEY);
+      if (current)
+        await storage.put<RunClose>(RUN_CLOSE_KEY, {
+          ...current,
+          attempts,
+          fenceRefused: true,
+          nextAttemptAt: Date.now() + RUN_CLOSE_RETRY_MS,
+        });
+    }
+    return false;
+  }
+
   async #childResult(
     workflowId: string,
     runId: string,
@@ -1418,7 +1601,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         throw new ChildRunRefusedError('HOST_REFUSED');
       return selected;
     };
+    // Read first: a run this object cannot read must not leave a record.
     const selected = await read();
+    await this.#armRunClose(workflowId, runId);
     const frameKey = this.#inFlightKey(workflowId, runId);
     const frame = this.#startsInFlight.get(frameKey);
     const frameOwner = matchesChildLineage(entry, frame?.childLineage)
@@ -1723,6 +1908,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     if (settling) {
       try {
+        await this.#stageRemoteStepClose(workflowId, runId);
         const failed = await runtime.failChildAwaitResume(
           workflowId,
           runId,
@@ -1875,6 +2061,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     summary: RunSummary,
   ): Promise<RunSummary> {
     if (!hasInvalidChildAwait(summary)) return summary;
+    await this.#stageRemoteStepClose(workflowId, summary.runId);
     const failed = await this.#ensureRuntime().failInvalidChildAwait(
       workflowId,
       summary.runId,
@@ -2717,15 +2904,169 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     return this.#workflowRemoteReader;
   }
 
+  #remoteStepCloseNotifier(): RemoteStepCloseNotifier | undefined {
+    const host = this.workflowRemoteStepHost(this.env);
+    return host?.notifyClosed?.bind(host);
+  }
+
+  async #stageRemoteStepClose(
+    workflowId: string,
+    runId: string,
+  ): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage) return;
+    try {
+      if (!this.#remoteStepCloseNotifier()) return;
+    } catch (error) {
+      // Terminal cleanup awaits this method. The alarm calls the hook again.
+      console.error(
+        JSON.stringify({
+          type: 'remote-step-close-host-error',
+          workflowId,
+          runId,
+          error: errorMessageOf(error),
+        }),
+      );
+    }
+    if ((await storage.get(REMOTE_STEP_CLOSE_KEY)) !== undefined) return;
+    const now = Date.now();
+    const nextAttemptAt = now + SUSPENSION_DEADLINE_ARM_FLOOR_MS;
+    // The wake settles and delivers if the object stops after writing the record.
+    await this.#armNextAlarm(nextAttemptAt);
+    await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+      workflowId,
+      runId,
+      startedAt: now,
+      nextAttemptAt,
+      attempts: 0,
+      fenceRefusals: 0,
+    });
+  }
+
+  async #sendRemoteStepCloseNotice(): Promise<void> {
+    const storage = this.state?.storage;
+    const delivery = await storage?.get<RemoteStepCloseDelivery>(
+      REMOTE_STEP_CLOSE_KEY,
+    );
+    if (!storage || !delivery || delivery.nextAttemptAt > Date.now()) return;
+    const { workflowId, runId } = delivery;
+    this.#assertRunIdentity(workflowId, runId);
+    const abandon = async (error?: unknown) => {
+      await storage.delete(REMOTE_STEP_CLOSE_KEY);
+      console.error(
+        JSON.stringify({
+          type: 'remote-step-close-notice-abandoned',
+          workflowId,
+          runId,
+          ...(error === undefined ? {} : { error: errorMessageOf(error) }),
+        }),
+      );
+    };
+    let expiresAt = delivery.startedAt + REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    try {
+      const reader = await this.#resolveWorkflowRemoteReader(
+        this.#ensureRuntime(),
+      );
+      if (!reader) {
+        await storage.delete(REMOTE_STEP_CLOSE_KEY);
+        return;
+      }
+      const notifyClosed = this.#remoteStepCloseNotifier();
+      if (!notifyClosed)
+        throw new Error('remote step close callback is not configured');
+      if (
+        !reader.settleClosedRunInvocations ||
+        !reader.readCloseNotice ||
+        !reader.acknowledgeCloseNotice
+      )
+        throw new Error('remote step reader cannot deliver close notices');
+      await reader.settleClosedRunInvocations(workflowId, runId, {
+        closeNotices: true,
+      });
+      const notice = await reader.readCloseNotice(workflowId, runId);
+      if (!notice) {
+        if (
+          await reader.readCloseNotice(workflowId, runId, {
+            includeExpired: true,
+          })
+        )
+          await abandon();
+        else await storage.delete(REMOTE_STEP_CLOSE_KEY);
+        return;
+      }
+      expiresAt =
+        Math.max(...notice.invocations.map(({ settledAt }) => settledAt)) +
+        REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+      const now = Date.now();
+      if (now >= expiresAt) {
+        await abandon();
+        return;
+      }
+      const signal = AbortSignal.timeout(
+        Math.min(REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS, expiresAt - now),
+      );
+      await waitForSignal(notifyClosed(notice, signal), signal);
+      await reader.acknowledgeCloseNotice(notice);
+      if (
+        await reader.readCloseNotice(workflowId, runId, {
+          includeExpired: true,
+        })
+      )
+        await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+          ...delivery,
+          attempts: 0,
+          fenceRefusals: 0,
+          nextAttemptAt: Date.now() + SUSPENSION_DEADLINE_ARM_FLOOR_MS,
+        });
+      else await storage.delete(REMOTE_STEP_CLOSE_KEY);
+    } catch (error) {
+      const now = Date.now();
+      if (
+        error instanceof RemoteStepSettlementFencedError ||
+        isExecutionFenceRefusal(error)
+      ) {
+        const fenceRefusals = delivery.fenceRefusals + 1;
+        await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+          ...delivery,
+          startedAt: now,
+          fenceRefusals,
+          nextAttemptAt: childRunRetryAt(
+            now,
+            fenceRefusals,
+            Number.POSITIVE_INFINITY,
+          ),
+        });
+        return;
+      }
+      if (now >= expiresAt) {
+        await abandon(error);
+        return;
+      }
+      const attempts = delivery.attempts + 1;
+      await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+        ...delivery,
+        attempts,
+        fenceRefusals: 0,
+        nextAttemptAt: childRunRetryAt(now, attempts, expiresAt),
+      });
+      console.error('remote step close notice failed', error);
+    }
+  }
+
   async #settleClosedRunInvocationsBestEffort(
     workflowId: string,
     runId: string,
   ): Promise<void> {
     try {
+      await this.#stageRemoteStepClose(workflowId, runId);
       const reader = await this.#resolveWorkflowRemoteReader(
         this.#ensureRuntime(),
       );
-      await reader?.settleClosedRunInvocations?.(workflowId, runId);
+      if (this.#remoteStepCloseNotifier())
+        await reader?.settleClosedRunInvocations?.(workflowId, runId, {
+          closeNotices: true,
+        });
+      else await reader?.settleClosedRunInvocations?.(workflowId, runId);
     } catch (error) {
       const log = JSON.stringify({
         type: 'remote-step-run-close-settlement-error',
@@ -2756,6 +3097,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (result.cleanup.cleanupCompleted) {
       await this.#recordRunEnd(workflowId, result.summary);
       await this.#completeChildCascade();
+      await this.#clearRunClose();
       return result.summary;
     }
     const hooks = this.runLifecycle(this.env);
@@ -2792,6 +3134,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     if (result.summary.parentRunId)
       await this.#stageParentNotice(workflowId, runId, result.cleanup.revision);
+    await this.#stageRemoteStepClose(workflowId, runId);
     const summary = await runtime.completeTerminalCleanup(
       workflowId,
       runId,
@@ -2800,6 +3143,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (validate) await validate();
     await this.#recordRunEnd(workflowId, summary);
     await this.#completeChildCascade();
+    await this.#clearRunClose();
     return summary;
   }
 
@@ -2938,9 +3282,18 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       ?.nextAttemptAt;
     const cascadeDue = (await storage.get<ChildCascade>(CHILD_CASCADE_KEY))
       ?.nextAttemptAt;
-    const recoveryTimes = [recoveryDue, noticeDue, cascadeDue].filter(
-      (time): time is number => time !== undefined,
-    );
+    const remoteCloseDue = (
+      await storage.get<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY)
+    )?.nextAttemptAt;
+    const runCloseDue = (await storage.get<RunClose>(RUN_CLOSE_KEY))
+      ?.nextAttemptAt;
+    const recoveryTimes = [
+      recoveryDue,
+      noticeDue,
+      cascadeDue,
+      remoteCloseDue,
+      runCloseDue,
+    ].filter((time): time is number => time !== undefined);
     const due = nextDutyAlarmAt(
       suspensionDueAt,
       recoveryTimes.length === 0 ? undefined : Math.min(...recoveryTimes),
@@ -4088,9 +4441,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
    * computed from a still-due entry that no ledger backed off lands on the
    * floor and wakes again a second later, forever. The one exception is the
    * 24 h abandonment of a continuously unreadable entry: that settles the
-   * entry, so it converges.
+   * entry, so it converges. With no entry due, an unreadable run also converges
+   * when `closeUnreadable` says the run-close record met the same fault: that
+   * record's backoff then sets the next wake in place of the watchdog.
    */
-  async #runDueSuspensionDeadline(now: number): Promise<boolean> {
+  async #runDueSuspensionDeadline(
+    now: number,
+    closeUnreadable: boolean,
+  ): Promise<boolean> {
     let stored: SuspensionDeadlineRecord | undefined;
     let entry: SuspensionDeadlineEntry | undefined;
     try {
@@ -4186,7 +4544,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         // them all.
         return stored && entry
           ? await this.#markSuspensionDeadlineUnreadable(stored, now)
-          : false;
+          : closeUnreadable;
       }
       console.error('suspension deadline wake failed', error);
       // The charge names the entry this wake had in hand, never one re-selected
@@ -4726,6 +5084,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('child cascade recovery failed', error);
       }
+      let closeUnreadable = false;
+      try {
+        closeUnreadable = await this.#finishRunClose();
+      } catch (error) {
+        console.error('run close recovery failed', error);
+      }
       let recoveryError: unknown;
       try {
         const recovered = await this.#recoverPendingRunOwner();
@@ -4744,7 +5108,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('child settlement notice recovery failed', error);
       }
-      const converged = await this.#runDueSuspensionDeadline(Date.now());
+      try {
+        await this.#sendRemoteStepCloseNotice();
+      } catch (error) {
+        console.error('remote step close notice recovery failed', error);
+      }
+      const converged = await this.#runDueSuspensionDeadline(
+        Date.now(),
+        closeUnreadable,
+      );
       // A duty that converged nothing has no arm to compute: the watchdog set
       // at the top of this body IS the cadence it falls back to, and re-arming
       // here would min it against an entry no ledger could back off — the same
@@ -5777,6 +6149,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           'run',
           runId,
         );
+        await this.#armRunClose(workflowId, runId);
         const frame = this.#startsInFlight.get(frameKey);
         const replayPrincipals = [
           principal,
@@ -5855,6 +6228,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         'run',
         runId,
       );
+      // The sweep selects rows without checking that their workflow is still
+      // registered, and a run this object cannot read must not leave a record.
+      await runtime.authoritativeStartState(workflowId, runId, {
+        includeLegacy: true,
+      });
+      await this.#armRunClose(workflowId, runId);
       await runtime.cancelActiveExecution(
         workflowId,
         runId,
@@ -6028,18 +6407,7 @@ async function waitForChildCall<T>(
   call: Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (!signal) return call;
-  let onAbort: () => void = () => {};
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([call, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
+  return signal ? waitForSignal(call, signal) : call;
 }
 
 /** The run-channel wire frame containing the authoritative RunSummary. */

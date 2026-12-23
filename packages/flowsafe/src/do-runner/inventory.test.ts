@@ -513,6 +513,7 @@ describe('deployment drain inventory', () => {
       'signal-subscriptions',
       'open-questions',
       'expired-remote-steps',
+      'undelivered-remote-step-close-notices',
       'abandoned-start-reservations',
     ]);
     // #then — the two states no query can see are DECLARED, not omitted.

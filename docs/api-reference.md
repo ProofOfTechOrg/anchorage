@@ -14,6 +14,7 @@ Use public package exports only. Paths under `src/` and generated `dist/` files 
 | `@proofoftech/breakwater/rbac` | Actor roles, request-context lookup, `RBACMiddleware`, and the permission identifier/projection contract |
 | `@proofoftech/breakwater/audit` | `AuditLogger`, metrics adapter, sink fan-out, and audit types |
 | `@proofoftech/breakwater/connector-sdk` | `createConnector`, `invokeConnector`, redacted validation errors, manifests, context keys, guarded fetch, D1/in-memory idempotency and rate-limit stores |
+| `@proofoftech/breakwater/egress-fetch` | `egressFetch`, its option and decision-record types, and its errors, without loading `@mastra/core` at runtime |
 | `@proofoftech/breakwater/agent-cli` | Generic, Claude Code, and Codex CLI connectors plus injected execution types |
 
 The root barrel re-exports every supported breakwater module. Prefer the
@@ -59,7 +60,7 @@ The migration and idempotency surfaces are grouped by subpath:
 
 | Import path | Operational exports |
 | --- | --- |
-| `@proofoftech/flowsafe/do-runner` | `ExecutionFenceStore`, `ExecutionFenceWiring`, `ExecutionFenceState`, `ExecutionFenceReading`, `ExecutionFenceTransition`, `executionFenceFor`, `readExecutionFence`, `admitsRunStart`, `admitsExistingRun`, `admitsWorkAuthoring`, `admitsDrainableExecution`, `ExecutionFencedError`, `ExecutionFenceUnreadableError`, `FenceTransitionConflictError`, `StartIdempotencyStore`, `StartIdempotencyWiring`, `startIdempotencyFor`, `beginIdempotentStart`, the start-reservation error classes and guards, `DeploymentInventory`, `INVENTORY_CATEGORIES`, `INVENTORY_DRAIN_PROOF`, `INVENTORY_UNENUMERABLE`, and `FLOWSAFE_TABLES` |
+| `@proofoftech/flowsafe/do-runner` | `ExecutionFenceStore`, `ExecutionFenceWiring`, `ExecutionFenceState`, `ExecutionFenceReading`, `ExecutionFenceTransition`, `executionFenceFor`, `readExecutionFence`, `admitsRunStart`, `admitsExistingRun`, `admitsWorkAuthoring`, `admitsDrainableExecution`, `ExecutionFencedError`, `ExecutionFenceUnreadableError`, `FenceTransitionConflictError`, `StartIdempotencyStore`, `StartIdempotencyWiring`, `startIdempotencyFor`, `beginIdempotentStart`, the start-reservation error classes and guards, `DeploymentInventory`, `INVENTORY_CATEGORIES`, `INVENTORY_DRAIN_PROOF`, `INVENTORY_UNENUMERABLE`, `FLOWSAFE_TABLES`, `WorkflowRemoteStepHost`, `RemoteStepCloseNotifier`, `RemoteStepCloseNotice`, `RemoteStepClosedInvocation`, `REMOTE_STEP_CLOSE_NOTICE_TABLE`, and `REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS` |
 | `@proofoftech/flowsafe/host-kit` | `RunRouterOptions`, `RunRouterStartIdempotency`, `createRunRouter`, `FlowsafeWorkerEnv`, and `createFlowsafeWorker`; the composed Worker owns the execution-fence and inventory admin routes |
 | `@proofoftech/flowsafe/agent-host` | `AgentThreadStartInput`, `AgentThreadTopologyOptions`, `AgentThreadTopology`, and `createAgentThreadTopology` |
 | `@proofoftech/flowsafe/background-tasks` | `BackgroundTaskHost`, `BackgroundTaskReads`, and `EXECUTION_FENCE_SUSPEND_KEY` |
@@ -77,7 +78,7 @@ Safe browser imports:
 
 Server or Worker imports:
 
-- the `@proofoftech/breakwater` barrel, the `@proofoftech/breakwater/agent` processors, and `@proofoftech/breakwater/connector-sdk`
+- the `@proofoftech/breakwater` barrel, the `@proofoftech/breakwater/agent` processors, `@proofoftech/breakwater/connector-sdk`, and `@proofoftech/breakwater/egress-fetch`
 - flowsafe approval API, agent host, the `@proofoftech/flowsafe/do-runner` entry, host kit, agents, schedules, signals, providers, tasks, artifacts, and audit export
 
 Node-only execution:

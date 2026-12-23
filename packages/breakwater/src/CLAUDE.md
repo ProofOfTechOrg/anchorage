@@ -6,6 +6,7 @@
 - `rbac/`: actor roles and input authorization
 - `audit/`: audit logger, metrics, and sink composition
 - `connector-sdk/`: guarded Mastra tool wrapper and stores
+- `egress-fetch/`: leaf entry for the guarded fetch; its runtime import graph must not reach `@mastra/core`
 - `agent-cli/`: Claude Code and Codex connector adapters
 - `connector-decision.ts`: connector decision codes, their classification, and the connector error classes
 - `host-input.ts`: internal readers for host-supplied configuration

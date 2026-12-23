@@ -14,7 +14,7 @@ import {
   createConnector,
   invokeConnector,
 } from '@proofoftech/breakwater';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { nestedArray } from '../../test-support/deep-json.js';
 import {
@@ -92,6 +92,12 @@ import {
   QUESTION_ANSWER_RESUME_KEY,
   questionSuspendPayload,
 } from './questions.js';
+import {
+  REMOTE_STEP_CLOSE_NOTICE_TABLE,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepCloseNotifier,
+  type WorkflowRemoteStepHost,
+} from './remote-step-close-notice.js';
 import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
@@ -464,9 +470,11 @@ class TestRunner extends DurableObjectRunner<TestEnv> {
 async function workflowRemoteFixture({
   retainResult = true,
   deadlineMs,
+  host,
 }: {
   retainResult?: boolean;
   deadlineMs?: number;
+  host?: () => WorkflowRemoteStepHost;
 } = {}) {
   const env = makeProductionEnv();
   const fence = env.fence;
@@ -556,6 +564,10 @@ async function workflowRemoteFixture({
   class RemoteRunner extends TestRunner {
     protected workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
       return initializeReader(runtime);
+    }
+
+    protected workflowRemoteStepHost() {
+      return host?.();
     }
   }
   const { storage } = durableKeyValueStorageFixture();
@@ -659,6 +671,13 @@ describe('workflow remote step settlement on run close', () => {
       status: 'failed',
       settlementOutcome: 'terminal-not-success',
     });
+    // Without a close callback the run object keeps no delivery state.
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+    const tables = await testDatabase(h.env.storage)
+      .prepare('SELECT name FROM sqlite_schema WHERE name = ?')
+      .bind(REMOTE_STEP_CLOSE_NOTICE_TABLE)
+      .all();
+    expect(tables.results).toEqual([]);
   });
 
   it('settles a recorded result on terminate and keeps its audit data out of drain work', async () => {
@@ -813,6 +832,321 @@ describe('workflow remote step settlement on run close', () => {
       log.mockRestore();
       now.mockRestore();
     }
+  });
+});
+
+const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
+
+describe('workflow remote step close notices', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function closeNoticeFixture(retainResult = false) {
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(async () => undefined);
+    const hostHook = vi.fn((): WorkflowRemoteStepHost => ({ notifyClosed }));
+    const h = await workflowRemoteFixture({ retainResult, host: hostHook });
+    const closedAt = Date.now();
+    const at = async <T>(offset: number, work: () => Promise<T>) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(closedAt + offset);
+      try {
+        return await work();
+      } finally {
+        now.mockRestore();
+      }
+    };
+    return {
+      ...h,
+      at,
+      hostHook,
+      notifyClosed,
+      closedAt,
+      terminate: async () => {
+        const response = await at(0, () =>
+          h.runner.fetch(post('/runs/remote/remote-run/terminate', {})),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ status: 'cancelled' });
+      },
+      wake: (offset: number) => at(offset, () => h.reopen().alarm()),
+      notices: () => notifyClosed.mock.calls.map(([notice]) => notice),
+      count: async (
+        offset: number,
+        category:
+          | 'pending-remote-step-close-notices'
+          | 'undelivered-remote-step-close-notices',
+      ) =>
+        (
+          await new DeploymentInventory(testDatabase(h.env.storage), {
+            now: () => closedAt + offset,
+          }).read(category)
+        ).count,
+    };
+  }
+
+  it('settles from the alarm and notifies once when settlement failed after the run closed', async () => {
+    const h = await closeNoticeFixture();
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+    await h.terminate();
+    expect(
+      await h.journal.getWorkflow(h.invocation.invocationId),
+    ).toMatchObject({ status: 'dispatched' });
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+
+    await h.wake(2_000);
+    await h.wake(4_000);
+
+    expect(h.notices()).toEqual([
+      {
+        phase: 'closed',
+        workflowId: 'remote',
+        runId: 'remote-run',
+        runStatus: 'cancelled',
+        invocations: [
+          {
+            invocationId: h.invocation.invocationId,
+            writeGeneration: expect.any(Number),
+            targetKind: 'workflow',
+            priorStatus: 'dispatched',
+            permitGeneration: 1,
+            permitConsumed: true,
+            settlementOutcome: 'terminal-not-success',
+            settledAt: h.closedAt + 2_000,
+          },
+        ],
+      },
+    ]);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+  });
+
+  it('keeps the prior status when the settlement committed and its response was lost', async () => {
+    const h = await closeNoticeFixture(true);
+    h.settleClosedRunInvocations.mockImplementationOnce(async (...args) => {
+      await RemoteStepJournal.prototype.settleClosedRunInvocations.apply(
+        h.journal,
+        args,
+      );
+      throw new Error('response lost');
+    });
+    await h.terminate();
+
+    await h.wake(2_000);
+
+    expect(h.notices()).toMatchObject([
+      {
+        invocations: [
+          {
+            invocationId: h.invocation.invocationId,
+            priorStatus: 'result-retained',
+            settledAt: h.closedAt,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it.each([
+    'callback',
+    'acknowledgement',
+  ] as const)('redelivers the same notice after backoff when the %s fails', async (failing) => {
+    const h = await closeNoticeFixture();
+    if (failing === 'callback')
+      h.notifyClosed.mockRejectedValueOnce(new Error('host unavailable'));
+    else
+      vi.spyOn(
+        RemoteStepJournal.prototype,
+        'acknowledgeCloseNotice',
+      ).mockRejectedValueOnce(new Error('acknowledgement lost'));
+    await h.terminate();
+
+    await h.wake(2_000);
+    await h.wake(61_999);
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+    expect(await h.count(61_999, 'pending-remote-step-close-notices')).toBe(1);
+
+    await h.wake(62_000);
+    await h.wake(200_000);
+
+    const [first, second, ...rest] = h.notices();
+    expect(second).toEqual(first);
+    expect(rest).toEqual([]);
+    expect(await h.count(200_000, 'pending-remote-step-close-notices')).toBe(0);
+  });
+
+  it('stops retrying after the window and leaves the notice for inspection', async () => {
+    const h = await closeNoticeFixture();
+    h.notifyClosed.mockRejectedValue(new Error('host unavailable'));
+    await h.terminate();
+    await h.wake(2_000);
+
+    await h.wake(REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining('remote-step-close-notice-abandoned'),
+    );
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+    expect(await h.storage.getAlarm?.()).toBeNull();
+    const elapsed = REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    expect(await h.count(elapsed, 'pending-remote-step-close-notices')).toBe(0);
+    expect(
+      await h.count(elapsed, 'undelivered-remote-step-close-notices'),
+    ).toBe(1);
+  });
+
+  it('backs off while the fence refuses settlement and keeps the retry window', async () => {
+    const h = await closeNoticeFixture();
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+    await h.terminate();
+    await h.fence.transition({ expected: 'open', next: 'migration-locked' });
+    let offset = 2_000;
+    for (const delay of [60_000, 120_000, 240_000, 480_000, 480_000]) {
+      await h.wake(offset);
+      offset += delay;
+      expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toMatchObject({
+        attempts: 0,
+        nextAttemptAt: h.closedAt + offset,
+      });
+    }
+    offset += REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    await h.wake(offset);
+    await h.fence.transition({ expected: 'migration-locked', next: 'open' });
+    h.settleClosedRunInvocations.mockRejectedValueOnce(
+      new Error('journal unavailable'),
+    );
+
+    await h.wake(offset + 480_000);
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+    await h.wake(offset + 540_000);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps retrying until the cleanup of a terminated run completes', async () => {
+    const h = await closeNoticeFixture();
+    const cleanup = vi
+      .spyOn(h.runtime, 'completeTerminalCleanup')
+      .mockRejectedValueOnce(new Error('object stopped'));
+    await h
+      .at(0, () =>
+        h.runner.fetch(post('/runs/remote/remote-run/terminate', {})),
+      )
+      .catch(() => undefined);
+    const attempted = cleanup.mock.calls[0];
+    if (!attempted) throw new Error('cleanup was not attempted');
+
+    await h.wake(2_000);
+    expect(h.notifyClosed).not.toHaveBeenCalled();
+    await h.runtime.completeTerminalCleanup(...attempted);
+    await h.wake(62_000);
+
+    expect(h.notices()).toMatchObject([
+      {
+        runStatus: 'cancelled',
+        invocations: [{ invocationId: h.invocation.invocationId }],
+      },
+    ]);
+  });
+
+  it('completes termination and notifies later when the host hook throws', async () => {
+    const h = await closeNoticeFixture();
+    h.hostHook.mockImplementation(() => {
+      throw new Error('host binding missing');
+    });
+    await h.terminate();
+    h.hostHook.mockImplementation(() => ({ notifyClosed: h.notifyClosed }));
+
+    await h.wake(2_000);
+
+    expect(h.notifyClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a callback that hangs and schedules a retry', async () => {
+    const h = await closeNoticeFixture();
+    const controller = new AbortController();
+    h.notifyClosed.mockImplementationOnce(() => {
+      controller.abort(new Error('call timed out'));
+      return new Promise(() => {});
+    });
+    await h.terminate();
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(controller.signal);
+
+    await h.wake(2_000);
+
+    expect(timeout).toHaveBeenCalledWith(25_000);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toMatchObject({
+      attempts: 1,
+      nextAttemptAt: h.closedAt + 62_000,
+    });
+  });
+
+  it('delivers more than 100 invocations in successive notices', async () => {
+    const h = await closeNoticeFixture();
+    const db = testDatabase(h.env.storage);
+    const [stored] = (
+      await db
+        .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE}`)
+        .all<Record<string, unknown>>()
+    ).results;
+    if (!stored) throw new Error('invocation row missing');
+    const columns = Object.keys(stored);
+    for (let copy = 1; copy <= 100; copy += 1) {
+      const row: Record<string, unknown> = {
+        ...stored,
+        invocation_id: `copy-${copy}`,
+        suspended_at: Number(stored.suspended_at) + copy,
+      };
+      await db
+        .prepare(
+          `INSERT INTO ${REMOTE_STEP_TABLE} (${columns.join(', ')})
+            VALUES (${columns.map(() => '?').join(', ')})`,
+        )
+        .bind(...columns.map((column) => row[column]))
+        .run();
+    }
+    await h.terminate();
+
+    await h.wake(2_000);
+    await h.wake(4_000);
+
+    const pages = h.notices().map(({ invocations }) => invocations);
+    expect(pages.map(({ length }) => length)).toEqual([100, 1]);
+    expect(
+      new Set(pages.flat().map(({ invocationId }) => invocationId)).size,
+    ).toBe(101);
+    expect(await h.storage.get(REMOTE_STEP_CLOSE_KEY)).toBeUndefined();
+  });
+
+  it('shares the alarm with a duty that is due earlier', async () => {
+    const h = await closeNoticeFixture();
+    h.notifyClosed.mockRejectedValue(new Error('host unavailable'));
+    await h.terminate();
+    const parentNotice = 'flowsafe:parent-notify:v1';
+    await h.storage.put(parentNotice, {
+      workflowId: 'remote',
+      runId: 'remote-run',
+      settledAt: h.closedAt,
+      nextAttemptAt: h.closedAt + 30_000,
+      attempts: 0,
+    });
+
+    await h.wake(2_000);
+    expect(await h.storage.getAlarm?.()).toBe(h.closedAt + 30_000);
+
+    await h.storage.delete(parentNotice);
+    await h.wake(10_000);
+    expect(await h.storage.getAlarm?.()).toBe(h.closedAt + 62_000);
   });
 });
 
@@ -4710,6 +5044,267 @@ describe('DurableObjectRunner.fetch', () => {
       status: 'success',
       ...lineage,
     });
+  });
+});
+
+describe('DurableObjectRunner interrupted closes', () => {
+  const RUN_CLOSE_KEY = 'flowsafe:run-close:v1';
+  const runId = 'interrupted-close';
+  const path = `/runs/gated/${runId}`;
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A suspended run on a clock counted in milliseconds from its start. */
+  async function closeFixture(deadlineMs?: number) {
+    const env = makeProductionEnv();
+    const journal = durableKeyValueStorageFixture();
+    const startedAt = Date.now();
+    const at = async <T>(offset: number, work: () => Promise<T>) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(startedAt + offset);
+      try {
+        return await work();
+      } finally {
+        now.mockRestore();
+      }
+    };
+    const named = {
+      ...journal.state,
+      id: { name: `gated:${runId}` },
+    } as DurableObjectState;
+    // Each call is a new object on the same storage, with its own runtime.
+    const open = (state = named) => new TestRunner(state, env);
+    const wake = (offset: number) => at(offset, () => open().alarm());
+    const alarmOffset = async () => {
+      const alarm = await journal.storage.getAlarm?.();
+      return alarm == null ? null : alarm - startedAt;
+    };
+    const lifecycle = async () => {
+      const workflows = await env.storage.getStore('workflows');
+      const snapshot = await workflows?.loadWorkflowSnapshot({
+        workflowName: 'gated',
+        runId,
+      });
+      return lifecycleFromRequestContext(snapshot?.requestContext);
+    };
+    const started = await at(0, () =>
+      open().fetch(
+        post('/runs', {
+          workflowId: 'gated',
+          runId,
+          inputData: { topic: 't' },
+          deadlineMs,
+        }),
+      ),
+    );
+    expect(started.status).toBe(200);
+    return {
+      env,
+      journal,
+      at,
+      open,
+      lifecycle,
+      wake,
+      /** Fire every alarm due up to `end` and count them. */
+      wakesUntil: async (end: number) => {
+        let wakes = 0;
+        for (
+          let due = await alarmOffset();
+          due !== null && due <= end;
+          due = await alarmOffset()
+        ) {
+          await wake(due);
+          wakes += 1;
+        }
+        return wakes;
+      },
+      unregisterWorkflow: () => {
+        const fence = env.fence;
+        if (!fence) throw new Error('execution fence unavailable');
+        env.runtime = init(
+          { storage: env.storage },
+          {
+            executionFence: fence,
+            startIdempotency: newTestStartIdempotency(env.storage),
+          },
+        ).runtime;
+      },
+      registerWorkflow: () => {
+        env.runtime = undefined;
+      },
+      terminate: (offset: number) =>
+        at(offset, () => open().fetch(post(`${path}/terminate`, {}))),
+      sweep: async (offset: number) => {
+        const stored = await lifecycle();
+        return at(offset, () =>
+          open().fetch(
+            post(
+              `${path}/deadline`,
+              {
+                expectedRevision: stored?.revision,
+                expectedDeadlineAt: stored?.deadlineAt,
+              },
+              {
+                kind: 'system',
+                id: 'maintenance',
+                purpose: 'run-deadline-maintenance',
+              },
+            ),
+          ),
+        );
+      },
+      refuseTerminalWrites: () =>
+        testDatabase(env.storage)
+          .prepare(
+            `CREATE TRIGGER refuse_terminal
+             BEFORE UPDATE ON mastra_workflow_snapshot
+             WHEN json_extract(NEW.snapshot, '$.status') IN ('cancelled', 'timed_out')
+             BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END`,
+          )
+          .run(),
+      acceptTerminalWrites: () =>
+        testDatabase(env.storage).prepare('DROP TRIGGER refuse_terminal').run(),
+      status: async () =>
+        (await gatedRuntime(env.storage, env.fence).status('gated', runId))
+          ?.status,
+      record: () =>
+        journal.values.get(RUN_CLOSE_KEY) as
+          | { nextAttemptAt: number }
+          | undefined,
+      alarmOffset,
+      startedAt,
+    };
+  }
+
+  it('finishes from the alarm a cancellation that stopped after its intent', async () => {
+    const h = await closeFixture();
+    await h.refuseTerminalWrites();
+    expect((await h.terminate(1_000)).status).toBe(500);
+    await h.acceptTerminalWrites();
+    expect(await h.status()).toBe('suspended');
+    expect(await h.alarmOffset()).toBe(61_000);
+
+    await h.wake(61_000);
+
+    expect(await h.status()).toBe('cancelled');
+    expect((await h.lifecycle())?.terminal?.cleanupCompletedAt).toEqual(
+      expect.any(Number),
+    );
+    await expect(h.env.owners.owner('run', runId)).resolves.toBeUndefined();
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+  });
+
+  it('leaves no record and no wake after a cancellation that completes', async () => {
+    const h = await closeFixture();
+
+    expect((await h.terminate(1_000)).status).toBe(200);
+
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+  });
+
+  it('finishes a cancellation stored without a record after one deadline sweep', async () => {
+    const h = await closeFixture(1_000);
+    await h.at(500, () =>
+      gatedRuntime(h.env.storage, h.env.fence).cancelActiveExecution(
+        'gated',
+        runId,
+        'cancelled',
+        [OWNER_PRINCIPAL],
+      ),
+    );
+    expect(h.record()).toBeUndefined();
+
+    const swept = await h.sweep(2_000);
+    expect(swept.status).toBe(200);
+    expect(await swept.json()).toMatchObject({ status: 'suspended' });
+
+    await h.wake(62_000);
+    expect(await h.status()).toBe('cancelled');
+    expect(h.record()).toBeUndefined();
+  });
+
+  it('terminates without a record on storage that has no alarms', async () => {
+    const h = await closeFixture();
+    const { setAlarm: _setAlarm, ...storage } = h.journal.storage;
+    const runner = h.open({ storage } as unknown as DurableObjectState);
+
+    const response = await runner.fetch(post(`${path}/terminate`, {}));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'cancelled' });
+    expect(h.record()).toBeUndefined();
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('backs off to 15 minutes while the close keeps failing', async () => {
+    const h = await closeFixture();
+    await h.refuseTerminalWrites();
+    expect((await h.terminate(1_000)).status).toBe(500);
+
+    let due = 61_000;
+    for (const delay of [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
+      await h.wake(due);
+      due += delay;
+      expect(h.record()?.nextAttemptAt).toBe(h.startedAt + due);
+      expect(await h.alarmOffset()).toBe(due);
+    }
+    expect(await h.status()).toBe('suspended');
+  });
+
+  it('keeps a record without a stored intent for 15 minutes, then drops it', async () => {
+    const h = await closeFixture(86_400_000);
+    // The run is not due, so the sweep records a close and stores no intent.
+    expect((await h.sweep(1_000)).status).toBe(200);
+    expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
+
+    for (const offset of [61_000, 121_000, 241_000, 481_000]) {
+      await h.wake(offset);
+      expect(h.record()).toBeDefined();
+    }
+    await h.wake(961_000);
+
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+    expect(await h.status()).toBe('suspended');
+  });
+
+  it('leaves no wake after a sweep of an expired run whose workflow is unregistered', async () => {
+    const h = await closeFixture(1_000);
+    h.unregisterWorkflow();
+
+    expect((await h.sweep(2_000)).ok).toBe(false);
+
+    expect(await h.wakesUntil(86_400_000)).toBe(0);
+    expect(h.record()).toBeUndefined();
+  });
+
+  it('finishes a stored expiry once its unregistered workflow is registered again', async () => {
+    const h = await closeFixture(1_000);
+    await h.refuseTerminalWrites();
+    expect((await h.sweep(2_000)).status).toBe(500);
+    await h.acceptTerminalWrites();
+    expect((await h.lifecycle())?.transitionIntent?.status).toBe('timed_out');
+    h.unregisterWorkflow();
+
+    // Five wakes while the backoff grows, then one every 15 minutes.
+    expect(await h.wakesUntil(86_400_000)).toBe(99);
+    expect(h.record()).toBeDefined();
+
+    h.registerWorkflow();
+    const due = await h.alarmOffset();
+    if (due === null) throw new Error('missing run close wake');
+    await h.wake(due);
+
+    expect(await h.status()).toBe('timed_out');
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
   });
 });
 

@@ -72,6 +72,10 @@ import {
   notificationTimestampMillis,
 } from './notification-predicate.js';
 import {
+  REMOTE_STEP_CLOSE_NOTICE_TABLE,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+} from './remote-step-close-notice.js';
+import {
   REMOTE_STEP_NOTIFICATION_CURSOR_TABLE,
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
@@ -141,6 +145,7 @@ export const INVENTORY_CATEGORIES = [
   'runs',
   'child-runs',
   'remote-steps',
+  'pending-remote-step-close-notices',
   'approvals-waiting',
   'schedule-deferred-dispatches',
   'pending-notifications',
@@ -152,6 +157,7 @@ export const INVENTORY_CATEGORIES = [
   'signal-subscriptions',
   'open-questions',
   'expired-remote-steps',
+  'undelivered-remote-step-close-notices',
   'abandoned-start-reservations',
 ] as const;
 
@@ -340,6 +346,14 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     accounting: {
       category: 'remote-steps',
       informational: ['expired-remote-steps'],
+    },
+  },
+  {
+    table: REMOTE_STEP_CLOSE_NOTICE_TABLE,
+    purpose: 'remote invocation settlements the host has not acknowledged',
+    accounting: {
+      category: 'pending-remote-step-close-notices',
+      informational: ['undelivered-remote-step-close-notices'],
     },
   },
   {
@@ -580,6 +594,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
         'a remote invocation without a recorded result or an external dispatch not confirmed stopped',
     },
     {
+      category: 'pending-remote-step-close-notices',
+      class: 'work',
+      table: REMOTE_STEP_CLOSE_NOTICE_TABLE,
+      holds: 'a remote invocation settlement still being reported to the host',
+    },
+    {
       category: 'approvals-waiting',
       class: 'work',
       table: APPROVALS_TABLE,
@@ -652,6 +672,13 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: REMOTE_STEP_TABLE,
       holds:
         'remote invocations closed without an applied result or expired, unconsumed invocations whose runs are terminal or gone',
+    },
+    {
+      category: 'undelivered-remote-step-close-notices',
+      class: 'informational',
+      table: REMOTE_STEP_CLOSE_NOTICE_TABLE,
+      holds:
+        'a remote invocation settlement the host did not accept before retries stopped',
     },
     {
       category: 'abandoned-start-reservations',
@@ -1299,6 +1326,24 @@ export class DeploymentInventory {
           where:
             "status NOT IN ('failed', 'settled') OR settlement_outcome IN ('advanced-without-proof', 'deadline-expired') OR (status = 'settled' AND (settlement_outcome IS NOT 'applied' OR result_json IS NULL OR result_digest IS NULL OR executor_quiescent_at IS NULL)) OR (permit_consumed_at IS NOT NULL AND executor_quiescent_at IS NULL)",
           binds: [],
+        };
+      case 'pending-remote-step-close-notices':
+      case 'undelivered-remote-step-close-notices':
+        return {
+          key: ['invocation_id', 'write_generation'],
+          detail: [
+            'workflow_id',
+            'run_id',
+            'run_status',
+            'target_kind',
+            'prior_status',
+            'permit_consumed',
+            'settlement_outcome',
+            'settled_at',
+          ],
+          flags: ['permit_consumed'],
+          where: `settled_at ${category === 'pending-remote-step-close-notices' ? '>' : '<='} ?`,
+          binds: [this.#now() - REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS],
         };
       case 'approvals-waiting':
         // OPEN_STATUSES, not just 'pending': a claimed or escalated approval is

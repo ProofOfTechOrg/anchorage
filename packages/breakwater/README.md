@@ -662,6 +662,27 @@ controls when code outside that seam must also be constrained. Declare
 guard; `connectorEgressPosture()` reads the resolved posture and connector
 audit events record it as `detail.egressEnforcement`.
 
+### Guard requests outside a connector
+
+Import `egressFetch` from `@proofoftech/breakwater/egress-fetch` in a Worker or
+service that needs only the guard. This entry does not load `@mastra/core` at
+runtime, although the package still declares it as a required peer.
+
+```typescript
+import { egressFetch } from '@proofoftech/breakwater/egress-fetch';
+
+const guardedFetch = egressFetch(['*.example.com'], {
+  denyIpLiterals: true,
+  allowedPorts: [443],
+  timeoutMs: 30_000,
+});
+```
+
+The guard does not resolve DNS, so it does not refuse a hostname that resolves
+to a private address. Read the
+[standalone guard options](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/connector-interface.md#standalone-guard-options)
+for defaults, refusal codes, decision records, and other limits.
+
 ## Public API
 
 The root entry point re-exports the supported APIs from every subpath.
@@ -735,7 +756,7 @@ Use the [connector decision-code guide](https://github.com/ProofOfTechOrg/anchor
 | `InMemoryIdempotencyStore`, `D1IdempotencyStore` | Development and durable replay stores |
 | `inspectLegacyConnectorIdempotency`, `migrateLegacyConnectorIdempotency` | Inventory and atomically migrate one externally proven ambiguous legacy D1 row without exposing storage keys |
 | `InMemoryRateLimitStore`, `D1RateLimitStore` | Development and durable fixed-window stores |
-| `egressFetch`, `EgressDeniedError`, `EgressGuardError` | Standalone fetch guard and coded request/redirect refusals |
+| `egressFetch`, `EgressDeniedError`, `EgressGuardError` | Standalone fetch guard and coded refusals; also exported from `@proofoftech/breakwater/egress-fetch` with their types |
 
 Type exports: `Connector`, `ConnectorInvocationOptions`, `PermissionManifest`, `ConnectorConfig`, `ConnectorPolicies`,
 `SingleTenantConnectorPolicies`, `SingleTenantConnectorPoliciesOptions`,
@@ -754,7 +775,7 @@ Type exports: `Connector`, `ConnectorInvocationOptions`, `PermissionManifest`, `
 `IdempotencyStatement`, `IdempotencyBatchResult`, `D1RateLimitStoreOptions`, `RateLimitDatabase`,
 `RateLimitStatement`, `RateLimitBatchResult`, `EgressDenial`, `EgressFetchOptions`,
 `EgressFetchBase`, `EgressGuardedFetch`, `EgressRequestInit`,
-`EgressResponse`, `EgressResponseHeaders`, `ConnectorConformanceCase`, `ConnectorConformanceCaseResult`, `ConnectorConformanceEntryPoint`, `ConnectorConformanceEscape`, `ConnectorConformanceFactory`, `ConnectorConformanceFinding`, `ConnectorConformanceFindingCode`, `ConnectorConformanceOptions`, `ConnectorConformanceReport`, `ConnectorConformanceRequest`, `ConnectorConformanceResponse`, `ConnectorConformanceRuntime`.
+`EgressResponse`, `EgressResponseHeaders`, `EgressGuardMetadata`, `EgressDecisionRecord`, `EgressHopRecord`, `EgressCompletionRecord`, `EgressTerminalReason`, `ConnectorConformanceCase`, `ConnectorConformanceCaseResult`, `ConnectorConformanceEntryPoint`, `ConnectorConformanceEscape`, `ConnectorConformanceFactory`, `ConnectorConformanceFinding`, `ConnectorConformanceFindingCode`, `ConnectorConformanceOptions`, `ConnectorConformanceReport`, `ConnectorConformanceRequest`, `ConnectorConformanceResponse`, `ConnectorConformanceRuntime`.
 
 ### Agent CLI exports
 

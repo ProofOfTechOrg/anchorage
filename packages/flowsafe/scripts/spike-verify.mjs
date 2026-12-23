@@ -3223,8 +3223,9 @@ async function main() {
         .filter((entry) => entry.class === 'standing')
         .map((entry) => entry.category);
       assert(
-        work.length === 10 &&
+        work.length === 11 &&
           work.includes('remote-steps') &&
+          work.includes('pending-remote-step-close-notices') &&
           work.includes('pending-human-notifications') &&
           work.includes('child-runs') &&
           standing.length === 3 &&

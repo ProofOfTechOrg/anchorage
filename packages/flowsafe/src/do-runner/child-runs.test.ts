@@ -46,6 +46,12 @@ import {
 import { RunStartPendingError } from './execution-admission.js';
 import { executionFenceFor } from './execution-fence.js';
 import { init } from './init.js';
+import type {
+  RemoteStepCloseNotice,
+  RemoteStepCloseNotifier,
+  WorkflowRemoteStepHost,
+} from './remote-step-close-notice.js';
+import type { WorkflowRemoteStepContinuationReader } from './remote-step-journal.js';
 import {
   lifecycleFromRequestContext,
   RUN_LIFECYCLE_CONTEXT_KEY,
@@ -53,10 +59,11 @@ import {
 } from './run-lifecycle.js';
 import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 import { encodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
-import type {
-  ChildRunLimits,
-  RequestContextProvider,
-  RunSummary,
+import {
+  type ChildRunLimits,
+  type RequestContextProvider,
+  RunnerRuntime,
+  type RunSummary,
 } from './runtime.js';
 import {
   SUSPENSION_DEADLINE_PAYLOAD_KEY,
@@ -110,6 +117,10 @@ function fixture(options: {
   childRunTopology?: (
     topology: ChildRunTopology,
   ) => ChildRunTopology | undefined;
+  remoteSteps?: {
+    host: WorkflowRemoteStepHost;
+    reader: WorkflowRemoteStepContinuationReader;
+  };
   forwardChildStart?: (request: Request) => Promise<void> | void;
   forwardChildNotice?: () => Response | undefined;
   forwardChildCascade?: (
@@ -128,6 +139,14 @@ function fixture(options: {
   class Runner extends DurableObjectRunner<FlowsafeWorkerEnv> {
     protected runOwnership() {
       return owners;
+    }
+
+    protected async workflowRemoteSteps() {
+      return options.remoteSteps?.reader;
+    }
+
+    protected workflowRemoteStepHost() {
+      return options.remoteSteps?.host;
     }
 
     protected childRunTopology(runnerEnv: FlowsafeWorkerEnv) {
@@ -1953,6 +1972,79 @@ describe('child workflow awaits', () => {
     await expect(
       h.topology.status('parent', ROOT_RUN_ID),
     ).resolves.toMatchObject(failure);
+  });
+
+  it.each([
+    ['a rejected child resume', 'failChildAwaitResume'],
+    ['an invalid child wait', 'failInvalidChildAwait'],
+  ] as const)('reports closed remote steps when the object stops after failing the run for %s', async (_cause, method) => {
+    let pending: RemoteStepCloseNotice | undefined;
+    const reader = {
+      settleClosedRunInvocations: async (workflowId: string, runId: string) => {
+        pending = { phase: 'closed', workflowId, runId, invocations: [] };
+        return { settled: 1 };
+      },
+      readCloseNotice: async () =>
+        pending && {
+          ...pending,
+          invocations: [{ invocationId: 'open', settledAt: Date.now() }],
+        },
+      acknowledgeCloseNotice: async () => {
+        pending = undefined;
+      },
+    } as unknown as WorkflowRemoteStepContinuationReader;
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(async () => undefined);
+    const invalid = method === 'failInvalidChildAwait';
+    const h = fixture({
+      parent: invalid
+        ? async ({ suspend }) =>
+            suspend({
+              [SUSPENSION_AWAIT_CHILDREN_PAYLOAD_KEY]: {
+                keys: [],
+                mode: 'any',
+              },
+              [SUSPENSION_DEADLINE_PAYLOAD_KEY]: 1_000,
+            })
+        : joiningParent(['work'], 'any', { timeoutMs: 10_000 }),
+      parentRequiresApproval: !invalid,
+      child: suspendedChild,
+      remoteSteps: { host: { notifyClosed }, reader },
+    });
+    const fail = RunnerRuntime.prototype[method] as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    const stopped = vi
+      .spyOn(RunnerRuntime.prototype, method as 'failChildAwaitResume')
+      .mockImplementationOnce(async function (
+        this: RunnerRuntime,
+        ...args: unknown[]
+      ) {
+        await fail.apply(this, args);
+        throw new Error('object stopped');
+      });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await h.startParent().catch(() => undefined);
+      await h.flushQueued();
+      if (!invalid) await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+      expect(stopped).toHaveBeenCalled();
+      await expect(
+        h.topology.status('parent', ROOT_RUN_ID),
+      ).resolves.toMatchObject({ status: 'failed' });
+      expect(notifyClosed).not.toHaveBeenCalled();
+      h.evictParent();
+
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+
+      expect(notifyClosed).toHaveBeenCalledTimes(1);
+      expect(notifyClosed.mock.calls[0]?.[0]).toMatchObject({
+        workflowId: 'parent',
+        runId: ROOT_RUN_ID,
+      });
+    } finally {
+      stopped.mockRestore();
+      log.mockRestore();
+    }
   });
 
   it('waits for a newly finished child when the same keys are awaited again', async () => {

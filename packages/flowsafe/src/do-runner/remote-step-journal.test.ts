@@ -30,15 +30,24 @@ import { ExecutionFenceStore } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
 import { DeploymentInventory } from './inventory.js';
+import {
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepCloseNotifier,
+} from './remote-step-close-notice.js';
 import { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 import {
   REMOTE_STEP_MARKER,
   REMOTE_STEP_NOTIFICATION_CURSOR_TABLE,
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
+  RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_MARKER,
 } from './remote-step-journal.js';
-import type { RunnerRuntime, RunSummary } from './runtime.js';
+import {
+  type RunnerRuntime,
+  type RunSummary,
+  UnknownWorkflowError,
+} from './runtime.js';
 import {
   START_IDEMPOTENCY_TABLE,
   StartIdempotencyStore,
@@ -450,6 +459,259 @@ describe('remote step journal dispatch admission', () => {
         result_digest: retained?.resultDigest,
       });
     }
+  });
+
+  it('redelivers a swept notice for a run that ended through its own leg', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { invocationId } = await h.retainWorkflowResult();
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setSummary({ runId: ADDRESS.runId, status: 'success' });
+    const notifyClosed = vi
+      .fn<RemoteStepCloseNotifier>()
+      .mockRejectedValueOnce(new Error('host unavailable'))
+      .mockResolvedValue(undefined);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sweep = createRemoteStepExpirySweep({
+      journal,
+      host: { notifyClosed },
+    });
+    try {
+      expect(await sweep()).toMatchObject({
+        settled: 1,
+        closeNotices: { delivered: 0, failed: 1 },
+      });
+    } finally {
+      log.mockRestore();
+    }
+    expect(await sweep()).toMatchObject({
+      settled: 0,
+      closeNotices: { delivered: 1, failed: 0 },
+    });
+    expect(await sweep()).toMatchObject({
+      closeNotices: { delivered: 0, failed: 0 },
+    });
+    const [first, second] = notifyClosed.mock.calls.map(([notice]) => notice);
+    expect(second).toEqual(first);
+    expect(first).toMatchObject({
+      phase: 'closed',
+      runStatus: 'success',
+      invocations: [
+        {
+          invocationId,
+          priorStatus: 'result-retained',
+          permitConsumed: true,
+          settlementOutcome: 'terminal-not-success',
+        },
+      ],
+    });
+  });
+
+  it('notifies for an expired invocation in an open run when the settlement response is lost', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { invocationId } = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    h.setWorkflowNow(2_000);
+    const batch = h.db.batch.bind(h.db);
+    vi.spyOn(h.db, 'batch').mockImplementationOnce(async (statements) => {
+      await batch(statements);
+      throw new Error('response lost');
+    });
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(async () => undefined);
+    await expect(
+      createRemoteStepExpirySweep({ journal, host: { notifyClosed } })(),
+    ).rejects.toThrow('response lost');
+
+    expect(notifyClosed.mock.calls.map(([notice]) => notice)).toEqual([
+      {
+        phase: 'closed',
+        workflowId: h.address.workflowId,
+        runId: h.address.runId,
+        runStatus: 'suspended',
+        invocations: [
+          {
+            invocationId,
+            writeGeneration: 3,
+            targetKind: 'workflow',
+            priorStatus: 'pending',
+            permitGeneration: 0,
+            permitConsumed: false,
+            settlementOutcome: 'deadline-expired',
+            settledAt: 2_000,
+          },
+        ],
+      },
+    ]);
+  });
+
+  async function twoPendingNoticeRuns() {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const other = { ...h.address, runId: 'other-run' };
+    await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
+    h.sqlite
+      .prepare('INSERT INTO mastra_workflow_snapshot VALUES (?, ?, ?)')
+      .run(other.workflowId, other.runId, '{"status":"suspended"}');
+    h.setSummary({ ...h.summary({ query: 'other' }), runId: other.runId });
+    await journal.registerWorkflow(other, 2_000, PRINCIPAL);
+    h.sqlite.exec('DELETE FROM mastra_workflow_snapshot');
+    h.setWorkflowNow(2_000);
+    await journal.settleExpiredInvocations({ limit: 2, closeNotices: true });
+    return { journal, runIds: [other.runId, h.address.runId] };
+  }
+
+  it('moves past a run whose close notice keeps failing', async () => {
+    const { journal, runIds } = await twoPendingNoticeRuns();
+    const notifyClosed = vi
+      .fn<RemoteStepCloseNotifier>()
+      .mockRejectedValue(new Error('host unavailable'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sweep = createRemoteStepExpirySweep({
+      journal,
+      limit: 1,
+      host: { notifyClosed },
+    });
+    try {
+      await sweep();
+      await sweep();
+    } finally {
+      log.mockRestore();
+    }
+    expect(
+      notifyClosed.mock.calls.map(([notice]) => notice.runId).sort(),
+    ).toEqual(runIds.sort());
+    expect(notifyClosed.mock.calls[0]?.[0]).not.toHaveProperty('runStatus');
+  });
+
+  it.each([
+    ['gives each call its own time limit', 20_000, 2, 0],
+    ['starts no further call after one hangs', undefined, 0, 1],
+  ] as const)('%s during a sweep', async (_name, callMs, delivered, failed) => {
+    const { journal } = await twoPendingNoticeRuns();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new Error('call timed out')), ms);
+        return controller.signal;
+      });
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(
+      () =>
+        new Promise((resolve) => {
+          if (callMs !== undefined) setTimeout(resolve, callMs);
+        }),
+    );
+    try {
+      const pass = createRemoteStepExpirySweep({
+        journal,
+        limit: 2,
+        host: { notifyClosed },
+      })();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await pass).toMatchObject({ closeNotices: { delivered, failed } });
+      expect(notifyClosed).toHaveBeenCalledTimes(delivered + failed);
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+      log.mockRestore();
+    }
+  });
+
+  it('leaves a settlement past the retry window out of a later notice for its run', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
+    h.setWorkflowNow(2_000);
+    await journal.settleExpiredInvocations({ limit: 1, closeNotices: true });
+    const later = 2_000 + REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    h.setSummary({
+      ...h.summary({ query: 'x' }),
+      suspendedAt: { execute: 900 },
+    });
+    const { invocationId } = await journal.registerWorkflow(
+      h.address,
+      later,
+      PRINCIPAL,
+    );
+    h.setWorkflowNow(later);
+    const notifyClosed = vi.fn<RemoteStepCloseNotifier>(async () => undefined);
+
+    await createRemoteStepExpirySweep({ journal, host: { notifyClosed } })();
+
+    expect(
+      notifyClosed.mock.calls.map(([notice]) =>
+        notice.invocations.map((invocation) => invocation.invocationId),
+      ),
+    ).toEqual([[invocationId]]);
+  });
+
+  it.each([
+    'run close',
+    'expiry',
+  ] as const)('settles through %s when the terminal run has an unregistered workflow', async (path) => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { workflowId, runId } = h.address;
+    const { invocationId } = await journal.registerWorkflow(
+      h.address,
+      2_000,
+      PRINCIPAL,
+    );
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockRejectedValue(
+      new UnknownWorkflowError(workflowId),
+    );
+    h.setWorkflowNow(2_000);
+
+    expect(
+      path === 'run close'
+        ? await journal.settleClosedRunInvocations(workflowId, runId, {
+            closeNotices: true,
+          })
+        : await journal.settleExpiredInvocations({
+            limit: 1,
+            closeNotices: true,
+          }),
+    ).toMatchObject({ settled: 1 });
+    expect(await journal.readCloseNotice(workflowId, runId)).toMatchObject({
+      runStatus: 'success',
+      invocations: [{ invocationId }],
+    });
+  });
+
+  it('refuses a run-close settlement when the fence moves before it commits', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { workflowId, runId } = h.address;
+    await journal.registerWorkflow(h.address, 2_000, PRINCIPAL);
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setSummary({ runId, status: 'success' });
+    const batch = h.db.batch.bind(h.db);
+    vi.spyOn(h.db, 'batch').mockImplementationOnce(async (statements) => {
+      await h.fence.transition({ expected: 'open', next: 'draining' });
+      return batch(statements);
+    });
+    const settle = () =>
+      journal.settleClosedRunInvocations(workflowId, runId, {
+        closeNotices: true,
+      });
+
+    await expect(settle()).rejects.toBeInstanceOf(
+      RemoteStepSettlementFencedError,
+    );
+    expect(await settle()).toEqual({ settled: 1 });
   });
 
   it.each([

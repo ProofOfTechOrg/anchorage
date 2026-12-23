@@ -2338,14 +2338,18 @@ export type {
 } from './egress-conformance.js';
 export { ConnectorConformanceError } from './egress-conformance.js';
 export type {
+  EgressCompletionRecord,
+  EgressDecisionRecord,
   EgressDenial,
   EgressFetchBase,
   EgressFetchOptions,
   EgressGuardedFetch,
   EgressGuardMetadata,
+  EgressHopRecord,
   EgressRequestInit,
   EgressResponse,
   EgressResponseHeaders,
+  EgressTerminalReason,
 } from './egress-fetch.js';
 // Fetch-level egress enforcement, usable standalone.
 export {

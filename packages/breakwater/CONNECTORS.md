@@ -558,9 +558,15 @@ actual host through runtime.fetch
 
 Standalone `egressFetch(allowedHosts, options)` accepts an injected base
 `fetch`, a denial-to-error mapper, `maxRedirects`, and `credentialHeaders`.
-The guarded fetch returns the base response object unchanged, so
-runtime-specific response members remain available on the underlying value
+With these options the guarded fetch returns the base response object unchanged,
+so runtime-specific response members remain available on the underlying value
 even though the portable TypeScript surface models only common response methods.
+
+The standalone guard also accepts deny, port, size, time, and decision-record
+options that connectors do not expose. See the
+[standalone guard options](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/connector-interface.md#standalone-guard-options)
+for each default and refusal code. Import the guard from
+`@proofoftech/breakwater/egress-fetch` to keep `@mastra/core` out of the bundle.
 
 Declare every secret-bearing header name in `policies.credentialHeaders` or in
 `credentialHeaders` for standalone `egressFetch()`. The names must be valid
