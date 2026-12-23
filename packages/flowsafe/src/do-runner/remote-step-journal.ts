@@ -3473,7 +3473,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       if (
         advances &&
         !epochs.some(
-          (epoch) => epoch.permit_generation === invocation.permitGeneration,
+          (fenced) => fenced.permit_generation === invocation.permitGeneration,
         )
       )
         throw controlRefusal(

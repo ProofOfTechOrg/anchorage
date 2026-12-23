@@ -3190,15 +3190,15 @@ export class RunnerRuntime {
           )
             throw read;
         }
-        const cancelTarget = (status = intendedStatus) => {
+        const cancelTarget = (abortStatus = intendedStatus) => {
           if (!active?.run) return undefined;
-          this.#terminalAbortIntents.set(key, status);
+          this.#terminalAbortIntents.set(key, abortStatus);
           return {
             active,
             run: active.run,
             legAbort: active.legAbort,
             key,
-            status,
+            status: abortStatus,
           };
         };
         const lifecycle = effectiveLifecycle(

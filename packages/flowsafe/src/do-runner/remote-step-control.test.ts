@@ -73,18 +73,17 @@ const TABLE: [Hold, Close, Answer, Answer, Answer][] = [
 ];
 
 describe('closeSettlementRefusal', () => {
-  it.each(TABLE)(
-    'hold %s under a %s close answers cancel %s, no-effect %s, settled-effect %s',
-    (hold, close, cancel, noEffect, settledEffect) => {
-      const answer = (outcome: RemoteStepSettlingOutcome) =>
-        closeSettlementRefusal(CLOSES[close], holdOf(hold), outcome) ?? 'legal';
-      expect([
-        answer('cancel'),
-        answer('expire-no-effect'),
-        answer('expire-settled-effect'),
-      ]).toEqual([cancel, noEffect, settledEffect]);
-    },
-  );
+  it.each(
+    TABLE,
+  )('hold %s under a %s close answers cancel %s, no-effect %s, settled-effect %s', (hold, close, cancel, noEffect, settledEffect) => {
+    const answer = (outcome: RemoteStepSettlingOutcome) =>
+      closeSettlementRefusal(CLOSES[close], holdOf(hold), outcome) ?? 'legal';
+    expect([
+      answer('cancel'),
+      answer('expire-no-effect'),
+      answer('expire-settled-effect'),
+    ]).toEqual([cancel, noEffect, settledEffect]);
+  });
 });
 
 describe('heldCloseInvocation', () => {
