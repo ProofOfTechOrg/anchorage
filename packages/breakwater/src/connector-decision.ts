@@ -58,6 +58,7 @@ export const CONNECTOR_DECISIONS = Object.freeze({
   EGRESS_REQUEST_BODY_TOO_LARGE: decision('egress-fetch', false),
   EGRESS_RESPONSE_BODY_TOO_LARGE: decision('egress-fetch', false),
   EGRESS_TIMEOUT: decision('egress-fetch', false),
+  EGRESS_RESPONSE_STATUS_UNSUPPORTED: decision('egress-fetch', false),
   EGRESS_DENIED: decision('egress-fetch', false),
   EGRESS_HOST_NOT_ALLOWED_BY_ORG: decision('network-egress', false),
   PERMISSION_PROJECTION_INVALID: decision('required-permissions', false),
@@ -132,6 +133,7 @@ export type ConnectorDenialCode =
   | 'EGRESS_REQUEST_BODY_TOO_LARGE'
   | 'EGRESS_RESPONSE_BODY_TOO_LARGE'
   | 'EGRESS_TIMEOUT'
+  | 'EGRESS_RESPONSE_STATUS_UNSUPPORTED'
   | 'EGRESS_DENIED'
   | 'EGRESS_HOST_NOT_ALLOWED_BY_ORG'
   | 'PERMISSION_PROJECTION_INVALID'
@@ -235,6 +237,7 @@ const denialDetails = {
   EGRESS_REQUEST_BODY_TOO_LARGE: egressDetails,
   EGRESS_RESPONSE_BODY_TOO_LARGE: egressDetails,
   EGRESS_TIMEOUT: egressDetails,
+  EGRESS_RESPONSE_STATUS_UNSUPPORTED: egressDetails,
   EGRESS_DENIED: egressDetails,
   EGRESS_HOST_NOT_ALLOWED_BY_ORG: z
     .strictObject({ declaredHost: normalizedDeclaration.optional() })

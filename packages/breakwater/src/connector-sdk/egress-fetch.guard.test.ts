@@ -81,7 +81,8 @@ describe('egressFetch denyIpLiterals', () => {
     ['0177.0.0.1', '127.0.0.1'],
     ['127.1', '127.0.0.1'],
     ['%31%32%37.0.0.1', '127.0.0.1'],
-    ['１２７.0.0.1', '127.0.0.1'],
+    // Full-width digits, percent-encoded because a Location header holds bytes.
+    ['%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1', '127.0.0.1'],
     ['[::1]', '[::1]'],
     ['[::ffff:127.0.0.1]', '[::ffff:7f00:1]'],
   ];
@@ -151,6 +152,73 @@ describe('egressFetch denyIpLiterals', () => {
   });
 });
 
+describe('egressFetch host labels', () => {
+  const emptyLabels = [
+    '.internal.example.com',
+    'internal..example.com',
+    'internal.example.com..',
+  ];
+  // The second entry admits the doubled trailing dot, which normalization
+  // shortens to one.
+  const allowed = ['*.example.com', 'internal.example.com..'];
+
+  it.each(
+    emptyLabels,
+  )('refuses the empty label in %s on the first request', async (host) => {
+    const { fn, calls } = transport();
+
+    const failure = await failureOf(
+      egressFetch(allowed, { fetch: fn })(`https://${host}/`),
+    );
+
+    expect(failure).toBeInstanceOf(EgressDeniedError);
+    expect(failure).toMatchObject({ code: 'EGRESS_HOST_NOT_DECLARED', hop: 0 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(
+    emptyLabels,
+  )('refuses the empty label in %s on a redirect hop', async (host) => {
+    const { fn, calls } = transport(redirectTo(`https://${host}/`));
+
+    const failure = await failureOf(egressFetch(allowed, { fetch: fn })(START));
+
+    expect(failure).toBeInstanceOf(EgressDeniedError);
+    expect(failure).toMatchObject({
+      code: 'EGRESS_REDIRECT_HOST_DENIED',
+      hop: 1,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('follows a redirect to a host with one trailing dot', async () => {
+    const { fn, calls } = transport(
+      redirectTo('https://cdn.example.com./'),
+      new Response('ok'),
+    );
+
+    await egressFetch(['*.example.com'], { fetch: fn })(START);
+
+    expect(calls.map((call) => call.url)).toEqual([
+      START,
+      'https://cdn.example.com./',
+    ]);
+  });
+
+  it('matches a deny entry against a host with one trailing dot', async () => {
+    const { fn, calls } = transport();
+    const guarded = egressFetch(['*.example.com'], {
+      fetch: fn,
+      deniedHosts: ['internal.example.com'],
+    });
+
+    const failure = await failureOf(guarded('https://internal.example.com./'));
+
+    expect(failure).toMatchObject({ code: 'EGRESS_HOST_DENYLISTED' });
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('egressFetch deniedHosts', () => {
   const allowed = ['example.com', '*.example.com', 'notexample.com'];
   const denials: [string, string][] = [
@@ -159,6 +227,8 @@ describe('egressFetch deniedHosts', () => {
     ['*.example.com', 'deep.api.example.com'],
     ['**.example.com', 'example.com'],
     ['**.example.com', 'api.example.com'],
+    ['my_host.example.com', 'my_host.example.com'],
+    ['**._tcp.example.com', '_tcp.example.com'],
   ];
 
   it.each(
@@ -420,6 +490,35 @@ describe('egressFetch maxResponseBytes', () => {
     expect(response.headers.get('x-test')).toBe('kept');
     expect(response.url).toBe(START);
     expect(await response.text()).toBe('1234');
+  });
+});
+
+describe('egressFetch response status under metering', () => {
+  it.each([199, 999])('refuses status %i with a code', async (status) => {
+    const source = byteSource([3], 'stall');
+    const upstream = new Response(source.stream);
+    // The Response constructor refuses these statuses; a transport does not.
+    Object.defineProperty(upstream, 'status', { value: status });
+    const records: EgressDecisionRecord[] = [];
+    const { fn } = transport(upstream);
+    const guarded = egressFetch(['api.example.com'], {
+      fetch: fn,
+      onDecision: (record) => records.push(record),
+    });
+
+    const failure = await failureOf(guarded(START));
+
+    expect(failure).toBeInstanceOf(EgressGuardError);
+    expect(failure).toMatchObject({
+      code: 'EGRESS_RESPONSE_STATUS_UNSUPPORTED',
+      details: { host: 'api.example.com', hop: 0 },
+    });
+    expect(source.cancel).toHaveBeenCalledTimes(1);
+    expect(records.at(-1)).toMatchObject({
+      kind: 'completion',
+      code: 'EGRESS_RESPONSE_STATUS_UNSUPPORTED',
+      reason: 'refused',
+    });
   });
 });
 
@@ -923,6 +1022,62 @@ describe('egressFetch decision records', () => {
   });
 });
 
+describe('egressFetch waitUntil', () => {
+  it('holds one promise until the completion record of an aborted read', async () => {
+    const caller = new AbortController();
+    const events: string[] = [];
+    const held: Promise<void>[] = [];
+    const { fn } = transport(new Response(byteSource([3], 'stall').stream));
+    const guarded = egressFetch(['api.example.com'], {
+      fetch: fn,
+      onDecision: (record) =>
+        events.push(record.kind === 'completion' ? record.reason : record.kind),
+      waitUntil: (delivered) => {
+        held.push(delivered.then(() => void events.push('delivered')));
+      },
+    });
+
+    await guarded(START, { signal: caller.signal });
+    expect(held).toHaveLength(1);
+    expect(events).toEqual(['hop']);
+    caller.abort(new Error('caller went away'));
+    await Promise.all(held);
+
+    expect(events).toEqual(['hop', 'aborted', 'delivered']);
+  });
+
+  it('resolves for a refused call whose callback throws', async () => {
+    const held: Promise<void>[] = [];
+    const { fn } = transport();
+    const guarded = egressFetch(['api.example.com'], {
+      fetch: fn,
+      onDecision: () => {
+        throw new Error('audit log is full');
+      },
+      waitUntil: (delivered) => held.push(delivered),
+    });
+
+    await failureOf(guarded('https://other.example.net/'));
+
+    expect(await Promise.all(held)).toEqual([undefined]);
+  });
+
+  it('sends nothing when it throws', async () => {
+    const ended = new Error('the context has ended');
+    const { fn, calls } = transport();
+    const guarded = egressFetch(['api.example.com'], {
+      fetch: fn,
+      onDecision: () => {},
+      waitUntil: () => {
+        throw ended;
+      },
+    });
+
+    expect(await failureOf(guarded(START))).toBe(ended);
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe('egressFetch option validation', () => {
   it.each<[string, unknown]>([
     ['denyIpLiterals', 'true'],
@@ -931,6 +1086,9 @@ describe('egressFetch option validation', () => {
     ['deniedHosts', ['https://api.example.com']],
     ['deniedHosts', ['**.']],
     ['deniedHosts', ['127.1']],
+    ['deniedHosts', ['my_host.1']],
+    ['deniedHosts', ['internal..example.com']],
+    ['deniedHosts', ['**.example.com..']],
     ['allowedPorts', 443],
     ['allowedPorts', ['443']],
     ['allowedPorts', [0]],
@@ -947,5 +1105,14 @@ describe('egressFetch option validation', () => {
     const options = { [name]: value } as unknown as EgressFetchOptions;
 
     expect(() => egressFetch(['api.example.com'], options)).toThrow(TypeError);
+  });
+
+  it.each<[string, unknown]>([
+    ['a waitUntil that is not a function', { onDecision() {}, waitUntil: {} }],
+    ['waitUntil without onDecision', { waitUntil() {} }],
+  ])('refuses %s at construction', (_label, options) => {
+    expect(() =>
+      egressFetch(['api.example.com'], options as EgressFetchOptions),
+    ).toThrow(TypeError);
   });
 });

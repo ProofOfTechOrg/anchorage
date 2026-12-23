@@ -106,13 +106,25 @@ export function endsInNumber(host: string): boolean {
 }
 
 /**
+ * @internal Whether a normalized host has an empty label, as '.example.com' and
+ * 'a..example.com' do. The URL parser keeps such a host, but no DNS name has an
+ * empty label before its root.
+ */
+export function hasEmptyLabel(host: string): boolean {
+  return host.split('.').includes('');
+}
+
+/**
  * @internal Whether an entry can match a host the URL parser returns. An entry
  * ending in a number can match only an address in the parser's own dotted form,
  * so '127.1' and '2130706433' are refused where '127.0.0.1' is not. A wildcard
  * is completed to four labels and held to the same form.
  */
-export function isEgressHostEntry(entry: string): boolean {
-  if (!EGRESS_HOSTNAME_PATTERN.test(entry)) return false;
+export function isEgressHostEntry(
+  entry: string,
+  pattern: RegExp = EGRESS_HOSTNAME_PATTERN,
+): boolean {
+  if (!pattern.test(entry)) return false;
   if (!endsInNumber(entry)) return true;
   let host = normalizeDomain(entry);
   if (host.startsWith('*.')) {

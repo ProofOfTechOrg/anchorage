@@ -17,6 +17,7 @@ import {
   assertEgressHostList,
   domainAllowed,
   endsInNumber,
+  hasEmptyLabel,
   isEgressHostEntry,
   matchingDomainEntry,
   normalizeDomain,
@@ -265,7 +266,7 @@ export interface EgressCompletionRecord extends Omit<EgressHopRecord, 'kind'> {
 /** One entry of the evidence {@link EgressFetchOptions.onDecision} receives. */
 export type EgressDecisionRecord = EgressHopRecord | EgressCompletionRecord;
 
-/** Code-specific metadata for an operational redirect or bound refusal. */
+/** Code-specific metadata for a redirect, bound or response-status refusal. */
 export type EgressGuardMetadata = Extract<
   ConnectorDenialMetadata,
   {
@@ -275,7 +276,8 @@ export type EgressGuardMetadata = Extract<
       | 'EGRESS_REDIRECT_BODY_UNREPLAYABLE'
       | 'EGRESS_REQUEST_BODY_TOO_LARGE'
       | 'EGRESS_RESPONSE_BODY_TOO_LARGE'
-      | 'EGRESS_TIMEOUT';
+      | 'EGRESS_TIMEOUT'
+      | 'EGRESS_RESPONSE_STATUS_UNSUPPORTED';
   }
 >;
 
@@ -318,9 +320,12 @@ export class EgressDeniedError extends Error {
   }
 }
 
-/** A redirect or bound refusal that retains the guard's TypeError boundary. */
+/**
+ * A redirect, bound or response-status refusal that retains the guard's
+ * TypeError boundary.
+ */
 export class EgressGuardError extends TypeError {
-  /** Structural discriminator for an operational redirect or bound refusal. */
+  /** Structural discriminator for a redirect, bound or response-status refusal. */
   readonly kind = 'egress-guard';
   /** Stable refusal code. */
   readonly code: EgressGuardMetadata['code'];
@@ -371,7 +376,7 @@ export interface EgressFetchOptions {
    * Hosts refused with `EGRESS_HOST_DENYLISTED` even when `allowedHosts`
    * admits them, on the first request and every hop: exact
    * ('api.example.com'), subdomains only ('*.example.com'), or the apex and
-   * its subdomains ('**.example.com').
+   * its subdomains ('**.example.com'). A label may contain an underscore.
    */
   deniedHosts?: readonly string[];
   /**
@@ -405,11 +410,22 @@ export interface EgressFetchOptions {
   /**
    * Receives one record per hop, before its request is sent, and one when the
    * call ends. A call whose response body is neither read to its end nor
-   * cancelled ends at `timeoutMs`, or never without one. The callback is
-   * synchronous: a throw on a hop record stops the call before that hop is
-   * sent, and a throw on the completion record is discarded.
+   * cancelled ends when `init.signal` aborts or at `timeoutMs`, and never
+   * without either. A runtime that discards the guard's context first delivers
+   * no completion record: Workers does so when its caller goes away, unless
+   * `init.signal` is the incoming `request.signal` and `waitUntil` holds the
+   * context. The callback is synchronous: a throw on a hop record stops the
+   * call before that hop is sent, and a throw on the completion record is
+   * discarded.
    */
   onDecision?: (record: EgressDecisionRecord) => void;
+  /**
+   * Receives one promise per call, before its first check, that resolves once
+   * `onDecision` has returned from the completion record, or thrown on it. It
+   * never rejects. On Workers, pass it to the request's `ctx.waitUntil()`. A
+   * throw ends the call before anything is sent. Requires `onDecision`.
+   */
+  waitUntil?: (delivered: Promise<void>) => void;
   /**
    * Limit `init` to the standard fetch members, and its headers to those a
    * client may forward. 'drop' leaves out Workers members (`cf`, `fetcher`,
@@ -596,6 +612,17 @@ interface DenyRule {
   readonly hosts: readonly string[];
 }
 
+// EGRESS_HOSTNAME_PATTERN with underscores, which a requested host can contain
+// and a wildcard allowlist entry admits.
+const DENIED_HOST_PATTERN = /^(\*\.)?[a-z0-9_][a-z0-9_.-]*$/i;
+
+function isDeniedHostEntry(entry: string): boolean {
+  return (
+    isEgressHostEntry(entry, DENIED_HOST_PATTERN) &&
+    !hasEmptyLabel(normalizeDomain(entry))
+  );
+}
+
 function readDenyRule(entry: unknown, index: number): DenyRule {
   if (typeof entry !== 'string') {
     throw new TypeError(
@@ -605,7 +632,7 @@ function readDenyRule(entry: unknown, index: number): DenyRule {
   const withApex = entry.startsWith('**.');
   const apex = entry.slice(3);
   const hosts = withApex ? [apex, `*.${apex}`] : [entry];
-  if (!hosts.every(isEgressHostEntry)) {
+  if (!hosts.every(isDeniedHostEntry)) {
     throw new TypeError(
       `egressFetch: denied host '${entry}' must be a bare hostname ('api.example.com'), wildcard ('*.example.com') or wildcard with its apex ('**.example.com')`,
     );
@@ -668,6 +695,15 @@ function releaseResponse(response: EgressResponse): void {
 function switchedProtocols(response: EgressResponse): boolean {
   const { webSocket } = response as { readonly webSocket?: unknown };
   return response.status === 101 || (webSocket ?? null) !== null;
+}
+
+// Metering copies a body into a new Response, whose constructor throws an
+// uncoded RangeError for any other status.
+function hasUncopyableStatus(response: EgressResponse): boolean {
+  const { body } = response as { readonly body?: unknown };
+  return (
+    (body ?? null) !== null && (response.status < 200 || response.status > 599)
+  );
 }
 
 /**
@@ -765,6 +801,15 @@ export function egressFetch(
   const onDecision = options.onDecision;
   if (onDecision !== undefined && typeof onDecision !== 'function') {
     throw new TypeError('egressFetch: onDecision must be a function');
+  }
+  const waitUntil = options.waitUntil;
+  if (waitUntil !== undefined) {
+    if (typeof waitUntil !== 'function') {
+      throw new TypeError('egressFetch: waitUntil must be a function');
+    }
+    if (onDecision === undefined) {
+      throw new TypeError('egressFetch: waitUntil requires onDecision');
+    }
   }
   const strictInit = options.strictInit;
   if (
@@ -906,6 +951,19 @@ export function egressFetch(
       });
     }
     const host = normalizeDomain(url.hostname);
+    // The deny entry for 'example.com' does not match '.example.com', which a
+    // wildcard allowlist entry can admit.
+    if (hasEmptyLabel(host)) {
+      throw refuse(trace, {
+        code:
+          hop === 0
+            ? 'EGRESS_HOST_NOT_DECLARED'
+            : 'EGRESS_REDIRECT_HOST_DENIED',
+        host: url.hostname,
+        reason: `host '${url.hostname}' has an empty label`,
+        hop,
+      });
+    }
     const denyRule = denyRules.find((rule) => domainAllowed(host, rule.hosts));
     if (denyRule !== undefined) {
       throw refuse(
@@ -1199,15 +1257,35 @@ export function egressFetch(
       rule: null,
     };
     if (!metered) return follow(input, init, trace, undefined);
+    let delivered: (() => void) | undefined;
     const exchange = new EgressExchange(
       { maxRequestBytes, maxResponseBytes, timeoutMs },
       {
         refuse: (code) => refuseBound(trace, code),
-        report: (outcome) => recordCompletion(trace, outcome),
+        report: (outcome) => {
+          recordCompletion(trace, outcome);
+          delivered?.();
+        },
       },
     );
     try {
-      return exchange.receive(await follow(input, init, trace, exchange));
+      waitUntil?.(
+        new Promise<void>((resolve) => {
+          delivered = resolve;
+        }),
+      );
+      const response = await follow(input, init, trace, exchange);
+      if (hasUncopyableStatus(response)) {
+        releaseResponse(response);
+        trace.code = 'EGRESS_RESPONSE_STATUS_UNSUPPORTED';
+        trace.rule = null;
+        throw guardError(
+          trace,
+          `egressFetch: cannot meter a response with status ${response.status}, which is outside 200-599`,
+          'EGRESS_RESPONSE_STATUS_UNSUPPORTED',
+        );
+      }
+      return exchange.receive(response);
     } catch (error) {
       throw exchange.fail(error, trace.code === null ? 'failed' : 'refused');
     }

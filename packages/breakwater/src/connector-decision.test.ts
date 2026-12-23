@@ -88,6 +88,7 @@ const catalogue = {
   EGRESS_REQUEST_BODY_TOO_LARGE: ['egress-fetch', false],
   EGRESS_RESPONSE_BODY_TOO_LARGE: ['egress-fetch', false],
   EGRESS_TIMEOUT: ['egress-fetch', false],
+  EGRESS_RESPONSE_STATUS_UNSUPPORTED: ['egress-fetch', false],
   EGRESS_DENIED: ['egress-fetch', false],
   EGRESS_HOST_NOT_ALLOWED_BY_ORG: ['network-egress', false],
   PERMISSION_PROJECTION_INVALID: ['required-permissions', false],
