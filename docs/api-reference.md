@@ -72,7 +72,7 @@ These options and methods let a host dispatch a workflow remote step again, hold
 | Name | Use it for |
 | --- | --- |
 | `RemoteStepJournal` option `maxDispatchEpochs` | The number of dispatches one invocation can have: `1` (default), `2` or `3` |
-| `RemoteStepJournal` option `hostHeldClose` | Leaves invocations whose executor may still act for the host to settle; default `false` |
+| `RemoteStepJournal` option `hostHeldClose` | Leaves invocations whose executor may still act for the host to settle: `true` for every workflow, or `{ workflowIds }` for the listed ones. Default `false` |
 | `issuePermit(invocationId, lifetimeMs, { dispatchEpoch })` | A permit for the current dispatch epoch, or for the next one after a fence |
 | `fenceDispatchEpoch`, `readDispatchEpochs` | Fencing a consumed dispatch, and reading the current and fenced epochs |
 | `holdInvocation`, `resolveHold`, `readHold` | Placing, resolving and reading a hold on one permit generation |
@@ -84,11 +84,11 @@ These options and methods let a host dispatch a workflow remote step again, hold
 | `RemoteStepExpirySweepResult.awaitingHost` | Invocations outside a pending close that only the host can settle |
 | `onAwaitingHost` on `createRemoteStepExpirySweep` and `settleExpiredInvocations`, `RemoteStepAwaitingHostListener` | A callback that receives that list even when the sweep throws a settlement failure |
 | `REMOTE_STEP_CONTROL_REFUSALS`, `RemoteStepControlRefusalCode` | The refusal codes and the HTTP status of each |
-| `REMOTE_STEP_CUSTODY_TRIGGER` | The name of the trigger to drop when you [turn host-held close off](do-runner-design.md#turn-host-held-close-off) |
+| `REMOTE_STEP_CUSTODY_TRIGGER`, `REMOTE_STEP_HELD_WORKFLOW_TABLE` | The names of the trigger and the table to drop when you [turn host-held close off](do-runner-design.md#turn-host-held-close-off) |
 
 `createDoRunTopology` from `@proofoftech/flowsafe/host-kit` sends a settlement to the run object with `settleWorkflowRemoteStepClose`. Host-kit also exports the callback, settlement and `RunClosePending` types. `createAgentThreadTopology` implements `WorkflowRemoteStepControls`, which the private route from `createWorkflowRemoteStepPreRoute` uses for the other operations.
 
-The run object reads the journal through `RemoteStepCloseReader`. `RemoteStepJournal` implements it, so you need the type only if `workflowRemoteSteps` returns your own reader. That reader must include `readHold`, because the legal outcomes of a settlement depend on the hold.
+The run object reads the journal through `RemoteStepCloseReader`. `RemoteStepJournal` implements it, so you need the type only if `workflowRemoteSteps` returns your own reader. That reader must include `holdsClose`, which says whether the host settles closes of one workflow, and `readHold`, because the legal outcomes of a settlement depend on the hold.
 
 `InventoryCategory` includes `remote-step-holds`. Code that switches over the categories must handle it.
 

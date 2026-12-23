@@ -1815,6 +1815,7 @@ describe('child run cascades', () => {
       );
       const reader = {
         hostHeldClose: true,
+        holdsClose: async () => true,
         readCloseBlockers: async (workflowId: string) =>
           workflowId === held
             ? [

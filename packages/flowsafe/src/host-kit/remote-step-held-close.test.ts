@@ -67,7 +67,9 @@ const STRANGER: ExecutionPrincipal = {
 };
 
 /** The private route, the run object and the journal over one database. */
-async function heldCloseHarness() {
+async function heldCloseHarness(
+  hostHeldClose: true | { workflowIds: readonly string[] } = true,
+) {
   const db = deploymentIdentityDatabase() as ExecutionFenceDatabase &
     ResourceOwnershipDatabase;
   const storage = createD1Storage({ binding: db });
@@ -87,28 +89,25 @@ async function heldCloseHarness() {
       },
     );
     const schema = z.looseObject({});
-    app
-      .createWorkflow({
-        id: 'remote',
-        inputSchema: schema,
-        outputSchema: schema,
-      })
-      .then(
-        app.createStep({
-          id: 'execute',
-          inputSchema: schema,
-          outputSchema: schema,
-          execute: async ({ suspend }) =>
-            suspend({
-              type: 'suspension',
-              remoteStep: {
-                marker: WORKFLOW_REMOTE_STEP_MARKER,
-                request: { input: 'trusted' },
-              },
-            }),
-        }),
-      )
-      .commit();
+    for (const id of ['remote', 'unlisted'])
+      app
+        .createWorkflow({ id, inputSchema: schema, outputSchema: schema })
+        .then(
+          app.createStep({
+            id: 'execute',
+            inputSchema: schema,
+            outputSchema: schema,
+            execute: async ({ suspend }) =>
+              suspend({
+                type: 'suspension',
+                remoteStep: {
+                  marker: WORKFLOW_REMOTE_STEP_MARKER,
+                  request: { input: 'trusted' },
+                },
+              }),
+          }),
+        )
+        .commit();
     return app.runtime;
   };
   const buildJournal = (runtime: RunnerRuntime) =>
@@ -123,7 +122,7 @@ async function heldCloseHarness() {
         throw new Error('agent completion unavailable');
       },
       verifyWorkflowCompletion: async () => undefined,
-      hostHeldClose: true,
+      hostHeldClose,
       now: () => Date.now(),
     });
   const journal = buildJournal(buildRuntime());
@@ -254,19 +253,21 @@ async function heldCloseHarness() {
   const start = async (
     runId: string,
     {
+      workflowId = 'remote',
       principal = OWNER,
       deadlineMs,
       consume = true,
     }: {
+      workflowId?: 'remote' | 'unlisted';
       principal?: ExecutionPrincipal;
       deadlineMs?: number;
       consume?: boolean;
     } = {},
   ) => {
-    const started = await runner(`remote:${runId}`).fetch(
+    const started = await runner(`${workflowId}:${runId}`).fetch(
       runRequest(
         '/runs',
-        { workflowId: 'remote', runId, inputData: {}, deadlineMs },
+        { workflowId, runId, inputData: {}, deadlineMs },
         principal,
       ),
     );
@@ -277,7 +278,7 @@ async function heldCloseHarness() {
         targetKind: 'workflow',
         deploymentId: 'acme',
         tablePrefix: '',
-        workflowId: 'remote',
+        workflowId,
         runId,
       },
       START + INVOCATION_MS,
@@ -292,7 +293,7 @@ async function heldCloseHarness() {
     const lifecycle = async () => {
       const [row] = await rows(
         'SELECT snapshot FROM mastra_workflow_snapshot WHERE workflow_name = ? AND run_id = ?',
-        'remote',
+        workflowId,
         runId,
       );
       return lifecycleFromRequestContext(
@@ -307,8 +308,8 @@ async function heldCloseHarness() {
       owner: () => ownership.owner('run', runId),
       terminate: async () =>
         answerOf(
-          await runner(`remote:${runId}`).fetch(
-            runRequest(`/runs/remote/${runId}/terminate`, {}, principal),
+          await runner(`${workflowId}:${runId}`).fetch(
+            runRequest(`/runs/${workflowId}/${runId}/terminate`, {}, principal),
           ),
         ),
       /** Consumed, unsettled invocations of a run that has ended. */
@@ -467,6 +468,90 @@ describe('permit consumption racing a terminate', () => {
     await expect(h.journal.consumePermit(run.permit)).rejects.toThrow();
 
     expect(await run.stranded()).toBe(0);
+  });
+});
+
+describe('held close scoped to one workflow', () => {
+  const scoped = () => heldCloseHarness({ workflowIds: ['remote'] });
+
+  it('ends a consumed run of an unlisted workflow at once and holds a listed one', async () => {
+    const h = await scoped();
+    const unlisted = await h.start('run-1', { workflowId: 'unlisted' });
+    const listed = await h.start('run-2');
+
+    expect(await unlisted.terminate()).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+    expect(await h.journal.getWorkflow(unlisted.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+
+    expect((await listed.terminate()).status).toBe(202);
+    expect(await h.settle(listed)).toMatchObject({
+      status: 200,
+      body: { kind: 'committed', status: 'cancelled' },
+    });
+  });
+
+  it('ends a cancel at the run deadline as timed_out only for a listed workflow', async () => {
+    const h = await scoped();
+    const unlisted = await h.start('run-1', {
+      workflowId: 'unlisted',
+      deadlineMs: 10_000,
+    });
+    const listed = await h.start('run-2', { deadlineMs: 10_000 });
+    vi.setSystemTime(START + 10_000);
+
+    expect(await unlisted.terminate()).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+    expect(await listed.terminate()).toMatchObject({
+      status: 202,
+      body: { closePending: { status: 'timed_out' } },
+    });
+  });
+
+  it('ends an unlisted run at once although its invocation is held', async () => {
+    const h = await scoped();
+    const run = await h.start('run-1', { workflowId: 'unlisted' });
+    const generation = { invocationId: run.invocationId, permitGeneration: 1 };
+    await h.journal.holdInvocation({ ...generation, holdDigest: DIGEST });
+
+    expect(await run.terminate()).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+    expect(await h.journal.getWorkflow(run.invocationId)).toMatchObject({
+      status: 'dispatched',
+    });
+    expect(
+      await h.journal.resolveHold({
+        ...generation,
+        outcome: 'expire-no-effect',
+        digest: DIGEST,
+      }),
+    ).toMatchObject({ kind: 'resolved' });
+  });
+
+  it('expires an unlisted invocation in the sweep and reports only the listed one', async () => {
+    const h = await scoped();
+    const unlisted = await h.start('run-1', { workflowId: 'unlisted' });
+    const listed = await h.start('run-2');
+    vi.setSystemTime(START + INVOCATION_MS);
+
+    expect(
+      await h.journal.settleExpiredInvocations({ limit: 5 }),
+    ).toMatchObject({
+      settled: 1,
+      awaitingHost: [{ workflowId: 'remote', runId: listed.runId }],
+    });
+    expect(await h.journal.getWorkflow(unlisted.invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'deadline-expired',
+    });
   });
 });
 

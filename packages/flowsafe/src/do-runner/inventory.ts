@@ -77,6 +77,7 @@ import {
 } from './remote-step-close-notice.js';
 import {
   REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE,
   REMOTE_STEP_HOLD_TABLE,
 } from './remote-step-control.js';
 import {
@@ -358,6 +359,13 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
     purpose: 'remote invocation dispatches the host stopped',
     accounting: {
       excluded: 'the invocation journal holds the work of these dispatches',
+    },
+  },
+  {
+    table: REMOTE_STEP_HELD_WORKFLOW_TABLE,
+    purpose: 'workflows whose remote invocations wait for the host',
+    accounting: {
+      excluded: 'the invocation journal holds the work of these workflows',
     },
   },
   {

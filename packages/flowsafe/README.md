@@ -231,10 +231,14 @@ By default, a cancelled or expired run ends at once, even if a remote executor m
 
 To turn it on:
 
-1. Move every Worker that writes the database to a version that supports it, and replace every running instance. The setting applies to the whole database.
-2. In one deployment, set `hostHeldClose: true` on every `RemoteStepJournal` and return `notifyClosePending` from `workflowRemoteStepHost`. If only the callback is set, terminate and deadline requests answer `503`.
+1. Move every Worker that writes the database to a version that supports it, and replace every running instance.
+2. In one deployment, set `hostHeldClose` on every `RemoteStepJournal` and return `notifyClosePending` from `workflowRemoteStepHost`. If only the callback is set, terminate and deadline requests answer `503`.
 3. Replace every running instance again, so that no journal keeps the earlier setting.
 4. Settle the invocations whose executors were already running. The expiry sweep reports those that no pending close lists.
+
+`hostHeldClose: true` covers every workflow in the database. If the executors of only some workflows can still act after a cancellation, list those workflows with `hostHeldClose: { workflowIds: ['your-workflow-id'] }`. Runs of every other workflow then end at once, as they do without the option.
+
+The database keeps every id that any journal has listed. To remove one, turn host-held close off, then on again with the shorter list.
 
 ```typescript
 const remoteStepHost: WorkflowRemoteStepHost = {
@@ -274,10 +278,16 @@ If a result arrived during a hold and the run can still use it, `resolveHold` ac
 
 You can also use `holdInvocation` and `resolveHold` without `hostHeldClose` to freeze one invocation. To replace a dispatch whose executor you lost, set `maxDispatchEpochs`, fence the epoch with `fenceDispatchEpoch`, and issue a permit for the next one. The executor must deduplicate its effect by `invocationId`, because a result from the fenced dispatch still counts.
 
-To turn host-held close off, settle everything that waits for the host, deploy every Worker without both settings, and run this statement on the database. Then replace every running instance:
+To turn host-held close off, settle everything that waits for the host, deploy every Worker without both settings, and drop the trigger:
 
 ```sql
 DROP TRIGGER flowsafe_remote_step_custody;
+```
+
+Replace every running instance, and only then drop the stored list of workflows:
+
+```sql
+DROP TABLE flowsafe_remote_step_held_workflows;
 ```
 
 See [host control of remote steps](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#control-a-workflow-remote-step-from-the-host) for the request bodies, every legal outcome, lost responses and rollback.

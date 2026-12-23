@@ -54,8 +54,11 @@ import {
 import {
   MAX_REMOTE_STEP_DISPATCH_EPOCHS,
   REMOTE_STEP_CONTROL_REFUSALS,
+  EVERY_WORKFLOW,
   REMOTE_STEP_CUSTODY_TRIGGER,
   REMOTE_STEP_CUSTODY_TRIGGER_SQL,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE_SQL,
   REMOTE_STEP_EPOCH_TABLE,
   REMOTE_STEP_EPOCH_TABLE_SQL,
   REMOTE_STEP_HELD_TRIGGER,
@@ -427,8 +430,14 @@ function custodySql(row: string): string {
     AND (${row}.permit_consumed_at IS NOT NULL OR ${fencedEpochSql(row)}))`;
 }
 
+/** The scope table exists only on a database that has the custody trigger. */
+function heldWorkflowSql(row: string): string {
+  return `EXISTS (SELECT 1 FROM ${REMOTE_STEP_HELD_WORKFLOW_TABLE} w
+    WHERE w.workflow_id IN ('${EVERY_WORKFLOW}', ${row}.workflow_id))`;
+}
+
 function awaitsHostSql(row: string): string {
-  return `(${custodySql(row)} AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+  return `(${custodySql(row)} AND ${heldWorkflowSql(row)} AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
     WHERE h.invocation_id = ${row}.invocation_id AND h.permit_generation = ${row}.permit_generation
       AND h.outcome IN ('expire-no-effect', 'expire-settled-effect', 'cancel')))`;
 }
@@ -1216,6 +1225,22 @@ function selectedWorkflowSuspension(summary: RunSummary): {
   };
 }
 
+function heldWorkflowIds(
+  option: boolean | { workflowIds: readonly string[] } | undefined,
+): readonly string[] {
+  if (option === undefined || option === false) return [];
+  if (option === true) return [EVERY_WORKFLOW];
+  const ids: unknown = option?.workflowIds;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    !ids.every(isPathSafeId) ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error('host-held close workflow ids are malformed');
+  return [...ids];
+}
+
 export class RemoteStepJournal implements RemoteStepCloseReader {
   readonly #db: ExecutionFenceDatabase;
   readonly #fence: ExecutionFenceStore;
@@ -1244,17 +1269,36 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     permitGeneration: number;
   }) => Promise<void>;
   readonly #maxDispatchEpochs: number;
-  readonly #hostHeldCloseOption: boolean;
+  readonly #heldWorkflowIds: readonly string[];
   #hostHeldClose: boolean;
   #controlReady = false;
 
   /**
-   * @internal Whether consumed workflow invocations wait for the host. Once the
-   * journal has read its schema, it is also true on a database whose custody
-   * trigger another journal created.
+   * @internal Whether consumed invocations of any workflow wait for the host.
+   * Once the journal has read its schema, it is also true on a database whose
+   * custody trigger another journal created.
    */
   get hostHeldClose(): boolean {
     return this.#hostHeldClose;
+  }
+
+  /** @internal Whether consumed invocations of this workflow wait for the host. */
+  async holdsClose(workflowId: string): Promise<boolean> {
+    await this.#ensureControl();
+    if (
+      this.#heldWorkflowIds.some(
+        (id) => id === EVERY_WORKFLOW || id === workflowId,
+      )
+    )
+      return true;
+    // Without the journal table there is no scope table to read either.
+    if (!this.#controlReady || !this.#hostHeldClose) return false;
+    const { results } = await this.#db
+      .prepare(`SELECT 1 FROM ${REMOTE_STEP_HELD_WORKFLOW_TABLE}
+        WHERE workflow_id IN ('${EVERY_WORKFLOW}', ?) LIMIT 1`)
+      .bind(workflowId)
+      .all();
+    return results.length > 0;
   }
 
   get deploymentId(): string {
@@ -1306,9 +1350,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     maxDispatchEpochs?: 1 | 2 | 3;
     /**
      * Leaves a consumed workflow invocation without a result for the host to
-     * settle. Default false. Requires `verifyWorkflowCompletion`.
+     * settle, for every workflow or for the listed ones. The database keeps the
+     * union of the scopes its journals were built with. Default false. Requires
+     * `verifyWorkflowCompletion`.
      */
-    hostHeldClose?: boolean;
+    hostHeldClose?: boolean | { workflowIds: readonly string[] };
     now?: () => number;
   }) {
     if (!input.fence.usesDatabase(input.db))
@@ -1342,8 +1388,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     this.#verifyCompletion = input.verifyCompletion;
     this.#verifyWorkflowCompletion = input.verifyWorkflowCompletion;
     this.#maxDispatchEpochs = maxDispatchEpochs;
-    this.#hostHeldCloseOption = input.hostHeldClose ?? false;
-    this.#hostHeldClose = this.#hostHeldCloseOption;
+    this.#heldWorkflowIds = heldWorkflowIds(input.hostHeldClose);
+    this.#hostHeldClose = this.#heldWorkflowIds.length > 0;
     this.#now = input.now ?? Date.now;
   }
 
@@ -1860,13 +1906,18 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     const objects = [
       ['TABLE', REMOTE_STEP_EPOCH_TABLE, REMOTE_STEP_EPOCH_TABLE_SQL],
       ['TABLE', REMOTE_STEP_HOLD_TABLE, REMOTE_STEP_HOLD_TABLE_SQL],
+      [
+        'TABLE',
+        REMOTE_STEP_HELD_WORKFLOW_TABLE,
+        REMOTE_STEP_HELD_WORKFLOW_TABLE_SQL,
+      ],
       ['TRIGGER', REMOTE_STEP_HELD_TRIGGER, REMOTE_STEP_HELD_TRIGGER_SQL],
       ['TRIGGER', REMOTE_STEP_CUSTODY_TRIGGER, REMOTE_STEP_CUSTODY_TRIGGER_SQL],
     ] as const;
     const readStored = async () => {
       const { results } = await this.#db
         .prepare(
-          'SELECT name, sql FROM sqlite_schema WHERE name IN (?, ?, ?, ?, ?)',
+          'SELECT name, sql FROM sqlite_schema WHERE name IN (?, ?, ?, ?, ?, ?)',
         )
         .bind(REMOTE_STEP_TABLE, ...objects.map(([, name]) => name))
         .all<{ name: string; sql: string | null }>();
@@ -1876,29 +1927,47 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     // The triggers need the journal table. Without it, the statement that
     // follows reports the missing table.
     if (!stored.has(REMOTE_STEP_TABLE)) return;
+    const holdsAny = this.#heldWorkflowIds.length > 0;
     const missing = objects.filter(
       ([, name]) =>
         !stored.has(name) &&
-        (name !== REMOTE_STEP_CUSTODY_TRIGGER || this.#hostHeldCloseOption),
+        (holdsAny ||
+          (name !== REMOTE_STEP_HELD_WORKFLOW_TABLE &&
+            name !== REMOTE_STEP_CUSTODY_TRIGGER)),
     );
-    for (const [type, , sql] of missing)
+    const createMissing = async (created: 'TABLE' | 'TRIGGER') => {
+      for (const [type, , sql] of missing)
+        if (type === created)
+          await this.#db
+            .prepare(
+              sql.replace(`CREATE ${type} `, `CREATE ${type} IF NOT EXISTS `),
+            )
+            .run();
+    };
+    await createMissing('TABLE');
+    // The scope precedes the trigger, because a journal that finds the trigger
+    // applies whatever scope is stored.
+    if (holdsAny)
       await this.#db
-        .prepare(
-          sql.replace(`CREATE ${type} `, `CREATE ${type} IF NOT EXISTS `),
-        )
+        .prepare(`INSERT OR IGNORE INTO ${REMOTE_STEP_HELD_WORKFLOW_TABLE} (workflow_id)
+          SELECT value FROM json_each(?)`)
+        .bind(JSON.stringify(this.#heldWorkflowIds))
         .run();
+    await createMissing('TRIGGER');
     if (missing.length > 0) stored = await readStored();
+    const heldClose = stored.has(REMOTE_STEP_CUSTODY_TRIGGER);
     for (const [, name, sql] of objects) {
       if (
-        name === REMOTE_STEP_CUSTODY_TRIGGER &&
-        !this.#hostHeldCloseOption &&
-        !stored.has(name)
+        !holdsAny &&
+        !heldClose &&
+        (name === REMOTE_STEP_HELD_WORKFLOW_TABLE ||
+          name === REMOTE_STEP_CUSTODY_TRIGGER)
       )
         continue;
       if (stored.get(name) !== sql)
         throw new RemoteStepRefusal(503, 'remote step schema is unreadable');
     }
-    this.#hostHeldClose = stored.has(REMOTE_STEP_CUSTODY_TRIGGER);
+    this.#hostHeldClose = heldClose;
     this.#controlReady = true;
   }
 
@@ -2672,7 +2741,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       const control = await this.#hostControl(invocationId);
       if (control.held)
         throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
-      if (this.#hostHeldClose && control.awaitsHost)
+      if (control.awaitsHost)
         throw controlRefusal(
           'REMOTE_STEP_HELD',
           'remote step invocation awaits host settlement',
@@ -2977,7 +3046,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     invocationId: string,
   ): Promise<{ held: boolean; awaitsHost: boolean }> {
     const { results } = await this.#db
-      .prepare(`SELECT ${heldSql('i')} AS held, ${awaitsHostSql('i')} AS awaits_host
+      .prepare(`SELECT ${heldSql('i')} AS held,
+          ${this.#hostHeldClose ? awaitsHostSql('i') : '0'} AS awaits_host
         FROM ${REMOTE_STEP_TABLE} AS i WHERE i.invocation_id = ?`)
       .bind(invocationId)
       .all<{ held: number; awaits_host: number }>();
@@ -3328,17 +3398,23 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     throw new RemoteStepRefusal(409, 'remote step settlement changed');
   }
 
-  /** @internal The run's invocations in custody or held, ordered by id. */
+  /**
+   * @internal The run's invocations in custody or held, ordered by id. On a
+   * database with host-held close, custody counts only for its workflows.
+   */
   async readCloseBlockers(
     workflowId: string,
     runId: string,
   ): Promise<RemoteStepCloseBlocker[]> {
     await this.#ensureControl();
+    const custody = this.#hostHeldClose
+      ? `(${custodySql('i')} AND ${heldWorkflowSql('i')})`
+      : custodySql('i');
     const { results } = await this.#db
       .prepare(`SELECT ${closeBlockerColumnsSql('i')} FROM ${REMOTE_STEP_TABLE} AS i
         WHERE i.deployment_id = ? AND i.table_prefix = ?
           AND i.workflow_id = ? AND i.run_id = ?
-          AND (${custodySql('i')} OR ${heldSql('i')})
+          AND (${custody} OR ${heldSql('i')})
         ORDER BY i.invocation_id`)
       .bind(this.#deploymentId, this.#tablePrefix, workflowId, runId)
       .all<CloseBlockerRow>()
@@ -3811,9 +3887,10 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
         evidenceJson,
       });
     }
-    const now = this.#now();
     const requiresOpenRun =
-      this.#hostHeldClose && stored.target_kind === 'workflow';
+      stored.target_kind === 'workflow' &&
+      (await this.holdsClose(stored.workflow_id));
+    const now = this.#now();
     const openRunSql = `EXISTS (SELECT 1 FROM "${invocation.tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND ${SNAPSHOT_EXECUTION_OPEN_SQL})`;
     const run = [invocation.workflowId, invocation.runId];

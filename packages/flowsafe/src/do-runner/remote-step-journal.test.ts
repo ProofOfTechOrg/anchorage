@@ -38,6 +38,7 @@ import {
   REMOTE_STEP_CUSTODY_TRIGGER,
   REMOTE_STEP_EPOCH_TABLE,
   REMOTE_STEP_HELD_TRIGGER,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE,
   REMOTE_STEP_HOLD_TABLE,
   type RemoteStepHoldOutcome,
 } from './remote-step-control.js';
@@ -311,7 +312,10 @@ describe('remote step journal dispatch admission', () => {
     let now = 1_000;
     const verifyWorkflowCompletion = vi.fn(async () => undefined);
     const journal = (
-      options: { maxDispatchEpochs?: 1 | 2 | 3; hostHeldClose?: boolean } = {},
+      options: {
+        maxDispatchEpochs?: 1 | 2 | 3;
+        hostHeldClose?: boolean | { workflowIds: readonly string[] };
+      } = {},
     ) =>
       new RemoteStepJournal({
         ...options,
@@ -3492,6 +3496,7 @@ describe('remote step journal dispatch admission', () => {
   it.each([
     `DROP TABLE ${REMOTE_STEP_EPOCH_TABLE}`,
     `DROP TABLE ${REMOTE_STEP_HOLD_TABLE}`,
+    `DROP TABLE ${REMOTE_STEP_HELD_WORKFLOW_TABLE}`,
     `DROP TRIGGER ${REMOTE_STEP_HELD_TRIGGER}`,
     `DROP TRIGGER ${REMOTE_STEP_CUSTODY_TRIGGER}`,
   ])('restores the side schema after %s', async (statement) => {
@@ -3591,6 +3596,9 @@ describe('remote step journal dispatch admission', () => {
       settled: 0,
       awaitingHost: [],
     });
+    const scoped = h.journal({ hostHeldClose: { workflowIds: ['listed'] } });
+    expect(await scoped.holdsClose('listed')).toBe(true);
+    expect(await scoped.holdsClose('another')).toBe(false);
   });
 
   it('advances a dispatch epoch only past a fence and within the host limit', async () => {
@@ -4278,9 +4286,14 @@ describe('remote step journal dispatch admission', () => {
   });
 
   it.each([
-    true,
-    false,
-  ])('settles expired and closed neighbors with host-held close %s', async (hostHeldClose) => {
+    { hostHeldClose: true, held: true },
+    { hostHeldClose: { workflowIds: [ADDRESS.workflowId] }, held: true },
+    { hostHeldClose: { workflowIds: ['another'] }, held: false },
+    { hostHeldClose: false, held: false },
+  ])('settles expired and closed neighbors with host-held close $hostHeldClose', async ({
+    hostHeldClose,
+    held,
+  }) => {
     const h = await controlFixture();
     const journal = h.journal({ hostHeldClose, maxDispatchEpochs: 2 });
     const consumed: string[] = [];
@@ -4317,7 +4330,7 @@ describe('remote step journal dispatch admission', () => {
       expect(await journal.getWorkflow(id)).toMatchObject({ status: 'failed' });
     for (const id of consumed)
       expect(await journal.getWorkflow(id)).toMatchObject({
-        status: hostHeldClose ? 'dispatched' : 'failed',
+        status: held ? 'dispatched' : 'failed',
       });
     const noticed: { invocationId: string; permitConsumed: boolean }[] = [];
     for (const runId of ['run-expired', 'run-closed'])
@@ -4335,10 +4348,10 @@ describe('remote step journal dispatch admission', () => {
     ).toEqual(
       new Map([
         ...neighbors.map((id) => [id, false] as const),
-        ...(hostHeldClose ? [] : consumed).map((id) => [id, true] as const),
+        ...(held ? [] : consumed).map((id) => [id, true] as const),
       ]),
     );
-    if (hostHeldClose)
+    if (held)
       await expect(
         journal.settleExpiredInvocation(consumed[0] as string),
       ).rejects.toMatchObject(refusal('REMOTE_STEP_HELD'));
@@ -4515,6 +4528,102 @@ describe('remote step journal dispatch admission', () => {
     h.sqlite.exec(`DROP TRIGGER ${REMOTE_STEP_CUSTODY_TRIGGER}`);
     await journal.initialize();
     expect(journal.hostHeldClose).toBe(false);
+  });
+
+  it.each([
+    ['no ids', []],
+    ['an id that is not path safe', ['listed', 'not/safe']],
+    ['the stored form of every workflow', ['*']],
+    ['a repeated id', ['listed', 'listed']],
+    ['no list', undefined],
+  ])('refuses a host-held close scope with %s', async (_label, workflowIds) => {
+    const h = await controlFixture();
+    expect(() =>
+      h.journal({
+        hostHeldClose: { workflowIds: workflowIds as readonly string[] },
+      }),
+    ).toThrow('host-held close workflow ids are malformed');
+  });
+
+  it('applies the union of the stored scopes in every journal', async () => {
+    const h = await controlFixture();
+    const held = async (journal: RemoteStepJournal) => {
+      const ids: string[] = [];
+      for (const id of ['first', 'second', 'third'])
+        if (await journal.holdsClose(id)) ids.push(id);
+      return ids;
+    };
+    const first = h.journal({ hostHeldClose: { workflowIds: ['first'] } });
+    expect(await held(first)).toEqual(['first']);
+    const second = h.journal({ hostHeldClose: { workflowIds: ['second'] } });
+    await second.initialize();
+
+    for (const journal of [first, second, h.journal()])
+      expect(await held(journal)).toEqual(['first', 'second']);
+
+    await h.journal({ hostHeldClose: true }).initialize();
+    await h.journal({ hostHeldClose: { workflowIds: ['first'] } }).initialize();
+    expect(await held(first)).toEqual(['first', 'second', 'third']);
+  });
+
+  it('limits custody to the workflows in the scope and keeps holds for all', async () => {
+    const h = await controlFixture();
+    await h
+      .journal({ hostHeldClose: { workflowIds: ['another'] } })
+      .initialize();
+    const journal = h.journal();
+    const id = await h.start(journal, 'run-a');
+    const rawPermit = await h.dispatch(journal, id);
+    const generation = { invocationId: id, permitGeneration: 1 };
+    const blockers = () => journal.readCloseBlockers(h.workflowId, 'run-a');
+
+    expect(await blockers()).toEqual([]);
+    await journal.holdInvocation({ ...generation, holdDigest: DIGEST });
+    expect(await blockers()).toMatchObject([
+      { invocationId: id, externallyHeld: true },
+    ]);
+    await journal.resolveHold({
+      ...generation,
+      outcome: 'finalize',
+      digest: DIGEST,
+    });
+
+    h.setRun(
+      'run-a',
+      lifecycleSnapshot({
+        transitionIntent: { status: 'cancelled', requestedAt: 1_500 },
+      }),
+    );
+    expect(await journal.recordResult(id, rawPermit, '1', '{}')).toMatchObject({
+      kind: 'recorded',
+    });
+  });
+
+  it('refuses a custody trigger without its scope table', async () => {
+    const h = await controlFixture();
+    await h.journal({ hostHeldClose: true }).initialize();
+    h.sqlite.exec(`DROP TABLE ${REMOTE_STEP_HELD_WORKFLOW_TABLE}`);
+    await expect(h.journal().initialize()).rejects.toMatchObject({
+      status: 503,
+      message: 'remote step schema is unreadable',
+    });
+  });
+
+  it('settles without the host once the trigger and its scope are dropped', async () => {
+    const h = await controlFixture();
+    const id = await h.start(h.journal({ hostHeldClose: true }), 'run-a', {
+      deadlineAt: 2_000,
+    });
+    h.sqlite.exec(`DROP TRIGGER ${REMOTE_STEP_CUSTODY_TRIGGER}`);
+    const journal = h.journal();
+    await h.dispatch(journal, id);
+    h.sqlite.exec(`DROP TABLE ${REMOTE_STEP_HELD_WORKFLOW_TABLE}`);
+    h.setWorkflowNow(2_000);
+
+    expect(await journal.settleExpiredInvocations({ limit: 1 })).toMatchObject({
+      settled: 1,
+      awaitingHost: [],
+    });
   });
 
   it('settles an expired invocation behind more held ones than a sweep reads', async () => {

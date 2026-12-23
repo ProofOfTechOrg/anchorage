@@ -1309,6 +1309,7 @@ describe('DurableObjectRunner termination of descendants', () => {
         if (!closeBlockers) return undefined;
         return {
           hostHeldClose: true,
+          holdsClose: async () => true,
           readCloseBlockers: async (_workflowId: string, runId: string) =>
             closeBlockers(runId),
         } as unknown as WorkflowRemoteStepContinuationReader &
@@ -14176,7 +14177,7 @@ describe('workflow remote held close', () => {
     const blockers: RemoteStepCloseBlocker[] = [];
     const holds = new Map<string, RemoteStepHold>();
     const settlements: RemoteCloseSettlement[] = [];
-    const settings = { hostHeldClose: true };
+    const settings = { hostHeldClose: true, holdsClose: true };
     const resumed: string[] = [];
     const entered = deferredSignal();
     const readCloseBlockers = vi.fn(async () => structuredClone(blockers));
@@ -14196,6 +14197,7 @@ describe('workflow remote held close', () => {
     const resolveReader = vi.fn(async (runtime: RunnerRuntime) => {
       const reader = {
         hostHeldClose: settings.hostHeldClose,
+        holdsClose: async () => settings.holdsClose,
         deploymentId: 'acme',
         tablePrefix: '',
         getWorkflow: async (id: string) => {
@@ -14856,6 +14858,19 @@ describe('workflow remote held close', () => {
     expect((await h.send(1_000, 'terminate')).status).toBe(503);
     expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
     expect(h.record()).toBeUndefined();
+  });
+
+  it('terminates a run of a workflow outside the scope although the host hook throws', async () => {
+    const h = await heldFixture();
+    h.settings.holdsClose = false;
+    h.host.mockImplementation(() => {
+      throw new Error('host unavailable');
+    });
+
+    expect(await h.send(1_000, 'terminate')).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
   });
 
   it.each([

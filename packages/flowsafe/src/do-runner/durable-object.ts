@@ -1402,10 +1402,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   }
 
   /**
-   * The custody read a close must pass, or undefined for a host that does not
-   * settle closes. It refuses before anything is stored when the host asks for
-   * held close and its journal cannot serve it. A hook that throws refuses only
-   * a run whose stored state can hold a workflow remote step.
+   * The custody read a close must pass, or undefined when the host does not
+   * settle closes of this workflow. It refuses before anything is stored when
+   * the host asks for held close and its journal cannot serve it. A hook that
+   * throws refuses only a run whose stored state can hold a workflow remote
+   * step.
    */
   async #remoteCloseGuard(
     runtime: RunnerRuntime,
@@ -1425,6 +1426,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     } catch (error) {
       readerError = error;
     }
+    const holdsClose =
+      reader?.hostHeldClose === true
+        ? await reader.holdsClose?.(workflowId)
+        : undefined;
+    if (holdsClose === false) return undefined;
     if (hostError !== undefined && reader?.hostHeldClose !== true) {
       // The callback object cannot say whether the host settles closes, and
       // the journal does not.
@@ -1432,11 +1438,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       return undefined;
     }
     const readCloseBlockers = reader?.readCloseBlockers?.bind(reader);
-    if (
-      hostError !== undefined ||
-      reader?.hostHeldClose !== true ||
-      !readCloseBlockers
-    ) {
+    if (hostError !== undefined || holdsClose !== true || !readCloseBlockers) {
       const cause = hostError ?? readerError;
       const unavailable = () =>
         new HeldCloseUnavailableError('held close is unavailable', { cause });
@@ -1565,8 +1567,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (!storage || !this.#isOwnRun(workflowId, runId)) return stored;
     const waiting = await this.#remoteStepWait(runtime, workflowId, runId);
     if (
-      waiting?.reader?.hostHeldClose === true &&
-      waiting.lifecycle?.transitionIntent
+      waiting?.lifecycle?.transitionIntent &&
+      waiting.reader?.hostHeldClose === true &&
+      (await waiting.reader.holdsClose?.(workflowId)) !== false
     )
       return undefined;
     const blockers = waiting

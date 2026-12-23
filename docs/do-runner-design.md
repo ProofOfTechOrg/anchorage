@@ -539,22 +539,32 @@ Resolving a hold does not wake the run’s Durable Object. A step whose suspensi
 
 #### Settle a closing run from the host
 
-With host-held close, a run does not become `cancelled` or `timed_out` while one of its invocations is in custody or held. The host settles the listed invocations, and the run then ends with the digest of that settlement. There is no time limit: only the host can release the run.
+With host-held close, a run of a covered workflow does not become `cancelled` or `timed_out` while one of its invocations is in custody or held. The host settles the listed invocations, and the run then ends with the digest of that settlement. There is no time limit: only the host can release the run.
 
 Two settings turn it on, and both are required:
 
-| `hostHeldClose: true` on the journal | `notifyClosePending` on `workflowRemoteStepHost` | Result |
+| `hostHeldClose` on the journal covers the workflow | `notifyClosePending` on `workflowRemoteStepHost` | Result |
 | --- | --- | --- |
 | Yes | Yes | The run waits for the host |
 | Yes | No | The run closes at once. Its invocations in custody stay open and appear in [`awaitingHost`](#settle-invocations-reported-in-awaitinghost). |
-| No | Yes | Terminate and deadline requests answer `503` and store nothing |
+| No, but it covers another workflow | Yes | The run closes at once and its invocations are settled with it |
+| No, it is not set | Yes | Terminate and deadline requests answer `503` and store nothing |
 | No | No | The run closes at once and its invocations are settled with it |
 
 If `workflowRemoteStepHost` or `workflowRemoteSteps` throws, terminate and deadline requests answer `503` only for a run in which a step has suspended on a workflow remote step. Any other run ends as usual. If a run first reaches such a step while the request is in progress, the request also answers `503`, the cancellation stays stored, and the alarm finishes the close when the hooks work again.
 
 `notifyClosed` alone does not turn it on. `hostHeldClose` requires `verifyWorkflowCompletion`. The run object needs Durable Object alarms and the storage that `createD1Storage()` composes.
 
-`hostHeldClose` applies to the whole database, because it creates the trigger `flowsafe_remote_step_custody` on the shared invocation table. Every deployment that shares the database must be able to settle its own invocations. Turn it on in this order:
+`hostHeldClose` has two forms:
+
+- `true` covers every workflow in the database.
+- `{ workflowIds: ['your-workflow-id'] }` covers the listed workflows. The list must have at least one id, without duplicates.
+
+A run of a workflow outside the list behaves as if `hostHeldClose` were not set. That includes a run with a held invocation: the run ends at once, and the invocation stays held until you resolve it.
+
+The setting is stored in the database: the ids are rows of `flowsafe_remote_step_held_workflows`, with `*` for `true`, and the trigger `flowsafe_remote_step_custody` on the shared invocation table reads them. The stored list is the union of what every journal was built with, and it applies to every journal, including one built without the option. A journal adds ids and never removes one. To cover fewer workflows, [turn host-held close off](#turn-host-held-close-off), then on again with the shorter list.
+
+Every deployment that shares the database must be able to settle its own invocations. Turn it on in this order:
 
 1. Deploy a version that supports it to every Worker that writes the database, and replace every running instance. Set neither option.
 2. Set both options in one deployment. Give `hostHeldClose` to every `RemoteStepJournal`, including the one the expiry sweep uses.
@@ -575,7 +585,7 @@ The callback runs outside the object’s operation lock, so it can settle the cl
 
 A notice with `stepDeadlineAt` is not about a close. That step’s suspension deadline is due while its invocation is in custody or held, and Flowsafe does not resume the step. Hold the invocation if it is not held, then resolve it. An ordinary resume of such a step answers `REMOTE_STEP_HELD`.
 
-A cancellation accepted at or after the run’s deadline ends the run as `timed_out` when the host holds closes. Without host-held close it ends as `cancelled`. A cancellation accepted earlier stays `cancelled`, even if the host settles it after the deadline.
+A cancellation accepted at or after the run’s deadline ends the run as `timed_out` when the host holds closes of its workflow. Without host-held close it ends as `cancelled`. A cancellation accepted earlier stays `cancelled`, even if the host settles it after the deadline.
 
 A parent that cancels a child does not wait for the child’s settlement. It records that child as `indeterminate`, retries as it does for other children, and ends.
 
@@ -618,7 +628,7 @@ Close runs through the run object’s routes. `RunnerRuntime.terminate()` and `t
 
 #### Settle invocations reported in `awaitingHost`
 
-Under `hostHeldClose`, the expiry sweep leaves invocations in custody alone and returns the ones only the host can settle in `awaitingHost`. An invocation appears there when its deadline has passed, or when its run has ended or its snapshot is gone. This covers runs that end as `failed` or `success`, which are never held open. Invocations that are held, or that belong to a pending close, are left out.
+Under `hostHeldClose`, the expiry sweep leaves invocations of covered workflows in custody alone and returns the ones only the host can settle in `awaitingHost`. An invocation appears there when its deadline has passed, or when its run has ended or its snapshot is gone. This covers runs that end as `failed` or `success`, which are never held open. Invocations that are held, or that belong to a pending close, are left out.
 
 For each entry, stop the executor or confirm that it stopped, then call `holdInvocation` and `resolveHold` with a settling outcome. If its hold was resolved with `finalize` earlier, call `resolveHold` alone. An entry is returned by later sweeps until it is settled.
 
@@ -627,16 +637,23 @@ Each sweep returns at most `limit` entries, starting at a random invocation, so 
 #### Turn host-held close off
 
 1. Stop dispatching remote steps. Settle every pending close and every invocation in custody, and wait until `remote-steps` and `remote-step-holds` have no rows in the drain inventory.
-2. Deploy every Worker that writes the database without `hostHeldClose` and without `notifyClosePending`. While the trigger exists, a journal that reads the schema behaves as if `hostHeldClose` were set.
+2. Deploy every Worker that writes the database without `hostHeldClose` and without `notifyClosePending`. While the trigger exists, a journal that reads the schema applies the stored list.
 3. Drop the trigger:
 
    ```sql
    DROP TRIGGER flowsafe_remote_step_custody;
    ```
 
-4. Replace every running instance, because a journal keeps the setting it read. Then dispatch remote steps again.
+4. Replace every running instance, because a journal keeps the setting it read.
+5. Drop the stored list, then dispatch remote steps again:
 
-A journal still built with `hostHeldClose` creates the trigger again on first use. If you drop the trigger while an invocation is in custody, the expiry sweep settles that invocation as `deadline-expired` without the host.
+   ```sql
+   DROP TABLE flowsafe_remote_step_held_workflows;
+   ```
+
+Keep that order. While the trigger exists, or an instance that read it is running, updates and sweeps fail without the table. If you leave the table in place, its ids apply again the next time you turn host-held close on.
+
+A journal still built with `hostHeldClose` creates both again on first use. If you drop the trigger while an invocation is in custody, the expiry sweep settles that invocation as `deadline-expired` without the host.
 
 #### Roll back with stored holds or pending closes
 

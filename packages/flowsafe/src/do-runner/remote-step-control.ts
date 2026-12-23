@@ -4,6 +4,10 @@ import { REMOTE_STEP_TABLE } from './notification-predicate.js';
 
 export const REMOTE_STEP_EPOCH_TABLE = 'flowsafe_remote_step_epochs';
 export const REMOTE_STEP_HOLD_TABLE = 'flowsafe_remote_step_holds';
+export const REMOTE_STEP_HELD_WORKFLOW_TABLE =
+  'flowsafe_remote_step_held_workflows';
+/** The stored scope of `hostHeldClose: true`. No workflow id can equal it. */
+export const EVERY_WORKFLOW = '*';
 export const REMOTE_STEP_HELD_TRIGGER = 'flowsafe_remote_step_held';
 export const REMOTE_STEP_CUSTODY_TRIGGER = 'flowsafe_remote_step_custody';
 export const MAX_REMOTE_STEP_DISPATCH_EPOCHS = 3;
@@ -38,6 +42,13 @@ export const REMOTE_STEP_HOLD_TABLE_SQL = `CREATE TABLE ${REMOTE_STEP_HOLD_TABLE
   CHECK ((outcome IS NULL) = (resolution_digest IS NULL) AND (outcome IS NULL) = (resolved_at IS NULL))
 )`;
 
+/**
+ * The workflows the custody trigger covers. They are rows, so the trigger's
+ * text is the same for every scope. Created only by a journal built with
+ * `hostHeldClose`.
+ */
+export const REMOTE_STEP_HELD_WORKFLOW_TABLE_SQL = `CREATE TABLE ${REMOTE_STEP_HELD_WORKFLOW_TABLE} (workflow_id TEXT NOT NULL PRIMARY KEY)`;
+
 /** Created by every journal. */
 export const REMOTE_STEP_HELD_TRIGGER_SQL = `CREATE TRIGGER ${REMOTE_STEP_HELD_TRIGGER} BEFORE UPDATE ON ${REMOTE_STEP_TABLE}
 WHEN NOT (OLD.status = 'dispatched' AND NEW.status = 'result-retained')
@@ -54,6 +65,8 @@ WHEN OLD.target_kind = 'workflow' AND OLD.status = 'dispatched' AND OLD.result_j
   AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
     WHERE h.invocation_id = OLD.invocation_id AND h.permit_generation = OLD.permit_generation
       AND h.outcome IN ('expire-no-effect', 'expire-settled-effect', 'cancel'))
+  AND EXISTS (SELECT 1 FROM ${REMOTE_STEP_HELD_WORKFLOW_TABLE} w
+    WHERE w.workflow_id IN ('${EVERY_WORKFLOW}', OLD.workflow_id))
 BEGIN SELECT RAISE(ABORT, 'remote step invocation awaits host settlement'); END`;
 
 /** HTTP status of each coded refusal. */
@@ -173,7 +186,10 @@ export type RemoteClosePendingNotifier = (
 
 /** What the run object needs from the journal. */
 export interface RemoteStepCloseReader {
+  /** Whether the host settles closes of any workflow. */
   readonly hostHeldClose: boolean;
+  /** Whether the host settles closes of this workflow. */
+  holdsClose(workflowId: string): Promise<boolean>;
   readCloseBlockers(
     workflowId: string,
     runId: string,
