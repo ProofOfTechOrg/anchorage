@@ -1475,6 +1475,7 @@ class PackedRemoteRunner extends doRunner.DurableObjectRunner {
   build() { return workflowApp.runtime; }
   runOwnership() { return workflowOwners; }
   async workflowRemoteSteps() { return workflowJournal; }
+  runLifecycle() { return { abandonApprovals: async () => undefined }; }
   workflowRemoteStepHost() { return { notifyClosePending: async () => undefined }; }
 }
 const packedRemoteRunner = (runId) => new PackedRemoteRunner({ ...durableKeyValueStorageFixture().state, id: { name: 'packed-remote:' + runId } }, { DB: workflowBinding, DEPLOYMENT_TENANT: 'packedremote', DEPLOYMENT_IDENTITY_SECRET: 'packed-workflow-deployment-secret-0001' });

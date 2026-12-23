@@ -14178,6 +14178,7 @@ describe('workflow remote held close', () => {
     const holds = new Map<string, RemoteStepHold>();
     const settlements: RemoteCloseSettlement[] = [];
     const settings = { hostHeldClose: true, holdsClose: true };
+    const holdsClose = vi.fn(async () => settings.holdsClose);
     const resumed: string[] = [];
     const entered = deferredSignal();
     const readCloseBlockers = vi.fn(async () => structuredClone(blockers));
@@ -14196,8 +14197,10 @@ describe('workflow remote held close', () => {
     }));
     const resolveReader = vi.fn(async (runtime: RunnerRuntime) => {
       const reader = {
-        hostHeldClose: settings.hostHeldClose,
-        holdsClose: async () => settings.holdsClose,
+        get hostHeldClose() {
+          return settings.hostHeldClose;
+        },
+        holdsClose,
         deploymentId: 'acme',
         tablePrefix: '',
         getWorkflow: async (id: string) => {
@@ -14349,6 +14352,7 @@ describe('workflow remote held close', () => {
       env,
       host,
       holds,
+      holdsClose,
       lifecycle,
       notifyClosePending,
       readCloseBlockers,
@@ -14858,6 +14862,59 @@ describe('workflow remote held close', () => {
     expect((await h.send(1_000, 'terminate')).status).toBe(503);
     expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
     expect(h.record()).toBeUndefined();
+  });
+
+  it.each([
+    ['ends a run that never used a remote step', 'plain', 200],
+    ['refuses a run that suspended on one', 'held', 503],
+  ] as const)('%s when the scope cannot be read', async (_label, workflowId, status) => {
+    const h = await heldFixture({ workflowId });
+    h.holdsClose.mockRejectedValue(new Error('scope unavailable'));
+
+    expect((await h.send(1_000, 'terminate')).status).toBe(status);
+  });
+
+  it.each([
+    ['holds a listed run', true, false, 202],
+    ['ends an unlisted run', false, false, 200],
+    ['refuses a listed run whose host hook throws', true, true, 503],
+  ])('%s when the first scope read turns held close on', async (_label, listed, hostThrows, status) => {
+    const h = await heldFixture();
+    h.custody();
+    h.settings.hostHeldClose = false;
+    h.holdsClose.mockImplementation(async () => {
+      h.settings.hostHeldClose = true;
+      return listed;
+    });
+    if (hostThrows)
+      h.host.mockImplementation(() => {
+        throw new Error('host unavailable');
+      });
+
+    expect((await h.send(1_000, 'terminate')).status).toBe(status);
+  });
+
+  it.each([
+    ['charges', 'outside', false, 1],
+    ['does not charge', 'inside', true, undefined],
+  ])('%s the refused resume of a due step in a run %s the scope whose cancellation is stored', async (_verb, _place, listed, attempts) => {
+    const h = await heldFixture();
+    h.readCloseBlockers.mockRejectedValueOnce(new Error('object stopped'));
+    expect((await h.send(TIMED_DEADLINE_MS - 1_000, 'terminate')).status).toBe(
+      500,
+    );
+    expect((await h.lifecycle())?.transitionIntent?.status).toBe('cancelled');
+    h.settings.hostHeldClose = false;
+    h.holdsClose.mockImplementation(async () => {
+      h.settings.hostHeldClose = true;
+      return listed;
+    });
+
+    await h.wake(TIMED_DEADLINE_MS);
+
+    expect(h.entry()).toBeDefined();
+    expect(h.entry()?.attempts).toBe(attempts);
+    expect(h.resumed).toEqual([]);
   });
 
   it('terminates a run of a workflow outside the scope although the host hook throws', async () => {

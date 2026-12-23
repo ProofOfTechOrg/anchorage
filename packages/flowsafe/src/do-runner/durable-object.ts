@@ -1404,9 +1404,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   /**
    * The custody read a close must pass, or undefined when the host does not
    * settle closes of this workflow. It refuses before anything is stored when
-   * the host asks for held close and its journal cannot serve it. A hook that
-   * throws refuses only a run whose stored state can hold a workflow remote
-   * step.
+   * the host asks for held close and its journal cannot serve it. A hook or a
+   * scope read that throws refuses only a run whose stored state can hold a
+   * workflow remote step.
    */
   async #remoteCloseGuard(
     runtime: RunnerRuntime,
@@ -1421,24 +1421,29 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     let reader: WorkflowRemoteReader | undefined;
     let readerError: unknown;
+    let holdsClose: boolean | undefined;
     try {
       reader = await this.#resolveWorkflowRemoteReader(runtime);
+      holdsClose = await reader?.holdsClose?.(workflowId);
     } catch (error) {
       readerError = error;
     }
-    const holdsClose =
-      reader?.hostHeldClose === true
-        ? await reader.holdsClose?.(workflowId)
-        : undefined;
-    if (holdsClose === false) return undefined;
-    if (hostError !== undefined && reader?.hostHeldClose !== true) {
+    // Read after `holdsClose`, which makes the journal read its schema.
+    const hostHeldClose = reader?.hostHeldClose === true;
+    if (hostHeldClose && holdsClose === false) return undefined;
+    if (hostError !== undefined && !hostHeldClose) {
       // The callback object cannot say whether the host settles closes, and
       // the journal does not.
       console.error('remote step host is unavailable', hostError);
       return undefined;
     }
     const readCloseBlockers = reader?.readCloseBlockers?.bind(reader);
-    if (hostError !== undefined || holdsClose !== true || !readCloseBlockers) {
+    if (
+      hostError !== undefined ||
+      !hostHeldClose ||
+      holdsClose !== true ||
+      !readCloseBlockers
+    ) {
       const cause = hostError ?? readerError;
       const unavailable = () =>
         new HeldCloseUnavailableError('held close is unavailable', { cause });
@@ -1566,12 +1571,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const storage = this.state?.storage;
     if (!storage || !this.#isOwnRun(workflowId, runId)) return stored;
     const waiting = await this.#remoteStepWait(runtime, workflowId, runId);
-    if (
-      waiting?.lifecycle?.transitionIntent &&
-      waiting.reader?.hostHeldClose === true &&
-      (await waiting.reader.holdsClose?.(workflowId)) !== false
-    )
-      return undefined;
+    if (waiting?.lifecycle?.transitionIntent) {
+      const holdsClose = await waiting.reader?.holdsClose?.(workflowId);
+      if (waiting.reader?.hostHeldClose === true && holdsClose !== false)
+        return undefined;
+    }
     const blockers = waiting
       ? await resumeBlockers(waiting.reader, workflowId, runId)
       : [];

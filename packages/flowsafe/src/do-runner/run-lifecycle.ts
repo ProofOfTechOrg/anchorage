@@ -204,7 +204,7 @@ export interface RunCloseHold {
 }
 
 export interface RunLifecycleState {
-  /** See {@link lifecycleVersion}. */
+  /** `2` marks a close-pending lifecycle, which a reader that does not know the hold must refuse. */
   version: 1 | 2;
   /** Monotonic compare-and-swap revision owned by the run's Durable Object. */
   revision: number;
@@ -368,7 +368,6 @@ export function nextLifecycleRevision(current: number): number {
   return current + 1;
 }
 
-/** Version 2 marks a close-pending lifecycle, which a reader that does not know the hold must refuse. */
 function lifecycleVersion(
   state: Pick<RunLifecycleState, 'transitionIntent'>,
 ): 1 | 2 {

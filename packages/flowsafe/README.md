@@ -278,15 +278,16 @@ If a result arrived during a hold and the run can still use it, `resolveHold` ac
 
 You can also use `holdInvocation` and `resolveHold` without `hostHeldClose` to freeze one invocation. To replace a dispatch whose executor you lost, set `maxDispatchEpochs`, fence the epoch with `fenceDispatchEpoch`, and issue a permit for the next one. The executor must deduplicate its effect by `invocationId`, because a result from the fenced dispatch still counts.
 
-To turn host-held close off, settle everything that waits for the host, deploy every Worker without both settings, and drop the trigger:
+To turn host-held close off, settle everything that waits for the host, deploy every Worker without both settings, replace every running instance, and drop the trigger:
 
-```sql
+```text
 DROP TRIGGER flowsafe_remote_step_custody;
 ```
 
-Replace every running instance, and only then drop the stored list of workflows:
+Replace every running instance again, and only then drop the stored list of workflows, with any trigger that was created again:
 
-```sql
+```text
+DROP TRIGGER IF EXISTS flowsafe_remote_step_custody;
 DROP TABLE flowsafe_remote_step_held_workflows;
 ```
 

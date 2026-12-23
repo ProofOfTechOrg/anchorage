@@ -637,17 +637,18 @@ Each sweep returns at most `limit` entries, starting at a random invocation, so 
 #### Turn host-held close off
 
 1. Stop dispatching remote steps. Settle every pending close and every invocation in custody, and wait until `remote-steps` and `remote-step-holds` have no rows in the drain inventory.
-2. Deploy every Worker that writes the database without `hostHeldClose` and without `notifyClosePending`. While the trigger exists, a journal that reads the schema applies the stored list.
+2. Deploy every Worker that writes the database without `hostHeldClose` and without `notifyClosePending`, and replace every running instance. An instance that still has the option can create the trigger again. While the trigger exists, a journal that reads the schema applies the stored list.
 3. Drop the trigger:
 
    ```sql
    DROP TRIGGER flowsafe_remote_step_custody;
    ```
 
-4. Replace every running instance, because a journal keeps the setting it read.
-5. Drop the stored list, then dispatch remote steps again:
+4. Replace every running instance again, because a journal keeps the setting it read.
+5. Drop the stored list, then dispatch remote steps again. The first statement removes a trigger that was created again after step 3, because a trigger without its list makes every remote-step call fail:
 
    ```sql
+   DROP TRIGGER IF EXISTS flowsafe_remote_step_custody;
    DROP TABLE flowsafe_remote_step_held_workflows;
    ```
 
