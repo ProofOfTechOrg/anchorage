@@ -173,6 +173,7 @@ function deadlineCandidateSql(column: string): string {
       SELECT 1 FROM json_each(${column}, '${DEADLINE_LIFECYCLE_PATH}.economicOperations') AS operation
       WHERE json_extract(operation.value, '$.settlementState') = 'disputed'
     )
+    AND json_type(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.closeHold') IS NULL
     AND (
       json_extract(${column}, '$.status') IN (${DEADLINE_LIVE_PLACEHOLDERS})
       OR (

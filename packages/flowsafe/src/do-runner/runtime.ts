@@ -87,6 +87,11 @@ import { mastraRegistryEntries } from './mastra-registry.js';
 import { isPathSafeId } from './path-safe-id.js';
 import type { HostPubSub } from './pubsub.js';
 import {
+  heldCloseInvocation,
+  type RemoteStepCloseBlocker,
+  type RunClosePending,
+} from './remote-step-control.js';
+import {
   RUN_NOT_SUSPENDED,
   SUSPENSION_CHANGED,
 } from './resume-refusal-codes.js';
@@ -112,6 +117,8 @@ import {
   RUN_FAILURE_MARKERS,
   RUN_LIFECYCLE_CONTEXT_KEY,
   RUN_SETTLING_MARKERS,
+  type RunCloseHold,
+  RunCloseRefusedError,
   type RunEconomicOperation,
   RunLifecycleBlockedError,
   type RunLifecyclePrincipal,
@@ -122,6 +129,7 @@ import {
   type RunTerminalCleanup,
   type RunTerminalErrorEnvelope,
   type RunTerminalStatus,
+  runClosePending,
   runTerminalError,
   terminalCleanupFor,
   terminalLegAbortReason,
@@ -476,6 +484,14 @@ export interface RunSummary {
   error?: string;
   /** Structured terminal reason for Flowsafe-owned lifecycle transitions. */
   errorEnvelope?: RunTerminalErrorEnvelope;
+  /**
+   * The accepted close and the invocations its host must settle. While it is
+   * present, `status` is `suspended`, or `waiting` when a running leg was
+   * aborted.
+   */
+  closePending?: RunClosePending;
+  /** Digest of the host settlement that ended a held close. */
+  closeSettlementDigest?: string;
   /** Epoch milliseconds. Persisted inside the authoritative request context. */
   deadlineAt?: number;
   /** Suspended step paths, e.g. [['approval']]. Present when status is 'suspended'. */
@@ -833,9 +849,13 @@ function summarizeState(
   }
   if (lifecycle?.terminal) {
     summary.errorEnvelope = lifecycle.terminal.error;
+    if (lifecycle.terminal.settlement)
+      summary.closeSettlementDigest = lifecycle.terminal.settlement.digest;
     return summaryWithRequester(summary, provenance);
   }
   summaryWithRequester(summary, provenance);
+  const closePending = runClosePending(lifecycle);
+  if (closePending) summary.closePending = closePending;
   const pause = lifecycle?.pause;
   if (
     pause &&
@@ -1210,7 +1230,14 @@ export interface RunLifecycleTransitionResult {
   transitioned: boolean;
   casMatched: boolean;
   cleanup: RunTerminalCleanup;
+  /** Present when the run waits for its host's close settlement. */
+  closePending?: RunClosePending;
 }
+
+/** Reads the invocations that stop a run closing. */
+export type RunCloseGuard = () => Promise<readonly RemoteStepCloseBlocker[]>;
+
+type RunCloseSettlement = { digest: string; settledAt: number };
 
 /** How often an executing leg marks its run row live. */
 const RUN_LEG_TOUCH_MS = 30_000;
@@ -1578,7 +1605,11 @@ function effectiveLifecycle(
 ): RunLifecycleState | undefined {
   if (!persisted) return active;
   if (!active) return persisted;
-  if (persisted.transitionIntent?.childCascadeStarted) return persisted;
+  if (
+    persisted.transitionIntent?.childCascadeStarted ||
+    persisted.transitionIntent?.closeHold
+  )
+    return persisted;
   // As lifecycleMergeSql decides: a stored intent never joins a lifecycle it
   // was not checked against.
   if (persisted.transitionIntent && hasDisputedSettlement(active))
@@ -1600,6 +1631,22 @@ function effectiveLifecycle(
     ...((persisted.terminal ?? active.terminal)
       ? { terminal: persisted.terminal ?? active.terminal }
       : {}),
+  };
+}
+
+/**
+ * The compare-and-set fields of the expiry a cancel becomes when it is decided
+ * at or after the run deadline, or undefined when it stays a cancel.
+ */
+function expiryAtDeadline(
+  lifecycle: RunLifecycleState | undefined,
+  decidedAt: number,
+): RunLifecycleCas | undefined {
+  if (lifecycle?.deadlineAt === undefined || decidedAt < lifecycle.deadlineAt)
+    return undefined;
+  return {
+    expectedRevision: lifecycle.revision,
+    expectedDeadlineAt: lifecycle.deadlineAt,
   };
 }
 
@@ -1708,6 +1755,8 @@ type TerminalTransitionOptions = {
     status: RunTerminalStatus,
     commitIntent: () => Promise<void>,
   ) => Promise<void>;
+  closeGuard?: RunCloseGuard;
+  closeSettlement?: RunCloseSettlement;
 };
 
 type TransitionRead = {
@@ -3104,6 +3153,9 @@ export class RunnerRuntime {
    * Interrupt the in-isolate Mastra execution before waiting on the run lock.
    * A deadline CAS is checked from persisted state first, so a stale sweep can
    * never cancel a live run whose deadline was extended.
+   *
+   * With `expiryWinsAtDeadline`, a cancel decided at or after the run deadline
+   * is stored as an expiry.
    */
   async cancelActiveExecution(
     workflowId: string,
@@ -3112,6 +3164,7 @@ export class RunnerRuntime {
     replayPrincipals: readonly RunLifecyclePrincipal[],
     cas?: RunLifecycleCas,
     now = Date.now(),
+    expiryWinsAtDeadline = false,
   ): Promise<boolean> {
     this.#getWorkflow(workflowId);
     const prepared = await this.#withLifecycleLock(workflowId, runId, () =>
@@ -3215,15 +3268,24 @@ export class RunnerRuntime {
           return undefined;
         }
         const principals = canonicalReplayPrincipals(replayPrincipals);
+        const decidedAt = expiryWinsAtDeadline ? Date.now() : now;
+        const expiry =
+          expiryWinsAtDeadline &&
+          cas === undefined &&
+          intendedStatus === 'cancelled'
+            ? expiryAtDeadline(lifecycle, decidedAt)
+            : undefined;
+        const status = expiry ? 'timed_out' : intendedStatus;
+        const expected = cas ?? expiry;
         const intent = advanceLifecycle(lifecycle, {
           transitionIntent: {
-            status: intendedStatus,
-            requestedAt: now,
+            status,
+            requestedAt: decidedAt,
             replayPrincipals: principals,
-            ...(cas
+            ...(expected
               ? {
-                  expectedRevision: cas.expectedRevision,
-                  expectedDeadlineAt: cas.expectedDeadlineAt,
+                  expectedRevision: expected.expectedRevision,
+                  expectedDeadlineAt: expected.expectedDeadlineAt,
                 }
               : {}),
           },
@@ -3241,7 +3303,7 @@ export class RunnerRuntime {
           active.lifecycle = intent;
           active.requestContext?.set(RUN_LIFECYCLE_CONTEXT_KEY, intent);
         }
-        return cancelTarget();
+        return cancelTarget(status);
       }),
     );
     if (!prepared) return false;
@@ -3273,11 +3335,13 @@ export class RunnerRuntime {
       status: RunTerminalStatus,
       commitIntent: () => Promise<void>,
     ) => Promise<void>,
+    closeGuard?: RunCloseGuard,
   ): Promise<RunLifecycleTransitionResult> {
     return this.#transitionTerminal(workflowId, runId, 'cancelled', now, {
       replayPrincipals: [principal, owner],
       replayingPrincipal: principal,
       beforeCommit,
+      closeGuard,
     });
   }
 
@@ -3316,12 +3380,14 @@ export class RunnerRuntime {
       status: RunTerminalStatus,
       commitIntent: () => Promise<void>,
     ) => Promise<void>,
+    closeGuard?: RunCloseGuard,
   ): Promise<RunLifecycleTransitionResult> {
     return this.#transitionTerminal(workflowId, runId, 'timed_out', now, {
       cas,
       replayPrincipals: [principal, owner],
       replayingPrincipal: principal,
       beforeCommit,
+      closeGuard,
     });
   }
 
@@ -3335,13 +3401,42 @@ export class RunnerRuntime {
       status: RunTerminalStatus,
       commitIntent: () => Promise<void>,
     ) => Promise<void>,
-    { recordedIntentOnly = false }: { recordedIntentOnly?: boolean } = {},
+    {
+      recordedIntentOnly = false,
+      closeGuard,
+      closeSettlement,
+    }: Pick<
+      TerminalTransitionOptions,
+      'recordedIntentOnly' | 'closeGuard' | 'closeSettlement'
+    > = {},
   ): Promise<RunLifecycleTransitionResult> {
     return this.#transitionTerminal(workflowId, runId, status, Date.now(), {
       beforeCommit,
       fallbackReplayPrincipal: owner,
       recordedIntentOnly,
+      closeGuard,
+      closeSettlement,
     });
+  }
+
+  /** @internal End a close-pending run under the settlement its host recorded. */
+  settleHeldClose(
+    workflowId: string,
+    runId: string,
+    closeSettlement: RunCloseSettlement,
+    beforeCommit: (
+      status: RunTerminalStatus,
+      commitIntent: () => Promise<void>,
+    ) => Promise<void>,
+  ): Promise<RunLifecycleTransitionResult> {
+    // The stored intent's status replaces this one.
+    return this.#transitionTerminal(
+      workflowId,
+      runId,
+      'cancelled',
+      Date.now(),
+      { beforeCommit, closeSettlement },
+    );
   }
 
   async #transitionTerminal(
@@ -3387,6 +3482,8 @@ export class RunnerRuntime {
       fallbackReplayPrincipal,
       recordedIntentOnly,
       beforeCommit,
+      closeGuard,
+      closeSettlement,
     }: TerminalTransitionOptions,
     source: CapturedWorkflowStorage,
     read: TransitionRead,
@@ -3431,7 +3528,35 @@ export class RunnerRuntime {
         state.status as RunStatus,
       );
     }
+    if (closeSettlement && !transitionIntent?.closeHold)
+      throw new RunCloseRefusedError('RUN_CLOSE_NOT_PENDING');
+    let expected = cas;
     if (transitionIntent && cas === undefined) status = transitionIntent.status;
+    else if (
+      closeGuard &&
+      !transitionIntent &&
+      cas === undefined &&
+      status === 'cancelled' &&
+      TERMINABLE_RUN_STATUSES.has(state.status as RunStatus)
+    ) {
+      now = Date.now();
+      expected = expiryAtDeadline(lifecycle, now);
+      if (expected) status = 'timed_out';
+    }
+    const expectedFields = expected
+      ? {
+          expectedRevision: expected.expectedRevision,
+          expectedDeadlineAt: expected.expectedDeadlineAt,
+        }
+      : {};
+    const uncommittedCleanup = (): RunTerminalCleanup => ({
+      revision: lifecycle?.revision ?? 0,
+      status,
+      cleanupCompleted: false,
+      ...(lifecycle?.scheduleDispatch
+        ? { scheduleDispatch: lifecycle.scheduleDispatch }
+        : {}),
+    });
     const intentMatchesTransition =
       transitionIntent?.status === status &&
       (cas === undefined ||
@@ -3447,6 +3572,7 @@ export class RunnerRuntime {
         lifecycle.deadlineAt === undefined ||
         lifecycle.deadlineAt > now)
     ) {
+      const closePending = runClosePending(lifecycle);
       return {
         summary: await this.#summaryAfterPersist(
           workflowId,
@@ -3456,14 +3582,8 @@ export class RunnerRuntime {
         ),
         transitioned: false,
         casMatched: false,
-        cleanup: {
-          revision: lifecycle?.revision ?? 0,
-          status,
-          cleanupCompleted: false,
-          ...(lifecycle?.scheduleDispatch
-            ? { scheduleDispatch: lifecycle.scheduleDispatch }
-            : {}),
-        },
+        cleanup: uncommittedCleanup(),
+        ...(closePending ? { closePending } : {}),
       };
     }
     if (hasDisputedSettlement(lifecycle)) {
@@ -3508,47 +3628,98 @@ export class RunnerRuntime {
         fallbackPrincipal,
       ],
     );
+    const writeIntent = async (
+      fields: { closeHold?: RunCloseHold; childCascadeStarted?: true },
+      stored: WorkflowRunState = state,
+    ): Promise<void> => {
+      if (!row) throw new RunStateUnreadableError(workflowId, runId);
+      const existing = lifecycle?.transitionIntent;
+      const intent = advanceLifecycle(lifecycle, {
+        transitionIntent: {
+          ...existing,
+          status,
+          requestedAt: existing?.requestedAt ?? now,
+          replayPrincipals: principals,
+          ...expectedFields,
+          ...fields,
+        },
+      });
+      state = await this.#persistLifecycle(
+        workflowId,
+        runId,
+        stored,
+        intent,
+        now,
+        source,
+        row,
+      );
+      row = {
+        ...row,
+        snapshot: JSON.stringify(state),
+        updatedAt: new Date(now).toISOString(),
+      };
+      lifecycle = intent;
+    };
+    if (closeGuard || transitionIntent?.closeHold) {
+      if (!row) throw new RunStateUnreadableError(workflowId, runId);
+      // Permit consumption checks the stored intent, so custody read after
+      // this write cannot grow.
+      if (!lifecycle?.transitionIntent) await writeIntent({});
+      if (closeGuard && !lifecycle?.transitionIntent?.closeHold) {
+        const blockers = await closeGuard();
+        if (blockers.length > 0) {
+          now = Date.now();
+          await writeIntent(
+            {
+              closeHold: {
+                heldAt: now,
+                invocations: blockers.map((blocker) =>
+                  heldCloseInvocation(blocker, lifecycle),
+                ),
+              },
+            },
+            // An aborted leg stores a status that reads as finished, and the
+            // run has not ended until its host settles.
+            isTerminalRunStatus(state.status)
+              ? { ...state, status: 'waiting' }
+              : state,
+          );
+        }
+      }
+      const closePending = runClosePending(lifecycle);
+      if (closePending && !closeSettlement) {
+        this.#terminalAbortIntents.delete(this.#runKey(workflowId, runId));
+        return {
+          summary: await this.#summaryAfterPersist(
+            workflowId,
+            runId,
+            source,
+            runProvenance(state),
+          ),
+          transitioned: false,
+          casMatched: true,
+          cleanup: uncommittedCleanup(),
+          closePending,
+        };
+      }
+    }
     if (beforeCommit) {
       await beforeCommit(status, async () => {
         if (!row) throw new RunStateUnreadableError(workflowId, runId);
         if (lifecycle?.transitionIntent?.childCascadeStarted) return;
         // The exact-row write decides whether the intent may fence the leg.
         // No child receives cancellation until that write succeeds.
-        const existing = intentMatchesTransition ? transitionIntent : undefined;
-        const intent = advanceLifecycle(lifecycle, {
-          transitionIntent: {
-            ...existing,
-            status,
-            requestedAt: existing?.requestedAt ?? now,
-            replayPrincipals: principals,
-            ...(cas
-              ? {
-                  expectedRevision: cas.expectedRevision,
-                  expectedDeadlineAt: cas.expectedDeadlineAt,
-                }
-              : {}),
-            childCascadeStarted: true,
-          },
-        });
-        state = await this.#persistLifecycle(
-          workflowId,
-          runId,
-          state,
-          intent,
-          now,
-          source,
-          row,
-        );
-        row = {
-          ...row,
-          snapshot: JSON.stringify(state),
-          updatedAt: new Date(now).toISOString(),
-        };
-        lifecycle = intent;
+        await writeIntent({ childCascadeStarted: true });
       });
       now = Date.now();
     }
-    const next = projectTerminalLifecycle(lifecycle, status, now, principals);
+    const next = projectTerminalLifecycle(
+      lifecycle,
+      status,
+      now,
+      principals,
+      closeSettlement,
+    );
     await this.#persistLifecycle(
       workflowId,
       runId,
@@ -4493,6 +4664,7 @@ export class RunnerRuntime {
       status: RunTerminalStatus,
       commitIntent: () => Promise<void>,
     ) => Promise<void>,
+    closeGuard?: RunCloseGuard,
   ): Promise<InterruptedRunSettlement> {
     this.#getWorkflow(workflowId);
     // Checked before queueing: a live leg holds the run lock for its whole
@@ -4550,7 +4722,7 @@ export class RunnerRuntime {
                 runId,
                 currentRecorded.status,
                 now,
-                { beforeCommit },
+                { beforeCommit, closeGuard },
                 source,
                 { state: current, row: silent },
               ),

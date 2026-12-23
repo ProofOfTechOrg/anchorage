@@ -98,13 +98,24 @@ import {
   type RemoteStepCloseNotifier,
   type WorkflowRemoteStepHost,
 } from './remote-step-close-notice.js';
+import type {
+  RemoteClosePendingNotifier,
+  RemoteCloseSettlement,
+  RemoteStepCloseBlocker,
+  RemoteStepCloseReader,
+  RemoteStepHold,
+} from './remote-step-control.js';
 import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
   WORKFLOW_REMOTE_STEP_MARKER,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
+  type WorkflowRemoteStepContinuationReader,
 } from './remote-step-journal.js';
-import { lifecycleFromRequestContext } from './run-lifecycle.js';
+import {
+  lifecycleFromRequestContext,
+  RunCloseRefusedError,
+} from './run-lifecycle.js';
 import { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 import { encodeRunRequester, RUN_REQUESTER_HEADER } from './run-requester.js';
 import {
@@ -1516,7 +1527,8 @@ function post(
     path.endsWith('/terminate') ||
     path.endsWith('/terminate-replay') ||
     path.endsWith('/deadline') ||
-    path.endsWith('/remote-step-resume')
+    path.endsWith('/remote-step-resume') ||
+    path.endsWith('/remote-step-close')
   ) {
     headers[EXECUTION_PRINCIPAL_HEADER] = encodeExecutionPrincipal(principal);
   }
@@ -13969,5 +13981,429 @@ describe('DurableObjectRunner approvals the run object files', () => {
       status: 'approved',
       decidedBy: 'reviewer-1',
     });
+  });
+});
+
+describe('workflow remote held close', () => {
+  const runId = 'held-run';
+  const invocationId = 'invocation-1';
+  const DIGEST = 'a'.repeat(64);
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Workflow `held` waits on a remote step; `plain` waits on an ordinary one. */
+  async function heldFixture({
+    workflowId = 'held',
+    deadlineMs,
+  }: {
+    workflowId?: 'held' | 'plain';
+    deadlineMs?: number;
+  } = {}) {
+    const env = makeProductionEnv();
+    const kv = durableKeyValueStorageFixture();
+    const startedAt = Date.now();
+    const path = `/runs/${workflowId}/${runId}`;
+    const blockers: RemoteStepCloseBlocker[] = [];
+    const holds = new Map<string, RemoteStepHold>();
+    const settlements: RemoteCloseSettlement[] = [];
+    const settings = { hostHeldClose: true };
+    const notifyClosePending = vi.fn<RemoteClosePendingNotifier>(
+      async () => undefined,
+    );
+    const host = vi.fn((): WorkflowRemoteStepHost | undefined => ({
+      notifyClosePending,
+    }));
+    const resolveReader = vi.fn(async (runtime: RunnerRuntime) => {
+      const reader = {
+        hostHeldClose: settings.hostHeldClose,
+        deploymentId: 'acme',
+        tablePrefix: '',
+        getWorkflow: async (id: string) => {
+          const state = await runtime.authoritativeStartState(
+            workflowId,
+            runId,
+          );
+          return {
+            targetKind: 'workflow',
+            invocationId: id,
+            deploymentId: 'acme',
+            tablePrefix: '',
+            workflowId,
+            runId,
+            startToken: state?.execution.startToken,
+            principal: OWNER_PRINCIPAL,
+            status: 'dispatched',
+          };
+        },
+        readCloseBlockers: async () => structuredClone(blockers),
+        readHold: async (id: string) => holds.get(id),
+        recordCloseSettlement: async (settlement: RemoteCloseSettlement) => {
+          if (settlements.some(({ digest }) => digest !== settlement.digest))
+            throw new RunCloseRefusedError('RUN_CLOSE_SETTLEMENT_CONFLICT');
+          settlements.push(settlement);
+        },
+        readCloseSettlement: async (id: string) => {
+          for (const { digest, invocations } of settlements) {
+            const named = invocations.find((held) => held.invocationId === id);
+            if (named) return { digest, outcome: named.outcome };
+          }
+          return undefined;
+        },
+      };
+      return reader as unknown as WorkflowRemoteStepContinuationReader &
+        RemoteStepCloseReader;
+    });
+    class HeldRunner extends TestRunner {
+      protected build() {
+        const app = init(
+          { storage: env.storage },
+          {
+            executionFence: env.fence ?? newTestExecutionFence(env.storage),
+            startIdempotency: newTestStartIdempotency(env.storage),
+          },
+        );
+        const schema = z.looseObject({});
+        for (const id of ['held', 'plain'])
+          app
+            .createWorkflow({ id, inputSchema: schema, outputSchema: schema })
+            .then(
+              app.createStep({
+                id: 'execute',
+                inputSchema: schema,
+                outputSchema: schema,
+                execute: async ({ resumeData, suspend }) =>
+                  resumeData
+                    ? { done: true }
+                    : suspend({
+                        type: 'suspension',
+                        ...(id === 'held'
+                          ? {
+                              remoteStep: {
+                                marker: WORKFLOW_REMOTE_STEP_MARKER,
+                                request: {},
+                              },
+                            }
+                          : {}),
+                        [SUSPENSION_DEADLINE_PAYLOAD_KEY]: TIMED_DEADLINE_MS,
+                      }),
+              }),
+            )
+            .commit();
+        return app.runtime;
+      }
+
+      protected workflowRemoteSteps(_env: TestEnv, runtime: RunnerRuntime) {
+        return resolveReader(runtime);
+      }
+
+      protected workflowRemoteStepHost() {
+        return host();
+      }
+    }
+    const open = () =>
+      new HeldRunner(
+        {
+          id: { name: `${workflowId}:${runId}` },
+          storage: kv.storage,
+        } as unknown as DurableObjectState,
+        env,
+      );
+    const at = async <T>(offset: number, work: () => Promise<T>) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(startedAt + offset);
+      try {
+        return await work();
+      } finally {
+        now.mockRestore();
+      }
+    };
+    const send = async (
+      offset: number,
+      action: string,
+      body: unknown = {},
+      principal?: ExecutionPrincipal,
+    ) => {
+      const response = await at(offset, () =>
+        open().fetch(post(`${path}/${action}`, body, principal)),
+      );
+      return { status: response.status, body: await response.json() };
+    };
+    const started = await at(0, () =>
+      open().fetch(
+        post('/runs', { workflowId, runId, inputData: {}, deadlineMs }),
+      ),
+    );
+    expect(started.status).toBe(200);
+    const lifecycle = async () => {
+      const snapshot = await storedSnapshot(env.storage, workflowId, runId);
+      return lifecycleFromRequestContext(
+        snapshot?.requestContext as Record<string, unknown>,
+      );
+    };
+    return {
+      host,
+      holds,
+      lifecycle,
+      notifyClosePending,
+      resolveReader,
+      send,
+      settings,
+      settlements,
+      startedAt,
+      custody: (deadlineOffset = 3_600_000) =>
+        blockers.push({
+          invocationId,
+          permitGeneration: 1,
+          dispatchEpoch: 1,
+          deadlineAt: startedAt + deadlineOffset,
+          stepPath: ['execute'],
+          externallyHeld: false,
+        }),
+      release: () => blockers.splice(0),
+      settle: (
+        offset: number,
+        outcome: string,
+        { digest = DIGEST, permitGeneration = 1 } = {},
+      ) =>
+        send(offset, 'remote-step-close', {
+          invocationId,
+          digest,
+          invocations: [{ invocationId, permitGeneration, outcome }],
+        }),
+      record: () =>
+        kv.values.get('flowsafe:run-close:v1') as
+          | { blockedSteps?: unknown }
+          | undefined,
+      entry: () => storedEntry(kv.values, 'execute'),
+      alarmOffset: async () =>
+        ((await kv.storage.getAlarm?.()) ?? Number.NaN) - startedAt,
+      wake: (offset: number) => at(offset, () => open().alarm()),
+      sweep: async (offset: number) => {
+        const stored = await lifecycle();
+        return send(
+          offset,
+          'deadline',
+          {
+            expectedRevision: stored?.revision,
+            expectedDeadlineAt: stored?.deadlineAt,
+          },
+          {
+            kind: 'system',
+            id: 'maintenance',
+            purpose: 'run-deadline-maintenance',
+          },
+        );
+      },
+    };
+  }
+
+  it.each([
+    [9_999, 'cancelled'],
+    [10_000, 'timed_out'],
+    [10_001, 'timed_out'],
+  ])('ends a cancel decided %i ms into a 10 s run as %s', async (offset, status) => {
+    const h = await heldFixture({ deadlineMs: 10_000 });
+
+    expect(await h.send(offset, 'terminate')).toMatchObject({
+      status: 200,
+      body: { status },
+    });
+  });
+
+  it.each([
+    ['terminate', 'cancelled', false],
+    ['deadline', 'timed_out', true],
+  ] as const)('holds a %s while an invocation is in custody', async (action, status, expired) => {
+    const h = await heldFixture({ deadlineMs: 10_000 });
+    h.custody();
+    const offset = action === 'terminate' ? 1_000 : 10_000;
+
+    const answer =
+      action === 'terminate'
+        ? await h.send(offset, 'terminate')
+        : await h.sweep(offset);
+
+    expect(answer).toMatchObject({
+      status: 202,
+      body: {
+        status: 'suspended',
+        closePending: {
+          status,
+          requestedAt: h.startedAt + offset,
+          invocations: [{ invocationId, expired }],
+        },
+      },
+    });
+    expect(h.record()?.blockedSteps).toBe('*');
+    expect(await h.alarmOffset()).toBe(offset + 1_000);
+    expect(h.notifyClosePending).not.toHaveBeenCalled();
+  });
+
+  it('ends once with the recorded digest and replays after ownership release', async () => {
+    const h = await heldFixture();
+    expect(await h.settle(500, 'cancel')).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'RUN_CLOSE_NOT_PENDING' } },
+    });
+    h.custody();
+    await h.send(1_000, 'terminate');
+    expect(
+      await h.settle(2_000, 'cancel', { permitGeneration: 2 }),
+    ).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'RUN_CLOSE_SETTLEMENT_MISMATCH' } },
+    });
+
+    expect(await h.settle(3_000, 'cancel')).toEqual({
+      status: 200,
+      body: {
+        kind: 'committed',
+        status: 'cancelled',
+        settlementDigest: DIGEST,
+      },
+    });
+
+    expect((await h.lifecycle())?.terminal?.settlement?.digest).toBe(DIGEST);
+    expect(h.record()).toBeUndefined();
+    expect(await h.settle(4_000, 'cancel')).toMatchObject({
+      status: 200,
+      body: { kind: 'replay' },
+    });
+    expect(
+      await h.settle(4_000, 'cancel', { digest: 'b'.repeat(64) }),
+    ).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'RUN_CLOSE_SETTLEMENT_CONFLICT' } },
+    });
+  });
+
+  it('refuses a cancel outcome for an invocation that expired before the cancel', async () => {
+    const h = await heldFixture();
+    h.custody(500);
+    await h.send(1_000, 'terminate');
+
+    expect((await h.settle(2_000, 'cancel')).status).toBe(409);
+    expect((await h.settle(3_000, 'expire-no-effect')).status).toBe(200);
+  });
+
+  it('refuses settlement until an external hold is resolved', async () => {
+    const h = await heldFixture();
+    h.custody();
+    const hold = {
+      invocationId,
+      permitGeneration: 1,
+      holdDigest: 'c'.repeat(64),
+      heldAt: h.startedAt,
+    };
+    h.holds.set(invocationId, hold);
+    await h.send(1_000, 'terminate');
+    expect(await h.settle(2_000, 'cancel')).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'REMOTE_STEP_HELD' } },
+    });
+
+    h.holds.set(invocationId, {
+      ...hold,
+      resolution: {
+        outcome: 'finalize',
+        digest: 'd'.repeat(64),
+        resolvedAt: h.startedAt + 2_500,
+      },
+    });
+    expect((await h.settle(3_000, 'cancel')).status).toBe(200);
+  });
+
+  it('commits from the alarm a settlement that was recorded before a stop', async () => {
+    const h = await heldFixture();
+    h.custody();
+    await h.send(1_000, 'terminate');
+    h.settlements.push({
+      digest: DIGEST,
+      invocations: [{ invocationId, permitGeneration: 1, outcome: 'cancel' }],
+    });
+
+    await h.wake(2_000);
+
+    expect((await h.lifecycle())?.terminal).toMatchObject({
+      status: 'cancelled',
+      settlement: { digest: DIGEST },
+      cleanupCompletedAt: expect.any(Number),
+    });
+    expect(h.notifyClosePending).not.toHaveBeenCalled();
+  });
+
+  it('lets the pending notice settle the close before it resolves', async () => {
+    const h = await heldFixture();
+    h.custody();
+    await h.send(1_000, 'terminate');
+    h.notifyClosePending.mockImplementationOnce(async () => {
+      expect((await h.settle(2_000, 'cancel')).status).toBe(200);
+    });
+
+    await h.wake(2_000);
+
+    expect(h.notifyClosePending).toHaveBeenCalledTimes(1);
+    expect((await h.lifecycle())?.terminal?.status).toBe('cancelled');
+  });
+
+  it('leaves a due step in custody uncharged until its invocation is released', async () => {
+    const h = await heldFixture();
+    h.custody();
+    const before = h.entry();
+
+    await h.wake(TIMED_DEADLINE_MS);
+
+    expect(h.entry()).toEqual(before);
+    expect(h.record()?.blockedSteps).toEqual(['execute']);
+    expect(await h.alarmOffset()).toBe(TIMED_DEADLINE_MS + 60_000);
+    expect(h.notifyClosePending.mock.calls[0]?.[0]).toMatchObject({
+      stepDeadlineAt: before?.deadlineAt,
+    });
+
+    h.release();
+    await h.wake(TIMED_DEADLINE_MS + 60_000);
+    expect(h.entry()).toBeUndefined();
+  });
+
+  it('refuses held close before storing anything when the journal cannot serve it', async () => {
+    const h = await heldFixture();
+    h.settings.hostHeldClose = false;
+
+    expect((await h.send(1_000, 'terminate')).status).toBe(503);
+    expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
+    expect(h.record()).toBeUndefined();
+  });
+
+  it.each([
+    ['no host callbacks', undefined],
+    ['only notifyClosed', { notifyClosed: async () => undefined }],
+  ])('terminates with %s although the reader throws', async (_label, callbacks) => {
+    const h = await heldFixture();
+    h.host.mockReturnValue(callbacks);
+    h.resolveReader.mockRejectedValue(new Error('journal unavailable'));
+
+    expect(await h.send(1_000, 'terminate')).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+  });
+
+  it('needs the reader to resume a remote step and never for another step', async () => {
+    const plain = await heldFixture({ workflowId: 'plain' });
+    const held = await heldFixture();
+    for (const h of [plain, held]) {
+      h.host.mockReturnValue(undefined);
+      h.resolveReader.mockRejectedValue(new Error('journal unavailable'));
+    }
+    const body = { step: 'execute', resumeData: { go: true } };
+
+    expect((await plain.send(1_000, 'resume', body)).status).toBe(200);
+    expect(plain.resolveReader).not.toHaveBeenCalled();
+    expect((await held.send(1_000, 'resume', body)).status).toBe(500);
   });
 });

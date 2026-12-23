@@ -4059,6 +4059,39 @@ describe('settled-row guard on unscoped persistence', () => {
     expect(storedLifecycle(h)).toEqual(RECORDED);
   });
 
+  it('refuses a leg write over a close-pending row', async () => {
+    const h = await fixture();
+    await persist(
+      h.domain,
+      snapshot('waiting', {
+        version: 2,
+        revision: 3,
+        transitionIntent: {
+          ...INTENT,
+          closeHold: {
+            heldAt: 50,
+            invocations: [
+              {
+                invocationId: 'invocation-1',
+                permitGeneration: 1,
+                dispatchEpoch: 1,
+                deadlineAt: 90,
+                expired: false,
+              },
+            ],
+          },
+        },
+      }),
+    );
+    const before = h.rows();
+
+    await Promise.allSettled([
+      persist(h.domain, snapshot('success', { version: 1, revision: 4 })),
+    ]);
+
+    expect(h.rows()).toEqual(before);
+  });
+
   it('carries a recorded intent into a write of the same revision that has none', async () => {
     // #given an unsettled row whose lifecycle records an intent at revision 3
     const h = await fixture();

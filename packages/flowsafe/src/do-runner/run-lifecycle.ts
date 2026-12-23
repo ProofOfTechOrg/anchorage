@@ -7,6 +7,12 @@ import {
 } from '../approval-api/principal-identity.js';
 import { DoStatusError } from './do-status-error.js';
 import { isPathSafeId } from './path-safe-id.js';
+import {
+  type HeldCloseInvocation,
+  MAX_REMOTE_STEP_DISPATCH_EPOCHS,
+  REMOTE_STEP_CONTROL_REFUSALS,
+  type RunClosePending,
+} from './remote-step-control.js';
 
 /** Runtime-owned request-context key for durable run lifecycle metadata. */
 export const RUN_LIFECYCLE_CONTEXT_KEY = 'flowsafe.runLifecycle';
@@ -191,8 +197,15 @@ export interface RunLifecyclePrincipal {
   id: string;
 }
 
+/** What a close waits for: the invocations its host must settle. */
+export interface RunCloseHold {
+  heldAt: number;
+  invocations: HeldCloseInvocation[];
+}
+
 export interface RunLifecycleState {
-  version: 1;
+  /** See {@link lifecycleVersion}. */
+  version: 1 | 2;
   /** Monotonic compare-and-swap revision owned by the run's Durable Object. */
   revision: number;
   /** Epoch milliseconds. */
@@ -237,6 +250,8 @@ export interface RunLifecycleState {
     expectedRevision?: number;
     expectedDeadlineAt?: number;
     childCascadeStarted?: true;
+    /** Present only while the run is close-pending. */
+    closeHold?: RunCloseHold;
   };
   terminal?: {
     status: RunTerminalStatus;
@@ -246,6 +261,8 @@ export interface RunLifecycleState {
     replayPrincipals: RunLifecyclePrincipal[];
     /** Set only after approval/dispatch/ownership cleanup has completed. */
     cleanupCompletedAt?: number;
+    /** The host settlement that ended a held close. */
+    settlement?: { digest: string; settledAt: number };
   };
 }
 
@@ -351,16 +368,60 @@ export function nextLifecycleRevision(current: number): number {
   return current + 1;
 }
 
+/** Version 2 marks a close-pending lifecycle, which a reader that does not know the hold must refuse. */
+function lifecycleVersion(
+  state: Pick<RunLifecycleState, 'transitionIntent'>,
+): 1 | 2 {
+  return state.transitionIntent?.closeHold ? 2 : 1;
+}
+
 /** The next revision of a lifecycle, or of a new one, with `patch` applied. */
 export function advanceLifecycle(
   lifecycle: RunLifecycleState | undefined,
   patch: Omit<Partial<RunLifecycleState>, 'version' | 'revision'>,
 ): RunLifecycleState {
+  const next = { ...lifecycle, ...patch };
   return {
-    ...lifecycle,
-    ...patch,
-    version: 1,
+    ...next,
+    version: lifecycleVersion(next),
     revision: nextLifecycleRevision(lifecycle?.revision ?? 0),
+  };
+}
+
+const RUN_CLOSE_REFUSALS = {
+  RUN_CLOSE_NOT_PENDING: 'run is not waiting for a close settlement',
+  RUN_CLOSE_SETTLEMENT_MISMATCH:
+    'settlement does not match the pending run close',
+  RUN_CLOSE_SETTLEMENT_CONFLICT: 'run close has a different settlement',
+  REMOTE_STEP_HELD: 'remote step invocation is held',
+} as const;
+
+/** A refusal of a held close, or of an action a held invocation blocks. */
+export class RunCloseRefusedError extends DoStatusError {
+  readonly status: number;
+  override readonly reason: { code: keyof typeof RUN_CLOSE_REFUSALS };
+
+  constructor(code: keyof typeof RUN_CLOSE_REFUSALS) {
+    super(RUN_CLOSE_REFUSALS[code]);
+    this.name = 'RunCloseRefusedError';
+    this.status = REMOTE_STEP_CONTROL_REFUSALS[code];
+    this.reason = { code };
+  }
+}
+
+/** The close a stored hold leaves pending, or undefined when nothing is held. */
+export function runClosePending(
+  lifecycle: RunLifecycleState | undefined,
+): RunClosePending | undefined {
+  const intent = lifecycle?.transitionIntent;
+  if (!intent?.closeHold || lifecycle?.terminal) return undefined;
+  return {
+    status: intent.status,
+    requestedAt: intent.requestedAt,
+    ...(lifecycle?.deadlineAt === undefined
+      ? {}
+      : { runDeadlineAt: lifecycle.deadlineAt }),
+    invocations: intent.closeHold.invocations,
   };
 }
 
@@ -384,6 +445,7 @@ export function projectTerminalLifecycle(
   status: RunTerminalStatus,
   nowMs: number,
   replayPrincipals: RunLifecyclePrincipal[],
+  settlement?: { digest: string; settledAt: number },
 ): RunLifecycleState & {
   terminal: NonNullable<RunLifecycleState['terminal']>;
 } {
@@ -406,6 +468,7 @@ export function projectTerminalLifecycle(
       },
       transitionedAt: nowMs,
       replayPrincipals,
+      ...(settlement ? { settlement } : {}),
     },
   };
 }
@@ -418,6 +481,52 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function validTime(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+
+export function isSettlementDigest(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_HEX.test(value);
+}
+
+function positiveInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+function closeHold(value: unknown): RunCloseHold | undefined {
+  if (value === undefined) return undefined;
+  const stored = record(value);
+  if (
+    !stored ||
+    !validTime(stored.heldAt) ||
+    !Array.isArray(stored.invocations) ||
+    stored.invocations.length === 0
+  )
+    throw new Error('stored run lifecycle is malformed');
+  const ids = new Set<string>();
+  const invocations = stored.invocations.map((entry): HeldCloseInvocation => {
+    const invocation = record(entry);
+    if (
+      !invocation ||
+      !isPathSafeId(invocation.invocationId) ||
+      ids.has(invocation.invocationId) ||
+      !positiveInteger(invocation.permitGeneration) ||
+      !positiveInteger(invocation.dispatchEpoch) ||
+      invocation.dispatchEpoch > MAX_REMOTE_STEP_DISPATCH_EPOCHS ||
+      !positiveInteger(invocation.deadlineAt) ||
+      typeof invocation.expired !== 'boolean'
+    )
+      throw new Error('stored run lifecycle is malformed');
+    ids.add(invocation.invocationId);
+    return {
+      invocationId: invocation.invocationId,
+      permitGeneration: invocation.permitGeneration,
+      dispatchEpoch: invocation.dispatchEpoch,
+      deadlineAt: invocation.deadlineAt,
+      expired: invocation.expired,
+    };
+  });
+  return { heldAt: stored.heldAt, invocations };
 }
 
 export function isPauseReason(value: unknown): value is string {
@@ -505,6 +614,7 @@ function terminal(value: unknown): RunLifecycleState['terminal'] | undefined {
   if (value === undefined) return undefined;
   const stored = record(value);
   const error = record(stored?.error);
+  const settlement = record(stored?.settlement);
   if (
     !stored ||
     (stored.status !== 'cancelled' && stored.status !== 'timed_out') ||
@@ -518,7 +628,10 @@ function terminal(value: unknown): RunLifecycleState['terminal'] | undefined {
     (stored.status === 'timed_out' && error.code !== 'TIMED_OUT') ||
     !Array.isArray(stored.replayPrincipals) ||
     (stored.cleanupCompletedAt !== undefined &&
-      !validTime(stored.cleanupCompletedAt))
+      !validTime(stored.cleanupCompletedAt)) ||
+    (stored.settlement !== undefined &&
+      (!isSettlementDigest(settlement?.digest) ||
+        !validTime(settlement?.settledAt)))
   ) {
     throw new Error('stored run lifecycle is malformed');
   }
@@ -544,6 +657,14 @@ function terminal(value: unknown): RunLifecycleState['terminal'] | undefined {
     ...(stored.cleanupCompletedAt === undefined
       ? {}
       : { cleanupCompletedAt: stored.cleanupCompletedAt }),
+    ...(settlement
+      ? {
+          settlement: {
+            digest: settlement.digest as string,
+            settledAt: settlement.settledAt as number,
+          },
+        }
+      : {}),
   };
 }
 
@@ -570,10 +691,12 @@ function transitionIntent(
   const replayPrincipals = canonicalReplayPrincipals(
     stored.replayPrincipals as RunLifecyclePrincipal[],
   );
+  const hold = closeHold(stored.closeHold);
   return {
     status: stored.status,
     requestedAt: stored.requestedAt,
     replayPrincipals,
+    ...(hold ? { closeHold: hold } : {}),
     ...(stored.childCascadeStarted === true
       ? { childCascadeStarted: true }
       : {}),
@@ -620,7 +743,7 @@ export function parseRunLifecycle(
   if (value === undefined) return undefined;
   const stored = record(value);
   if (
-    stored?.version !== 1 ||
+    (stored?.version !== 1 && stored?.version !== 2) ||
     !Number.isSafeInteger(stored.revision) ||
     (stored.revision as number) < 1 ||
     (stored.deadlineAt !== undefined && !validTime(stored.deadlineAt)) ||
@@ -630,8 +753,12 @@ export function parseRunLifecycle(
   ) {
     throw new Error('stored run lifecycle is malformed');
   }
+  const intent = transitionIntent(stored.transitionIntent);
+  const version = lifecycleVersion({ transitionIntent: intent });
+  if (stored.version !== version)
+    throw new Error('stored run lifecycle is malformed');
   return {
-    version: 1,
+    version,
     revision: stored.revision as number,
     ...(stored.deadlineAt === undefined
       ? {}
@@ -648,9 +775,7 @@ export function parseRunLifecycle(
       ? {}
       : { scheduleDispatch: scheduleDispatch(stored.scheduleDispatch) }),
     ...(stored.pause === undefined ? {} : { pause: parsePause(stored.pause) }),
-    ...(stored.transitionIntent === undefined
-      ? {}
-      : { transitionIntent: transitionIntent(stored.transitionIntent) }),
+    ...(intent ? { transitionIntent: intent } : {}),
     ...(stored.terminal === undefined
       ? {}
       : { terminal: terminal(stored.terminal) }),

@@ -114,14 +114,29 @@ import {
   waitForSignal,
 } from './remote-step-close-notice.js';
 import {
+  closeSettlementRefusal,
+  type RemoteClosePendingNotice,
+  type RemoteClosePendingNotifier,
+  type RemoteCloseSettlement,
+  type RemoteCloseSettlementResult,
+  type RemoteStepCloseBlocker,
+  type RemoteStepCloseReader,
+} from './remote-step-control.js';
+import {
   RemoteStepSettlementFencedError,
+  WORKFLOW_REMOTE_STEP_MARKER,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
   type WorkflowRemoteStepContinuationReader,
   type WorkflowRemoteStepResumeData,
 } from './remote-step-journal.js';
 import {
+  isSettlementDigest,
   lifecycleFromRequestContext,
+  type RunCloseHold,
+  RunCloseRefusedError,
+  type RunLifecycleState,
   type RunTerminalStatus,
+  runClosePending,
   terminalCleanupFor,
 } from './run-lifecycle.js';
 import {
@@ -153,6 +168,7 @@ import {
   type RecoveredStart,
   type ResumeRunOptions,
   RunAlreadyExistsError,
+  type RunCloseGuard,
   type RunLifecycleCas,
   type RunLifecycleTransitionResult,
   RunNotSuspendedError,
@@ -363,7 +379,17 @@ interface RunClose {
   armedAt: number;
   nextAttemptAt: number;
   attempts: number;
+  /**
+   * Steps whose due suspension deadline waits for the host to settle or
+   * release an invocation; `'*'` while the run is close-pending.
+   */
+  blockedSteps?: '*' | string[];
 }
+
+const MAX_CLOSE_SETTLEMENT_BYTES = 1_048_576;
+
+type WorkflowRemoteReader = WorkflowRemoteStepContinuationReader &
+  Partial<RemoteStepCloseReader>;
 
 const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
 
@@ -585,6 +611,10 @@ class DurableObjectRunIdentityError extends DoStatusError {
   readonly status = 403;
 }
 
+class HeldCloseUnavailableError extends DoStatusError {
+  readonly status = 503;
+}
+
 /**
  * Does this env carry a database to fence against?
  *
@@ -641,7 +671,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   #runtime?: RunnerRuntime;
   readonly #childStartsInFlight = new Map<string, Promise<void>>();
   #childLedger?: ChildRunLedger;
-  #workflowRemoteReader?: WorkflowRemoteStepContinuationReader;
+  #workflowRemoteReader?: WorkflowRemoteReader;
   #operationTail = Promise.resolve();
   /** `step\0reason` of every suspension deadline this object has reported. */
   #reportedSuspensionRejections = new Set<string>();
@@ -661,13 +691,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   protected async workflowRemoteSteps(
     _env: TEnv,
     _runtime: RunnerRuntime,
-  ): Promise<WorkflowRemoteStepContinuationReader | undefined> {
+  ): Promise<WorkflowRemoteReader | undefined> {
     return undefined;
   }
 
   /**
    * Callbacks into the host's record of remote work. With `notifyClosed`, the
    * alarm reports each remote-step invocation that closing the run settled.
+   * With `notifyClosePending`, a cancelled or expired run with an invocation in
+   * custody ends only when the host settles it.
    */
   protected workflowRemoteStepHost(
     _env: TEnv,
@@ -1250,6 +1282,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       const intent = lifecycle?.transitionIntent;
       const terminal = lifecycle?.terminal;
+      const hold = intent?.closeHold;
       const terminalStatus =
         !intent && isTerminalRunStatus(current?.summary?.status)
           ? (terminal?.status ?? 'cancelled')
@@ -1266,6 +1299,17 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         if (!principal) throw new RunStateUnreadableError(workflowId, runId);
         const owner =
           (await this.runOwnership(this.env).owner('run', runId)) ?? principal;
+        const closeGuard =
+          intent && !hold
+            ? await this.#remoteCloseGuard(runtime, workflowId, runId)
+            : undefined;
+        if (closeGuard)
+          await this.#armRunClose(workflowId, runId, { required: true });
+        const closeSettlement = hold
+          ? await this.#recordedCloseSettlement(runtime, hold)
+          : undefined;
+        if (hold && !closeSettlement)
+          throw new Error('run close waits for its host settlement');
         const result = await runtime.cascadeTerminateAsPrincipal(
           workflowId,
           runId,
@@ -1273,8 +1317,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           owner,
           (nextStatus, commitIntent) =>
             this.#cascadeChildren(workflowId, runId, nextStatus, commitIntent),
-          { recordedIntentOnly: true },
+          { recordedIntentOnly: true, closeGuard, closeSettlement },
         );
+        if (result.closePending) {
+          await this.#publishPendingClose(workflowId, runId, result.summary);
+          throw new Error('run close waits for its host settlement');
+        }
         await this.#finalizeAndPublishTerminal(
           runtime,
           workflowId,
@@ -1309,10 +1357,24 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
   }
 
-  /** Record that this run is being closed, so the alarm can finish the close. */
-  async #armRunClose(workflowId: string, runId: string): Promise<void> {
+  /**
+   * Record that this run is being closed, so the alarm can finish the close.
+   * `required` refuses the close when the record cannot be kept: a held close
+   * without a wake could strand the run.
+   */
+  async #armRunClose(
+    workflowId: string,
+    runId: string,
+    { required = false }: { required?: boolean } = {},
+  ): Promise<void> {
     const storage = this.state?.storage;
-    if (!storage?.setAlarm) return;
+    if (!storage?.setAlarm) {
+      if (required)
+        throw new HeldCloseUnavailableError(
+          'held close requires Durable Object alarms',
+        );
+      return;
+    }
     try {
       const previous = await storage.get<RunClose>(RUN_CLOSE_KEY);
       const now = Date.now();
@@ -1329,8 +1391,423 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         armedAt: now,
       });
     } catch (error) {
+      if (required) throw error;
       console.error('run close could not be recorded', error);
     }
+  }
+
+  /**
+   * The custody read a close must pass, or undefined for a host that does not
+   * settle closes. It refuses before anything is stored when the host asks for
+   * held close and its journal cannot serve it.
+   */
+  async #remoteCloseGuard(
+    runtime: RunnerRuntime,
+    workflowId: string,
+    runId: string,
+  ): Promise<RunCloseGuard | undefined> {
+    let hostError: unknown;
+    try {
+      if (!this.#closePendingNotifier()) return undefined;
+    } catch (error) {
+      hostError = error;
+    }
+    let reader: WorkflowRemoteReader | undefined;
+    let readerError: unknown;
+    try {
+      reader = await this.#resolveWorkflowRemoteReader(runtime);
+    } catch (error) {
+      readerError = error;
+    }
+    if (hostError !== undefined && reader?.hostHeldClose !== true) {
+      // The callback object cannot say whether the host settles closes, and
+      // the journal does not.
+      console.error('remote step host is unavailable', hostError);
+      return undefined;
+    }
+    const readCloseBlockers = reader?.readCloseBlockers?.bind(reader);
+    if (
+      hostError !== undefined ||
+      reader?.hostHeldClose !== true ||
+      !readCloseBlockers
+    )
+      throw new HeldCloseUnavailableError('held close is unavailable', {
+        cause: hostError ?? readerError,
+      });
+    return () => readCloseBlockers(workflowId, runId);
+  }
+
+  #closePendingNotifier(): RemoteClosePendingNotifier | undefined {
+    const host = this.workflowRemoteStepHost(this.env);
+    return host?.notifyClosePending?.bind(host);
+  }
+
+  /** Publish a close its host must settle, and wake the object to tell it. */
+  async #publishPendingClose(
+    workflowId: string,
+    runId: string,
+    summary: RunSummary,
+  ): Promise<RunSummary> {
+    await this.#armRunClose(workflowId, runId, { required: true });
+    await this.#updateRunClose({
+      blockedSteps: '*',
+      nextAttemptAt: Date.now() + SUSPENSION_DEADLINE_ARM_FLOOR_MS,
+    });
+    await this.#armNextAlarm();
+    this.#broadcastRunSummary(summary);
+    return this.#withSuspensionTimers(workflowId, summary);
+  }
+
+  async #updateRunClose(patch: Partial<RunClose>): Promise<void> {
+    const storage = this.state?.storage;
+    const current = await storage?.get<RunClose>(RUN_CLOSE_KEY);
+    if (storage && current)
+      await storage.put<RunClose>(RUN_CLOSE_KEY, { ...current, ...patch });
+  }
+
+  /** The settlement recorded for every invocation of `hold`, if there is one. */
+  async #recordedCloseSettlement(
+    runtime: RunnerRuntime,
+    hold: RunCloseHold,
+  ): Promise<{ digest: string; settledAt: number } | undefined> {
+    const digest = await this.#recordedCloseDigest(runtime, hold.invocations);
+    return digest === undefined ? undefined : { digest, settledAt: Date.now() };
+  }
+
+  async #recordedCloseDigest(
+    runtime: RunnerRuntime,
+    invocations: readonly { invocationId: string; permitGeneration: number }[],
+  ): Promise<string | undefined> {
+    const reader = await this.#resolveWorkflowRemoteReader(runtime);
+    const digests = new Set<string | undefined>();
+    for (const { invocationId, permitGeneration } of invocations)
+      digests.add(
+        (await reader?.readCloseSettlement?.(invocationId, permitGeneration))
+          ?.digest,
+      );
+    const [digest] = digests;
+    return digests.size === 1 ? digest : undefined;
+  }
+
+  /** Invocations that stop their step resuming. */
+  async #resumeBlockers(
+    runtime: RunnerRuntime,
+    workflowId: string,
+    runId: string,
+  ): Promise<RemoteStepCloseBlocker[]> {
+    const waiting = await this.#remoteStepWait(runtime, workflowId, runId);
+    return waiting ? resumeBlockers(waiting.reader, workflowId, runId) : [];
+  }
+
+  /**
+   * The journal reader and lifecycle of a run suspended on a workflow remote
+   * step, or undefined for any other run. The stored suspension decides it, so
+   * a failing reader refuses only a resume that could reach a held step.
+   */
+  async #remoteStepWait(
+    runtime: RunnerRuntime,
+    workflowId: string,
+    runId: string,
+  ): Promise<
+    | {
+        reader: WorkflowRemoteReader | undefined;
+        lifecycle: RunLifecycleState | undefined;
+      }
+    | undefined
+  > {
+    if (
+      this.workflowRemoteSteps ===
+      DurableObjectRunner.prototype.workflowRemoteSteps
+    )
+      return undefined;
+    const state = await runtime.authoritativeStartState(workflowId, runId, {
+      includeLegacy: true,
+    });
+    if (!state || !suspendedOnRemoteStep(state.summary)) return undefined;
+    return {
+      reader: await this.#resolveWorkflowRemoteReader(runtime),
+      lifecycle: lifecycleFromRequestContext(state.snapshot.requestContext),
+    };
+  }
+
+  /**
+   * `stored` without the due steps an invocation blocks, or undefined when the
+   * run is closing under held close and nothing may resume. A step that is
+   * newly blocked adds a notice for each of its invocations.
+   */
+  async #resumableDeadlines(
+    runtime: RunnerRuntime,
+    stored: SuspensionDeadlineRecord,
+    now: number,
+    notices: RemoteClosePendingNotice[],
+  ): Promise<SuspensionDeadlineRecord | undefined> {
+    const { workflowId, runId } = stored;
+    const storage = this.state?.storage;
+    if (!storage || !this.#isOwnRun(workflowId, runId)) return stored;
+    const waiting = await this.#remoteStepWait(runtime, workflowId, runId);
+    if (
+      waiting?.reader?.hostHeldClose === true &&
+      waiting.lifecycle?.transitionIntent
+    )
+      return undefined;
+    const blockers = waiting
+      ? await resumeBlockers(waiting.reader, workflowId, runId)
+      : [];
+    const blocked = blockedDeadlines(stored, blockers, now);
+    const record = await storage.get<RunClose>(RUN_CLOSE_KEY);
+    const known = Array.isArray(record?.blockedSteps)
+      ? record.blockedSteps
+      : [];
+    if (blocked.length === 0 && known.length === 0) return stored;
+    const steps = blocked.map((entry) => entry.step);
+    const found = blocked.filter((entry) => !known.includes(entry.step));
+    if (found.length > 0 || known.length !== steps.length)
+      await storage.put<RunClose>(RUN_CLOSE_KEY, {
+        workflowId,
+        runId,
+        armedAt: now,
+        attempts: 0,
+        nextAttemptAt: now + RUN_CLOSE_RETRY_MS,
+        ...record,
+        blockedSteps: steps,
+      });
+    if (found.length > 0)
+      notices.push(
+        ...stepNotices(stored, found, blockers, waiting?.lifecycle, now),
+      );
+    return {
+      ...stored,
+      entries: stored.entries.filter((entry) => !steps.includes(entry.step)),
+    };
+  }
+
+  /**
+   * Read again the steps the record lists as blocked. Returns whether any is,
+   * after adding a notice for each of their invocations.
+   */
+  async #recheckBlockedSteps(
+    runtime: RunnerRuntime,
+    { workflowId, runId, blockedSteps }: RunClose,
+    lifecycle: RunLifecycleState | undefined,
+    now: number,
+    notices: RemoteClosePendingNotice[],
+  ): Promise<boolean> {
+    if (!Array.isArray(blockedSteps) || blockedSteps.length === 0) return false;
+    const stored = ownSuspensionDeadlines(
+      await this.#readSuspensionDeadlines(),
+      workflowId,
+      runId,
+    );
+    const blockers = await this.#resumeBlockers(runtime, workflowId, runId);
+    const blocked = stored
+      ? blockedDeadlines(stored, blockers, now).filter((entry) =>
+          blockedSteps.includes(entry.step),
+        )
+      : [];
+    await this.#updateRunClose({
+      blockedSteps: blocked.map((entry) => entry.step),
+    });
+    if (!stored || blocked.length === 0) return false;
+    notices.push(...stepNotices(stored, blocked, blockers, lifecycle, now));
+    return true;
+  }
+
+  /**
+   * Identify a remote-step request: the invocation belongs to this deployment
+   * and run, and `principal` owns both. `owner` is absent once cleanup has
+   * released the run.
+   */
+  async #authorizeRemoteStep(
+    runtime: RunnerRuntime,
+    reader: WorkflowRemoteReader,
+    {
+      workflowId,
+      runId,
+      invocationId,
+    }: { workflowId: string; runId: string; invocationId: string },
+    principal: ExecutionPrincipal,
+  ) {
+    const refused = (error: string, status: number) => ({
+      refusal: json({ error }, status),
+    });
+    const invocation = await reader.getWorkflow(invocationId);
+    const deploymentId =
+      this.env &&
+      typeof this.env === 'object' &&
+      'DEPLOYMENT_TENANT' in this.env
+        ? this.env.DEPLOYMENT_TENANT
+        : undefined;
+    if (
+      invocation?.targetKind !== 'workflow' ||
+      invocation.invocationId !== invocationId ||
+      invocation.deploymentId !== reader.deploymentId ||
+      invocation.deploymentId !== deploymentId ||
+      invocation.tablePrefix !== reader.tablePrefix ||
+      invocation.workflowId !== workflowId ||
+      invocation.runId !== runId ||
+      !samePrincipal(invocation.principal, principal)
+    )
+      return refused('invocation not found', 404);
+    const state = await runtime.authoritativeStartState(workflowId, runId);
+    const identity = state?.provenance.startIdentity;
+    if (
+      state?.storage !== 'd1' ||
+      state.kind !== 'result' ||
+      state.execution.tablePrefix !== invocation.tablePrefix ||
+      state.execution.workflowId !== workflowId ||
+      state.execution.runId !== runId ||
+      state.execution.startToken !== invocation.startToken ||
+      identity?.target.kind !== 'workflow' ||
+      identity.target.id !== workflowId ||
+      !isOwnedBy(identity.owner, principal) ||
+      state.provenance.agentStart !== undefined
+    )
+      return refused('remote step run changed', 409);
+    const owner = await this.runOwnership(this.env).owner('run', runId);
+    if (owner && !isOwnedBy(owner, principal))
+      return refused('run not found', 404);
+    return { invocation, state, owner };
+  }
+
+  /** Whether `principal` started the run whose ownership has been released. */
+  async #startedBy(
+    workflowId: string,
+    runId: string,
+    principal: ExecutionPrincipal,
+  ): Promise<boolean> {
+    const receipt = await this.#readStartPrincipalReceipt(workflowId, runId);
+    return receipt !== undefined && samePrincipal(receipt.principal, principal);
+  }
+
+  /** Settle a held close, or replay the settlement that already ended it. */
+  async #settleRemoteStepClose(
+    workflowId: string,
+    runId: string,
+    invocationId: string,
+    settlement: RemoteCloseSettlement,
+    principal: ExecutionPrincipal,
+  ): Promise<Response> {
+    const runtime = this.#ensureRuntime();
+    const reader = await this.#resolveWorkflowRemoteReader(runtime);
+    if (
+      !reader?.recordCloseSettlement ||
+      !reader.readCloseSettlement ||
+      !reader.readHold
+    )
+      return json({ error: 'remote steps are unavailable' }, 503);
+    const authorized = await this.#authorizeRemoteStep(
+      runtime,
+      reader,
+      { workflowId, runId, invocationId },
+      principal,
+    );
+    if ('refusal' in authorized) return authorized.refusal;
+    const { state, owner } = authorized;
+    const { digest, invocations } = settlement;
+    const lifecycle = lifecycleFromRequestContext(
+      state.snapshot.requestContext,
+    );
+    const terminal = lifecycle?.terminal;
+    if (!owner && !(await this.#startedBy(workflowId, runId, principal)))
+      return json({ error: 'run not found' }, 404);
+    if (terminal) {
+      const stored =
+        terminal.settlement?.digest ??
+        (await this.#recordedCloseDigest(runtime, invocations));
+      if (stored === undefined)
+        throw new RunCloseRefusedError('RUN_CLOSE_NOT_PENDING');
+      if (stored !== digest)
+        throw new RunCloseRefusedError('RUN_CLOSE_SETTLEMENT_CONFLICT');
+      return json({
+        kind: 'replay',
+        status: terminal.status,
+        settlementDigest: digest,
+      } satisfies RemoteCloseSettlementResult);
+    }
+    const hold = lifecycle?.transitionIntent?.closeHold;
+    if (!hold) throw new RunCloseRefusedError('RUN_CLOSE_NOT_PENDING');
+    if (!owner) return json({ error: 'run not found' }, 404);
+    const listed = new Map(
+      hold.invocations.map((held) => [held.invocationId, held]),
+    );
+    if (
+      invocations.length !== listed.size ||
+      invocations.some(
+        (named) =>
+          listed.get(named.invocationId)?.permitGeneration !==
+          named.permitGeneration,
+      )
+    )
+      throw new RunCloseRefusedError('RUN_CLOSE_SETTLEMENT_MISMATCH');
+    for (const named of invocations) {
+      const held = listed.get(named.invocationId);
+      const refusal =
+        held &&
+        closeSettlementRefusal(
+          held,
+          await reader.readHold(named.invocationId, named.permitGeneration),
+          named.outcome,
+        );
+      if (refusal) throw new RunCloseRefusedError(refusal);
+    }
+    // The alarm commits from the recorded settlement if this request stops
+    // after recording it.
+    await this.#armRunClose(workflowId, runId, { required: true });
+    await this.#updateRunClose({
+      nextAttemptAt: Date.now() + RUN_CLOSE_RETRY_MS,
+    });
+    await this.#armNextAlarm();
+    await reader.recordCloseSettlement(settlement);
+    const result = await runtime.settleHeldClose(
+      workflowId,
+      runId,
+      { digest, settledAt: Date.now() },
+      (status, commitIntent) =>
+        this.#cascadeChildren(workflowId, runId, status, commitIntent),
+    );
+    await this.#finalizeAndPublishTerminal(
+      runtime,
+      workflowId,
+      runId,
+      owner,
+      result,
+    );
+    return json({
+      kind: 'committed',
+      status: result.cleanup.status,
+      settlementDigest: digest,
+    } satisfies RemoteCloseSettlementResult);
+  }
+
+  /**
+   * Tell the host what waits for it. It runs outside the operation lock, which
+   * the host's settlement of the close takes. The next attempt is stored
+   * before the call, so a failure needs no write.
+   */
+  async #deliverClosePending(
+    notices: readonly RemoteClosePendingNotice[],
+  ): Promise<void> {
+    if (notices.length === 0) return;
+    const logFailure = (error: unknown) =>
+      console.error('remote step pending notice failed', error);
+    let notify: RemoteClosePendingNotifier | undefined;
+    try {
+      notify = this.#closePendingNotifier();
+    } catch (error) {
+      logFailure(error);
+    }
+    if (!notify) return;
+    const send = notify;
+    await Promise.all(
+      notices.map(async (notice) => {
+        try {
+          const signal = AbortSignal.timeout(REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS);
+          await waitForSignal(send(notice, signal), signal);
+        } catch (error) {
+          logFailure(error);
+        }
+      }),
+    );
   }
 
   async #clearRunClose(): Promise<void> {
@@ -1348,8 +1825,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
   }
 
-  /** Finish a cancellation or expiry that stopped before the run ended. */
-  async #finishRunClose(): Promise<void> {
+  /**
+   * Finish a cancellation or expiry that stopped before the run ended, and
+   * collect the notices of what still waits for the host.
+   */
+  async #finishRunClose(notices: RemoteClosePendingNotice[]): Promise<void> {
     const storage = this.state?.storage;
     const record = await storage?.get<RunClose>(RUN_CLOSE_KEY);
     const now = Date.now();
@@ -1391,7 +1871,32 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         return;
       }
       if (!pending) {
+        if (
+          await this.#recheckBlockedSteps(
+            runtime,
+            record,
+            lifecycle,
+            now,
+            notices,
+          )
+        )
+          return;
         if (now >= armedAt + RUN_CLOSE_INTENT_WAIT_MS) await drop();
+        return;
+      }
+      const hold = intent?.closeHold;
+      const closeSettlement = hold
+        ? await this.#recordedCloseSettlement(runtime, hold)
+        : undefined;
+      const closePending = runClosePending(lifecycle);
+      if (lifecycle && closePending && !closeSettlement) {
+        await this.#updateRunClose({ blockedSteps: '*' });
+        notices.push({
+          ...closePending,
+          workflowId,
+          runId,
+          revision: lifecycle.revision,
+        });
         return;
       }
       if (
@@ -1403,14 +1908,33 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       if (!principal) throw new RunStateUnreadableError(workflowId, runId);
       const owner =
         (await this.runOwnership(this.env).owner('run', runId)) ?? principal;
-      const result = await runtime.cascadeTerminateAsPrincipal(
-        workflowId,
-        runId,
-        pending.status,
-        owner,
-        (status, commitIntent) =>
-          this.#cascadeChildren(workflowId, runId, status, commitIntent),
-      );
+      const cascade = (
+        status: RunTerminalStatus,
+        commitIntent: () => Promise<void>,
+      ) => this.#cascadeChildren(workflowId, runId, status, commitIntent);
+      const result = closeSettlement
+        ? await runtime.settleHeldClose(
+            workflowId,
+            runId,
+            closeSettlement,
+            cascade,
+          )
+        : await runtime.cascadeTerminateAsPrincipal(
+            workflowId,
+            runId,
+            pending.status,
+            owner,
+            cascade,
+            {
+              closeGuard: intent
+                ? await this.#remoteCloseGuard(runtime, workflowId, runId)
+                : undefined,
+            },
+          );
+      if (result.closePending) {
+        await this.#publishPendingClose(workflowId, runId, result.summary);
+        return;
+      }
       await this.#finalizeAndPublishTerminal(
         runtime,
         workflowId,
@@ -1583,7 +2107,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         throw new ChildRunRefusedError('HOST_REFUSED');
       return selected;
     };
-    await this.#armRunClose(workflowId, runId);
+    const closeGuard = await this.#remoteCloseGuard(runtime, workflowId, runId);
+    await this.#armRunClose(workflowId, runId, {
+      required: closeGuard !== undefined,
+    });
     const selected = await read();
     const frameKey = this.#inFlightKey(workflowId, runId);
     const frame = this.#startsInFlight.get(frameKey);
@@ -1601,6 +2128,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           runId,
           lifecycle?.transitionIntent?.status ?? status,
           [owner],
+          undefined,
+          undefined,
+          closeGuard !== undefined,
         );
       } catch (error) {
         if (!(error instanceof RunTerminalConflictError)) {
@@ -1656,7 +2186,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             terminalStatus,
             commitIntent,
           ),
+        { closeGuard },
       );
+      if (transition.closePending) {
+        await this.#publishPendingClose(workflowId, runId, transition.summary);
+        return done();
+      }
       await this.#finalizeAndPublishTerminal(
         runtime,
         workflowId,
@@ -3245,7 +3780,6 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         'run owner recovery and suspension deadlines require Durable Object alarms',
       );
     }
-    const suspensionDueAt = nextSuspensionDeadlineAt(stored);
     // A leg marker keeps the recovery cadence: it is the wake that finds a
     // leg which stopped without reaching a durable state.
     const recoveryDue =
@@ -3266,8 +3800,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     const remoteCloseDue = (
       await storage.get<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY)
     )?.nextAttemptAt;
-    const runCloseDue = (await storage.get<RunClose>(RUN_CLOSE_KEY))
-      ?.nextAttemptAt;
+    const runClose = await storage.get<RunClose>(RUN_CLOSE_KEY);
+    const runCloseDue = runClose?.nextAttemptAt;
+    const suspensionDueAt = nextSuspensionDeadlineAt(
+      unblockedDeadlines(stored, runClose?.blockedSteps, Date.now()),
+    );
     const recoveryTimes = [
       recoveryDue,
       noticeDue,
@@ -4424,10 +4961,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
    * 24 h abandonment of a continuously unreadable entry: that settles the
    * entry, so it converges.
    */
-  async #runDueSuspensionDeadline(now: number): Promise<boolean> {
+  async #runDueSuspensionDeadline(
+    now: number,
+    notices: RemoteClosePendingNotice[],
+  ): Promise<boolean> {
     let stored: SuspensionDeadlineRecord | undefined;
     let entry: SuspensionDeadlineEntry | undefined;
     try {
+      const runClose = await this.state?.storage?.get<RunClose>(RUN_CLOSE_KEY);
+      if (runClose?.blockedSteps === '*') return true;
       stored = await this.#readSuspensionDeadlines();
       if (!stored) {
         // `null`, not nothing: this wake HAS read the record key and found it
@@ -4443,6 +4985,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       // the watchdog cadence, exactly like the identity failure one layer up.
       const runtime = this.#ensureRuntime();
       entry = dueSuspensionDeadline(stored, now);
+      if (entry) {
+        let resumable: SuspensionDeadlineRecord | undefined;
+        try {
+          resumable = await this.#resumableDeadlines(
+            runtime,
+            stored,
+            now,
+            notices,
+          );
+        } catch (error) {
+          if (error instanceof RunStateUnreadableError) throw error;
+          console.error('suspension deadline blockers are unreadable', error);
+          return false;
+        }
+        if (!resumable) return false;
+        entry = dueSuspensionDeadline(resumable, now);
+      }
       if (!entry) {
         // Same end as the no-record wake: a wake that will not resume
         // re-derives from authoritative state, because the boundary that
@@ -4948,12 +5507,20 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     try {
       this.#assertRunIdentity(workflowId, runId);
       runtime = this.#ensureRuntime();
+      const closeGuard = await this.#remoteCloseGuard(
+        runtime,
+        workflowId,
+        runId,
+      );
+      if (closeGuard)
+        await this.#armRunClose(workflowId, runId, { required: true });
       settled = await runtime.settleInterruptedRun(
         workflowId,
         runId,
         undefined,
         (status, commitIntent) =>
           this.#cascadeChildren(workflowId, runId, status, commitIntent),
+        closeGuard,
       );
     } catch (error) {
       if (await dropIfStale(error)) return;
@@ -4961,6 +5528,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     if (settled.kind === 'live') {
       await dropIfStale();
+      return;
+    }
+    if (settled.kind === 'transition' && settled.transition.closePending) {
+      await this.#publishPendingClose(
+        workflowId,
+        runId,
+        settled.transition.summary,
+      );
+      await this.#clearLegMarker(marker.token);
       return;
     }
     let summary: RunSummary | undefined;
@@ -5027,6 +5603,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
 
   async alarm(): Promise<void> {
     if (await this.#deferToLiveLeg()) return;
+    const notices: RemoteClosePendingNotice[] = [];
+    try {
+      await this.#runAlarmDuties(notices);
+    } finally {
+      await this.#deliverClosePending(notices);
+    }
+  }
+
+  async #runAlarmDuties(notices: RemoteClosePendingNotice[]): Promise<void> {
     await this.#withOperationLock(async () => {
       await this.#armAlarmWatchdog();
       // The watchdog arm above is deliberately the ONLY arm on the path where
@@ -5061,7 +5646,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         console.error('child cascade recovery failed', error);
       }
       try {
-        await this.#finishRunClose();
+        await this.#finishRunClose(notices);
       } catch (error) {
         console.error('run close recovery failed', error);
       }
@@ -5088,7 +5673,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('remote step close notice recovery failed', error);
       }
-      const converged = await this.#runDueSuspensionDeadline(Date.now());
+      const converged = await this.#runDueSuspensionDeadline(
+        Date.now(),
+        notices,
+      );
       // A duty that converged nothing has no arm to compute: the watchdog set
       // at the top of this body IS the cadence it falls back to, and re-arming
       // here would min it against an entry no ledger could back off — the same
@@ -5740,6 +6328,31 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     if (
       request.method === 'POST' &&
       segments.length === 4 &&
+      action === 'remote-step-close' &&
+      workflowId &&
+      runId
+    ) {
+      this.#assertRunIdentity(workflowId, runId);
+      const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
+      const body = await readBoundedBody(request, MAX_CLOSE_SETTLEMENT_BYTES);
+      const parsed =
+        body.ok && !new URL(request.url).search
+          ? parseCloseSettlement(body.text)
+          : undefined;
+      if (!parsed) return json({ error: 'invalid request body' }, 400);
+      return this.#withOperationLock(() =>
+        this.#settleRemoteStepClose(
+          workflowId,
+          runId,
+          parsed.invocationId,
+          parsed.settlement,
+          principal,
+        ),
+      );
+    }
+    if (
+      request.method === 'POST' &&
+      segments.length === 4 &&
       action === 'remote-step-resume' &&
       workflowId &&
       runId
@@ -5770,54 +6383,20 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         const reader = await this.#resolveWorkflowRemoteReader(runtime);
         if (!reader)
           return json({ error: 'remote steps are unavailable' }, 503);
-        const invocation = await reader.getWorkflow(invocationId);
-        const deploymentId =
-          this.env &&
-          typeof this.env === 'object' &&
-          'DEPLOYMENT_TENANT' in this.env
-            ? this.env.DEPLOYMENT_TENANT
-            : undefined;
-        if (
-          invocation?.targetKind !== 'workflow' ||
-          invocation.invocationId !== invocationId ||
-          invocation.deploymentId !== reader.deploymentId ||
-          invocation.deploymentId !== deploymentId ||
-          invocation.tablePrefix !== reader.tablePrefix ||
-          invocation.workflowId !== workflowId ||
-          invocation.runId !== runId ||
-          !samePrincipal(invocation.principal, principal)
-        )
-          return json({ error: 'invocation not found' }, 404);
-        const state = await runtime.authoritativeStartState(workflowId, runId);
-        const identity = state?.provenance.startIdentity;
-        if (
-          state?.storage !== 'd1' ||
-          state.kind !== 'result' ||
-          state.execution.tablePrefix !== invocation.tablePrefix ||
-          state.execution.workflowId !== workflowId ||
-          state.execution.runId !== runId ||
-          state.execution.startToken !== invocation.startToken ||
-          identity?.target.kind !== 'workflow' ||
-          identity.target.id !== workflowId ||
-          !isOwnedBy(identity.owner, principal) ||
-          state.provenance.agentStart !== undefined
-        )
-          return json({ error: 'remote step run changed' }, 409);
-        const owner = await this.runOwnership(this.env).owner('run', runId);
-        if (owner && !isOwnedBy(owner, principal))
-          return json({ error: 'run not found' }, 404);
+        const authorized = await this.#authorizeRemoteStep(
+          runtime,
+          reader,
+          { workflowId, runId, invocationId },
+          principal,
+        );
+        if ('refusal' in authorized) return authorized.refusal;
+        const { invocation, owner } = authorized;
         if (
           invocation.status === 'settled' &&
           invocation.settlementOutcome === 'applied'
         ) {
-          if (!owner) {
-            const receipt = await this.#readStartPrincipalReceipt(
-              workflowId,
-              runId,
-            );
-            if (!receipt || !samePrincipal(receipt.principal, principal))
-              return json({ error: 'run not found' }, 404);
-          }
+          if (!owner && !(await this.#startedBy(workflowId, runId, principal)))
+            return json({ error: 'run not found' }, 404);
           return json({ kind: 'already-applied', invocationId });
         }
         if (!owner) return json({ error: 'run not found' }, 404);
@@ -5982,6 +6561,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     ) {
       this.#assertRunIdentity(workflowId, runId);
       let resume: (runtime: RunnerRuntime) => Promise<RunSummary>;
+      let resumeStep: ResumeBody['step'];
       if (action === 'resume-paused') {
         const principal = this.#trustedExecutionPrincipal(encodedPrincipal);
         const body = await readJson<{ expectedGeneration?: unknown }>(request);
@@ -6016,6 +6596,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         const requestedBy = this.#requestedBy(body.requestedBy);
         const requestedByKind = this.#requestedByKind(body.requestedByKind);
         const resumeData = this.#resumeData(body.resumeData);
+        resumeStep = body.step;
         resume = (runtime) =>
           runtime.resume(workflowId, runId, {
             step: body.step,
@@ -6041,6 +6622,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         // resumes — the suspended runs it is draining are waiting for exactly
         // these — and proof-only admits its one nominated run.
         await runtime.assertExistingRunAllowed(workflowId, runId);
+        if (action === 'resume') {
+          const blockers = await this.#resumeBlockers(
+            runtime,
+            workflowId,
+            runId,
+          );
+          if (blockers.some((blocker) => blocksResume(blocker, resumeStep)))
+            throw new RunCloseRefusedError('REMOTE_STEP_HELD');
+        }
         let summary: RunSummary;
         try {
           summary = await this.#withLeg(
@@ -6116,12 +6706,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         if (frame?.unwound === false || runtime.isRunActive(workflowId, runId))
           throw new UnknownRunError(workflowId, runId);
       }
+      let closeGuard: RunCloseGuard | undefined;
       if (action === 'terminate') {
         const preflightOwner = await this.runOwnership(this.env).owner(
           'run',
           runId,
         );
-        await this.#armRunClose(workflowId, runId);
+        closeGuard = await this.#remoteCloseGuard(runtime, workflowId, runId);
+        await this.#armRunClose(workflowId, runId, {
+          required: closeGuard !== undefined,
+        });
         const frame = this.#startsInFlight.get(frameKey);
         const replayPrincipals = [
           principal,
@@ -6133,6 +6727,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             runId,
             'cancelled',
             replayPrincipals,
+            undefined,
+            undefined,
+            closeGuard !== undefined,
           );
         } catch (error) {
           if (
@@ -6168,7 +6765,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           undefined,
           (status, commitIntent) =>
             this.#cascadeChildren(workflowId, runId, status, commitIntent),
+          closeGuard,
         );
+        if (result.closePending)
+          return json(
+            await this.#publishPendingClose(workflowId, runId, result.summary),
+            202,
+          );
         const summary = await this.#finalizeAndPublishTerminal(
           runtime,
           workflowId,
@@ -6200,7 +6803,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         'run',
         runId,
       );
-      await this.#armRunClose(workflowId, runId);
+      const closeGuard = await this.#remoteCloseGuard(
+        runtime,
+        workflowId,
+        runId,
+      );
+      await this.#armRunClose(workflowId, runId, {
+        required: closeGuard !== undefined,
+      });
       await runtime.cancelActiveExecution(
         workflowId,
         runId,
@@ -6229,7 +6839,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           undefined,
           (status, commitIntent) =>
             this.#cascadeChildren(workflowId, runId, status, commitIntent),
+          closeGuard,
         );
+        if (result.closePending)
+          return json(
+            await this.#publishPendingClose(workflowId, runId, result.summary),
+            202,
+          );
         if (!result.casMatched || result.cleanup.cleanupCompleted) {
           // The only terminal path that returns without finalizing, so it is
           // also the only one that would leave a record armed for a run that
@@ -6322,6 +6938,162 @@ export function nextDutyAlarmAt(
         : Math.min(suspensionDueAt, recoveryDueAt);
   if (due === undefined) return undefined;
   return Math.max(due, now + SUSPENSION_DEADLINE_ARM_FLOOR_MS);
+}
+
+function suspendedOnRemoteStep(summary: RunSummary | undefined): boolean {
+  const payloads = summary?.suspendPayload;
+  if (payloads === null || typeof payloads !== 'object') return false;
+  return Object.values(payloads).some(
+    (payload: { remoteStep?: { marker?: unknown } | null } | null) =>
+      payload?.remoteStep?.marker === WORKFLOW_REMOTE_STEP_MARKER,
+  );
+}
+
+/** Without held close, only an external hold stops a step resuming. */
+async function resumeBlockers(
+  reader: WorkflowRemoteReader | undefined,
+  workflowId: string,
+  runId: string,
+): Promise<RemoteStepCloseBlocker[]> {
+  const blockers = (await reader?.readCloseBlockers?.(workflowId, runId)) ?? [];
+  return reader?.hostHeldClose === true
+    ? blockers
+    : blockers.filter((blocker) => blocker.externallyHeld);
+}
+
+/** The due entries of `stored` whose step one of `blockers` names. */
+function blockedDeadlines(
+  stored: SuspensionDeadlineRecord,
+  blockers: readonly RemoteStepCloseBlocker[],
+  now: number,
+): SuspensionDeadlineEntry[] {
+  const steps = new Set(blockers.map(({ stepPath }) => stepPath.join('.')));
+  return stored.entries.filter(
+    (entry) => steps.has(entry.step) && isSuspensionDeadlineDue(entry, now),
+  );
+}
+
+/**
+ * `stored` without the entries nothing may act on. A listed step that is not
+ * due has suspended again since it was listed, so its deadline still arms.
+ */
+function unblockedDeadlines(
+  stored: SuspensionDeadlineRecord | undefined,
+  blockedSteps: RunClose['blockedSteps'],
+  now: number,
+): SuspensionDeadlineRecord | undefined {
+  if (!stored || blockedSteps === undefined) return stored;
+  if (blockedSteps === '*') return undefined;
+  return {
+    ...stored,
+    entries: stored.entries.filter(
+      (entry) =>
+        !blockedSteps.includes(entry.step) ||
+        !isSuspensionDeadlineDue(entry, now),
+    ),
+  };
+}
+
+function stepNotices(
+  { workflowId, runId }: SuspensionDeadlineRecord,
+  entries: readonly SuspensionDeadlineEntry[],
+  blockers: readonly RemoteStepCloseBlocker[],
+  lifecycle: RunLifecycleState | undefined,
+  now: number,
+): RemoteClosePendingNotice[] {
+  return entries.flatMap(({ step, deadlineAt }) =>
+    blockers
+      .filter(({ stepPath }) => stepPath.join('.') === step)
+      .map((blocker) => ({
+        workflowId,
+        runId,
+        revision: lifecycle?.revision ?? 0,
+        status: 'timed_out' as const,
+        requestedAt: deadlineAt,
+        ...(lifecycle?.deadlineAt === undefined
+          ? {}
+          : { runDeadlineAt: lifecycle.deadlineAt }),
+        stepDeadlineAt: deadlineAt,
+        invocations: [
+          {
+            invocationId: blocker.invocationId,
+            permitGeneration: blocker.permitGeneration,
+            dispatchEpoch: blocker.dispatchEpoch,
+            deadlineAt: blocker.deadlineAt,
+            expired: blocker.deadlineAt <= now,
+          },
+        ],
+      })),
+  );
+}
+
+/** Whether a resume of `step`, or of the run's only suspended step, reaches a blocked one. */
+function blocksResume(
+  { stepPath }: RemoteStepCloseBlocker,
+  step: ResumeBody['step'],
+): boolean {
+  if (step === undefined) return true;
+  const path = stepPath.join('.');
+  const named = Array.isArray(step) ? step.join('.') : step;
+  return path === named || path.startsWith(`${named}.`);
+}
+
+function hasExactKeys(
+  value: unknown,
+  keys: readonly string[],
+): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === keys.length &&
+    keys.every((key) => Object.hasOwn(value, key))
+  );
+}
+
+/** The settlement a request carries, or undefined when its body is malformed. */
+function parseCloseSettlement(
+  text: string,
+): { invocationId: string; settlement: RemoteCloseSettlement } | undefined {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (
+    !hasExactKeys(body, ['invocationId', 'digest', 'invocations']) ||
+    !isSettlementDigest(body.digest) ||
+    !Array.isArray(body.invocations)
+  )
+    return undefined;
+  const { invocationId: selected, digest } = body;
+  const invocations: RemoteCloseSettlement['invocations'][number][] = [];
+  const ids = new Set<string>();
+  for (const entry of body.invocations as unknown[]) {
+    if (!hasExactKeys(entry, ['invocationId', 'permitGeneration', 'outcome']))
+      return undefined;
+    const { invocationId, permitGeneration, outcome } = entry;
+    if (
+      !isPathSafeId(invocationId) ||
+      ids.has(invocationId) ||
+      !Number.isSafeInteger(permitGeneration) ||
+      (permitGeneration as number) < 1 ||
+      (outcome !== 'expire-no-effect' &&
+        outcome !== 'expire-settled-effect' &&
+        outcome !== 'cancel')
+    )
+      return undefined;
+    ids.add(invocationId);
+    invocations.push({
+      invocationId,
+      permitGeneration: permitGeneration as number,
+      outcome,
+    });
+  }
+  return isPathSafeId(selected) && ids.has(selected)
+    ? { invocationId: selected, settlement: { digest, invocations } }
+    : undefined;
 }
 
 // One entry per suspended step is the stored record's key, so settling an entry

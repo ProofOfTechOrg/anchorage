@@ -510,3 +510,69 @@ describe('lifecycle metadata compatibility', () => {
     expect(error).not.toHaveProperty('status');
   });
 });
+
+describe('close-pending lifecycle', () => {
+  const invocation = {
+    invocationId: 'invocation-1',
+    permitGeneration: 2,
+    dispatchEpoch: 1,
+    deadlineAt: 900,
+    expired: false,
+  };
+  const pending = (closeHold: unknown, version = 2) => ({
+    version,
+    revision: 3,
+    transitionIntent: {
+      status: 'cancelled',
+      requestedAt: 100,
+      replayPrincipals: [{ kind: 'human', id: 'owner-1' }],
+      ...(closeHold === undefined ? {} : { closeHold }),
+    },
+  });
+  const hold = { heldAt: 110, invocations: [invocation] };
+
+  it('keeps a stored hold under version 2', () => {
+    expect(parseRunLifecycle(pending(hold))).toStrictEqual(pending(hold));
+  });
+
+  it.each([
+    ['version 2 without a hold', pending(undefined)],
+    ['a hold under version 1', pending(hold, 1)],
+    ['no invocations', pending({ ...hold, invocations: [] })],
+    ['a negative hold time', pending({ ...hold, heldAt: -1 })],
+    [
+      'a repeated invocation',
+      pending({ ...hold, invocations: [invocation, invocation] }),
+    ],
+    ...(
+      [
+        ['invocationId', 'a/b'],
+        ['permitGeneration', 0],
+        ['dispatchEpoch', 4],
+        ['deadlineAt', 0],
+        ['expired', 'no'],
+      ] as const
+    ).map(([field, value]): [string, unknown] => [
+      `a malformed ${field}`,
+      pending({ ...hold, invocations: [{ ...invocation, [field]: value }] }),
+    ]),
+  ])('refuses %s', (_label, stored) => {
+    expect(() => parseRunLifecycle(stored)).toThrow(
+      'stored run lifecycle is malformed',
+    );
+  });
+
+  it('ends under version 1 with the settlement and without the hold', () => {
+    const settlement = { digest: 'a'.repeat(64), settledAt: 190 };
+    const ended = projectTerminalLifecycle(
+      parseRunLifecycle(pending(hold)),
+      'cancelled',
+      200,
+      [{ kind: 'human', id: 'owner-1' }],
+      settlement,
+    );
+    expect(ended.version).toBe(1);
+    expect(ended).not.toHaveProperty('transitionIntent');
+    expect(parseRunLifecycle(ended)?.terminal?.settlement).toEqual(settlement);
+  });
+});
