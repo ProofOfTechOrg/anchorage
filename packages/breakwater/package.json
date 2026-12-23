@@ -33,6 +33,7 @@
     "./rbac": "./dist/rbac/index.js",
     "./audit": "./dist/audit/index.js",
     "./connector-sdk": "./dist/connector-sdk/index.js",
+    "./egress-fetch": "./dist/egress-fetch/index.js",
     "./agent-cli": "./dist/agent-cli/index.js",
     "./package.json": "./package.json"
   },

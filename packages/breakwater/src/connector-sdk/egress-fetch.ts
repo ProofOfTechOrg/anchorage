@@ -8,12 +8,29 @@ import {
   type ConnectorDenialMetadata,
   captureConnectorDenialMetadata,
 } from '../connector-decision.js';
-import { readFrozenList } from '../host-input.js';
+import {
+  describeEntry,
+  readFrozenList,
+  readNumberInRange,
+} from '../host-input.js';
 import {
   assertEgressHostList,
   domainAllowed,
+  endsInNumber,
+  isEgressHostEntry,
+  matchingDomainEntry,
   normalizeDomain,
 } from '../policy-engine/tool-policy.js';
+import {
+  discard,
+  type EgressBoundCode,
+  EgressExchange,
+  type EgressOutcome,
+  type EgressTerminalReason,
+  requireGlobal,
+} from './egress-exchange.js';
+
+export type { EgressTerminalReason } from './egress-exchange.js';
 
 /** Response headers subset the guard and its callers read. */
 export interface EgressResponseHeaders {
@@ -26,7 +43,9 @@ export interface EgressResponseHeaders {
  * implementation provides. The guard returns the base fetch's response
  * OBJECT untouched, so a connector needing more (streaming body, clone) can
  * safely cast back to its own runtime's Response type — the underlying value
- * IS that Response, nothing is wrapped or consumed.
+ * IS that Response, nothing is wrapped or consumed. Under `maxRequestBytes`,
+ * `maxResponseBytes`, `timeoutMs` or `onDecision` a response with a body is
+ * instead a new platform Response over a metered copy of that body.
  */
 export interface EgressResponse {
   /** Numeric HTTP status code. */
@@ -80,7 +99,7 @@ export interface EgressRequestInit {
 
 // Spread copies only own enumerable members; Requests and class instances carry
 // request-init members on their prototypes.
-const REQUEST_INIT_MEMBERS = [
+const STANDARD_INIT_MEMBERS = [
   'method',
   'headers',
   'body',
@@ -96,9 +115,13 @@ const REQUEST_INIT_MEMBERS = [
   'window',
   'duplex',
   'priority',
-  'cf',
-  'fetcher',
-  'encodeResponseBody',
+] as const;
+
+const WORKERS_INIT_MEMBERS = ['cf', 'fetcher', 'encodeResponseBody'] as const;
+
+const REQUEST_INIT_MEMBERS = [
+  ...STANDARD_INIT_MEMBERS,
+  ...WORKERS_INIT_MEMBERS,
 ] as const;
 
 function forwardedInit(init: EgressRequestInit | undefined): EgressRequestInit {
@@ -110,6 +133,31 @@ function forwardedInit(init: EgressRequestInit | undefined): EgressRequestInit {
     if (value !== undefined) (snapshot as Record<string, unknown>)[key] = value;
   }
   return snapshot;
+}
+
+// The snapshot under strictInit: no other member is read.
+function standardInit(init: EgressRequestInit | undefined): EgressRequestInit {
+  const snapshot: Record<string, unknown> = {};
+  if (init == null) return snapshot;
+  for (const key of STANDARD_INIT_MEMBERS) {
+    const value = init[key];
+    if (value !== undefined) snapshot[key] = value;
+  }
+  return snapshot;
+}
+
+const STANDARD_INIT_MEMBER_SET: ReadonlySet<string> = new Set(
+  STANDARD_INIT_MEMBERS,
+);
+
+// `cf` and its siblings can sit on a Request's prototype, where Object.keys
+// does not see them.
+function hasNonstandardMember(init: EgressRequestInit | undefined): boolean {
+  if (init == null) return false;
+  return (
+    Object.keys(init).some((key) => !STANDARD_INIT_MEMBER_SET.has(key)) ||
+    WORKERS_INIT_MEMBERS.some((key) => init[key] !== undefined)
+  );
 }
 
 /**
@@ -161,14 +209,73 @@ type EgressDecisionMetadata = Extract<
   { code: NonNullable<EgressDenial['code']> }
 >;
 
-/** Code-specific metadata for an operational redirect refusal. */
+/**
+ * What the guard decided about one hop, before the transport ran for it.
+ * Fields name the destination and never the path, query, headers or body.
+ */
+export interface EgressHopRecord {
+  /** Record discriminator. */
+  readonly kind: 'hop';
+  /** One-based number of the call on this guard; joins a call's records. */
+  readonly call: number;
+  /** Whether the guard let the hop reach the transport. */
+  readonly decision: 'allowed' | 'denied';
+  /** Stable refusal code, or `null` when allowed. */
+  readonly code: NonNullable<EgressDenial['code']> | null;
+  /**
+   * Normalized allow or deny entry that decided the hop, or `null` when no
+   * entry did.
+   */
+  readonly rule: string | null;
+  /** Normalized hostname, or `null` when the URL was invalid. */
+  readonly host: string | null;
+  /** Effective port, or `null` when the URL was invalid or names none. */
+  readonly port: number | null;
+  /** URL scheme without its colon, or `null` when the URL was invalid. */
+  readonly scheme: string | null;
+  /**
+   * Uppercase method, or `null` when it is not an HTTP token of at most 32
+   * characters.
+   */
+  readonly method: string | null;
+  /** Zero for the initial request, or the one-based redirect hop number. */
+  readonly hop: number;
+}
+
+/**
+ * How one guarded call ended. The destination fields describe its last hop,
+ * and `code` names the refusal that ended it, a bound included.
+ */
+export interface EgressCompletionRecord extends Omit<EgressHopRecord, 'kind'> {
+  /** Record discriminator. */
+  readonly kind: 'completion';
+  /** Why the call ended. */
+  readonly reason: EgressTerminalReason;
+  /**
+   * Request body bytes handed to the transport, summed over hops, or `null`
+   * when a body's length could not be measured.
+   */
+  readonly bytesSent: number | null;
+  /** Response body bytes read from the transport for the caller. */
+  readonly bytesReceived: number;
+  /** Milliseconds from the start of the call to its end. */
+  readonly durationMs: number;
+}
+
+/** One entry of the evidence {@link EgressFetchOptions.onDecision} receives. */
+export type EgressDecisionRecord = EgressHopRecord | EgressCompletionRecord;
+
+/** Code-specific metadata for an operational redirect or bound refusal. */
 export type EgressGuardMetadata = Extract<
   ConnectorDenialMetadata,
   {
     code:
       | 'EGRESS_REDIRECT_UNVERIFIABLE'
       | 'EGRESS_REDIRECT_LIMIT_EXCEEDED'
-      | 'EGRESS_REDIRECT_BODY_UNREPLAYABLE';
+      | 'EGRESS_REDIRECT_BODY_UNREPLAYABLE'
+      | 'EGRESS_REQUEST_BODY_TOO_LARGE'
+      | 'EGRESS_RESPONSE_BODY_TOO_LARGE'
+      | 'EGRESS_TIMEOUT';
   }
 >;
 
@@ -211,9 +318,9 @@ export class EgressDeniedError extends Error {
   }
 }
 
-/** A redirect refusal that retains the guard's TypeError boundary. */
+/** A redirect or bound refusal that retains the guard's TypeError boundary. */
 export class EgressGuardError extends TypeError {
-  /** Structural discriminator for an operational redirect refusal. */
+  /** Structural discriminator for an operational redirect or bound refusal. */
   readonly kind = 'egress-guard';
   /** Stable refusal code. */
   readonly code: EgressGuardMetadata['code'];
@@ -252,6 +359,66 @@ export interface EgressFetchOptions {
   maxRedirects?: number;
   /** Additional credential header names to strip on followed redirects. */
   credentialHeaders?: readonly string[];
+  /**
+   * Refuse a URL whose parsed host is an IP address, on the first request and
+   * every hop, with `EGRESS_IP_LITERAL_DENIED`. The URL parser has already
+   * turned decimal, hexadecimal, octal and short IPv4 forms into dotted form.
+   * An allowlist entry that names an address is refused at construction. A
+   * DNS name that resolves to a private address is not detected.
+   */
+  denyIpLiterals?: boolean;
+  /**
+   * Hosts refused with `EGRESS_HOST_DENYLISTED` even when `allowedHosts`
+   * admits them, on the first request and every hop: exact
+   * ('api.example.com'), subdomains only ('*.example.com'), or the apex and
+   * its subdomains ('**.example.com').
+   */
+  deniedHosts?: readonly string[];
+  /**
+   * Effective ports the first request and every hop may use; any other is
+   * refused with `EGRESS_PORT_NOT_ALLOWED`. An omitted URL port counts as 80
+   * for HTTP or 443 for HTTPS. An empty list refuses every port.
+   */
+  allowedPorts?: readonly number[];
+  /**
+   * Cap on each request body, in bytes. A body of known length, or a stream
+   * whose `content-length` header declares one, is refused before sending. A
+   * stream is counted as the transport reads it, and passing the cap aborts
+   * the call. Refusals carry `EGRESS_REQUEST_BODY_TOO_LARGE`. A body that is
+   * not a string, bytes, Blob, URLSearchParams or ReadableStream is refused
+   * with `EGRESS_INPUT_INVALID`. A stream without a `content-length` header is
+   * sent chunked.
+   */
+  maxRequestBytes?: number;
+  /**
+   * Cap on the response body, in bytes as the caller reads them, after any
+   * decompression by the transport. Passing it errors the caller's read with
+   * `EGRESS_RESPONSE_BODY_TOO_LARGE` and cancels the upstream body.
+   */
+  maxResponseBytes?: number;
+  /**
+   * Total time for the call in milliseconds, across every hop and until the
+   * response body is read to its end, at most 2^31-1. Passing it rejects the
+   * call, or errors the caller's body read, with `EGRESS_TIMEOUT`.
+   */
+  timeoutMs?: number;
+  /**
+   * Receives one record per hop, before its request is sent, and one when the
+   * call ends. A call whose response body is neither read to its end nor
+   * cancelled ends at `timeoutMs`, or never without one. The callback is
+   * synchronous: a throw on a hop record stops the call before that hop is
+   * sent, and a throw on the completion record is discarded.
+   */
+  onDecision?: (record: EgressDecisionRecord) => void;
+  /**
+   * Limit `init` to the standard fetch members, and its headers to those a
+   * client may forward. 'drop' leaves out Workers members (`cf`, `fetcher`,
+   * `encodeResponseBody`), unknown members, `Host`, hop-by-hop headers and the
+   * headers `Connection` names. 'refuse' denies the call with
+   * `EGRESS_INPUT_INVALID` when any is present; a Workers `Request` passed as
+   * `init` can carry `cf` and `Host`, so use 'drop' for one.
+   */
+  strictInit?: 'drop' | 'refuse';
 }
 
 // Internal view of the base fetch: what the guard actually sends and the
@@ -282,16 +449,6 @@ interface HeadersLike {
 }
 
 type HeadersConstructor = new (init?: unknown) => HeadersLike;
-
-function requireGlobal<T>(name: 'URL' | 'Headers'): T {
-  const ctor = (globalThis as Record<string, unknown>)[name];
-  if (typeof ctor !== 'function') {
-    throw new Error(
-      `egressFetch requires the ${name} global (Workers, Node >= 18, or a browser)`,
-    );
-  }
-  return ctor as T;
-}
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -328,6 +485,147 @@ export function isCredentialHeaderName(value: unknown): value is string {
   );
 }
 
+// `Host` and the hop-by-hop headers of RFC 9110 section 7.6.1, with the
+// proxy headers RFC 2616 listed among them.
+const CONNECTION_HEADER_NAMES = [
+  'host',
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+] as const;
+
+function connectionHeaderNames(headers: HeadersLike): readonly string[] {
+  const named = (headers.get('connection') ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter(isCredentialHeaderName);
+  return [...CONNECTION_HEADER_NAMES, ...named];
+}
+
+function declaredLength(headers: HeadersLike): number | undefined {
+  const value = headers.get('content-length');
+  return value !== null && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+// The method is caller text, so only a short HTTP token reaches a record.
+function recordedMethod(method: unknown): string | null {
+  if (method === undefined || method === null) return 'GET';
+  return isCredentialHeaderName(method) && method.length <= 32
+    ? method.toUpperCase()
+    : null;
+}
+
+// What a call's records are built from, updated as the call moves on.
+interface CallTrace {
+  readonly call: number;
+  readonly init: EgressRequestInit | undefined;
+  url: UrlLike | undefined;
+  hop: number;
+  // Undefined until init is read; a refused URL leaves init unread.
+  method: string | null | undefined;
+  code: NonNullable<EgressDenial['code']> | null;
+  rule: string | null;
+}
+
+function traceMethod(trace: CallTrace): string | null {
+  if (trace.method === undefined) {
+    try {
+      trace.method = recordedMethod(trace.init?.method);
+    } catch {
+      // A throwing getter on init leaves the method unknown.
+      trace.method = null;
+    }
+  }
+  return trace.method;
+}
+
+function recordFields(trace: CallTrace): Omit<EgressHopRecord, 'kind'> {
+  const { url } = trace;
+  let port: number | null = null;
+  if (url !== undefined) {
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      port = effectivePort(url);
+    } else if (url.port !== '') {
+      port = Number(url.port);
+    }
+  }
+  return {
+    call: trace.call,
+    decision: trace.code === null ? 'allowed' : 'denied',
+    code: trace.code,
+    rule: trace.rule,
+    host: url === undefined ? null : normalizeDomain(url.hostname),
+    port,
+    scheme: url === undefined ? null : url.protocol.slice(0, -1),
+    method: traceMethod(trace),
+    hop: trace.hop,
+  };
+}
+
+const BOUND_MESSAGES: Readonly<Record<EgressBoundCode, string>> = {
+  EGRESS_REQUEST_BODY_TOO_LARGE:
+    'egressFetch: the request body exceeds maxRequestBytes',
+  EGRESS_RESPONSE_BODY_TOO_LARGE:
+    'egressFetch: the response body exceeds maxResponseBytes',
+  EGRESS_TIMEOUT: 'egressFetch: the call exceeded timeoutMs',
+};
+
+function guardError(
+  trace: CallTrace,
+  message: string,
+  code: EgressGuardMetadata['code'],
+): EgressGuardError {
+  const { url, hop } = trace;
+  return new EgressGuardError(message, {
+    code,
+    details: {
+      host: url === undefined ? null : normalizeDomain(url.hostname),
+      hop,
+    },
+  });
+}
+
+interface DenyRule {
+  readonly entry: string;
+  readonly hosts: readonly string[];
+}
+
+function readDenyRule(entry: unknown, index: number): DenyRule {
+  if (typeof entry !== 'string') {
+    throw new TypeError(
+      `egressFetch: deniedHosts entry ${index} must be a string (got ${describeEntry(entry)})`,
+    );
+  }
+  const withApex = entry.startsWith('**.');
+  const apex = entry.slice(3);
+  const hosts = withApex ? [apex, `*.${apex}`] : [entry];
+  if (!hosts.every(isEgressHostEntry)) {
+    throw new TypeError(
+      `egressFetch: denied host '${entry}' must be a bare hostname ('api.example.com'), wildcard ('*.example.com') or wildcard with its apex ('**.example.com')`,
+    );
+  }
+  return { entry: normalizeDomain(entry), hosts: hosts.map(normalizeDomain) };
+}
+
+// setTimeout runs a delay above this at once instead of waiting it out.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+function readByteCap(name: string, value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  return readNumberInRange(
+    `egressFetch: ${name}`,
+    value,
+    (bytes) => Number.isSafeInteger(bytes) && bytes >= 0,
+    'a non-negative safe integer',
+  );
+}
+
 // A one-shot body — a ReadableStream (getReader) or a Node Readable /
 // async-iterable (Symbol.asyncIterator) — can be sent exactly once; re-sending
 // it across a 307/308 hop would silently transmit an empty body. Buffered
@@ -352,11 +650,8 @@ function isOneShotBody(body: unknown): boolean {
 // the pool and an unbounded 3xx body can stay live indefinitely. cancel()
 // releases the connection WITHOUT draining the body. EgressResponse omits
 // `body`, so the stream is reached structurally.
-// cancel() is best-effort and guarded on both axes: a conformant stream
-// cancel() rejects when locked/errored (swallowed via .catch), and an injected
-// vendor body (the policies.fetch transport seam) could supply a cancel() that
-// throws synchronously (swallowed via try/catch) — so disposal never masks the
-// real result or a propagating throw, nor surfaces as an unhandled rejection.
+// discard() holds the cancel() to best effort: a locked or errored stream
+// rejects, and an injected vendor body can throw.
 function releaseResponse(response: EgressResponse): void {
   const body = (response as { readonly body?: unknown }).body;
   if (
@@ -366,18 +661,23 @@ function releaseResponse(response: EgressResponse): void {
   ) {
     return;
   }
-  try {
-    Promise.resolve((body as { cancel(): unknown }).cancel()).catch(() => {});
-  } catch {
-    // cancel() threw synchronously; disposal is best-effort — nothing to do.
-  }
+  discard(body as { cancel(): unknown });
+}
+
+// workerd carries an accepted WebSocket on the response beside a null body.
+function switchedProtocols(response: EgressResponse): boolean {
+  const { webSocket } = response as { readonly webSocket?: unknown };
+  return response.status === 101 || (webSocket ?? null) !== null;
 }
 
 /**
  * Wrap a fetch so every request — redirect hops included — must resolve to
  * an allowed host (exact or `*.wildcard`) over http(s), or the call throws
  * before the base fetch is invoked. An empty allowlist denies everything: no
- * declared egress means no network.
+ * declared egress means no network. The options add an IP-literal ban, a deny
+ * list, a port list, byte and time bounds, and decision records. A byte or time
+ * bound also refuses a protocol upgrade with `EGRESS_INPUT_INVALID`, because an
+ * upgraded connection such as a WebSocket carries no body to meter.
  */
 export function egressFetch(
   allowedHosts: readonly string[],
@@ -409,6 +709,75 @@ export function egressFetch(
   // Normalize the allowlist ONCE per guard; only the incoming host is
   // normalized per hop (checkUrl).
   const normalizedHosts = hosts.map(normalizeDomain);
+  const denyIpLiterals: unknown = options.denyIpLiterals;
+  if (denyIpLiterals !== undefined && typeof denyIpLiterals !== 'boolean') {
+    throw new TypeError(
+      `egressFetch: denyIpLiterals must be a boolean (got ${describeEntry(denyIpLiterals)})`,
+    );
+  }
+  if (denyIpLiterals) {
+    const address = normalizedHosts.find(endsInNumber);
+    if (address !== undefined) {
+      throw new TypeError(
+        `egressFetch: allowed host '${address}' names an IP address, which denyIpLiterals refuses`,
+      );
+    }
+  }
+  const deniedHosts = options.deniedHosts;
+  const denyRules =
+    deniedHosts === undefined
+      ? []
+      : readFrozenList('egressFetch: deniedHosts', deniedHosts, readDenyRule);
+  const portList = options.allowedPorts;
+  const allowedPorts =
+    portList === undefined
+      ? undefined
+      : new Set(
+          readFrozenList('egressFetch: allowedPorts', portList, (port, index) =>
+            readNumberInRange(
+              `egressFetch: allowedPorts entry ${index}`,
+              port,
+              (value) => Number.isInteger(value) && value >= 1 && value <= 65535,
+              'an integer from 1 to 65535',
+            ),
+          ),
+        );
+  const maxRequestBytes = readByteCap(
+    'maxRequestBytes',
+    options.maxRequestBytes,
+  );
+  const maxResponseBytes = readByteCap(
+    'maxResponseBytes',
+    options.maxResponseBytes,
+  );
+  const timeout: unknown = options.timeoutMs;
+  const timeoutMs =
+    timeout === undefined
+      ? undefined
+      : readNumberInRange(
+          'egressFetch: timeoutMs',
+          timeout,
+          (value) =>
+            Number.isInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS,
+          `an integer from 1 to ${MAX_TIMEOUT_MS}`,
+        );
+  const onDecision = options.onDecision;
+  if (onDecision !== undefined && typeof onDecision !== 'function') {
+    throw new TypeError('egressFetch: onDecision must be a function');
+  }
+  const strictInit = options.strictInit;
+  if (
+    strictInit !== undefined &&
+    strictInit !== 'drop' &&
+    strictInit !== 'refuse'
+  ) {
+    throw new TypeError("egressFetch: strictInit must be 'drop' or 'refuse'");
+  }
+  const bounded =
+    maxRequestBytes !== undefined ||
+    maxResponseBytes !== undefined ||
+    timeoutMs !== undefined;
+  const metered = bounded || onDecision !== undefined;
   const UrlCtor = requireGlobal<UrlConstructor>('URL');
   const denied: (denial: AuthoredEgressDenial) => Error =
     options.denied ?? ((denial: EgressDenial) => new EgressDeniedError(denial));
@@ -435,13 +804,72 @@ export function egressFetch(
         }
         return globalFetch(input, init);
       };
+  let calls = 0;
 
-  function checkUrl(raw: string, hop: number, from?: UrlLike): UrlLike {
+  function recordHop(trace: CallTrace): void {
+    onDecision?.(Object.freeze({ kind: 'hop', ...recordFields(trace) }));
+  }
+
+  function recordCompletion(trace: CallTrace, outcome: EgressOutcome): void {
+    if (onDecision === undefined) return;
+    try {
+      onDecision(
+        Object.freeze({
+          kind: 'completion',
+          ...recordFields(trace),
+          ...outcome,
+        }),
+      );
+    } catch {
+      // The call is over and can end inside a timer or an abort listener, where
+      // a throw would reach no caller.
+    }
+  }
+
+  function refuse(
+    trace: CallTrace,
+    denial: AuthoredEgressDenial,
+    rule: string | null = null,
+  ): Error {
+    trace.code = denial.code;
+    trace.rule = rule;
+    recordHop(trace);
+    return denied(denial);
+  }
+
+  function refuseRedirect(
+    trace: CallTrace,
+    message: string,
+    code: EgressGuardMetadata['code'],
+  ): EgressGuardError {
+    trace.code = code;
+    trace.rule = null;
+    recordHop(trace);
+    return guardError(trace, message, code);
+  }
+
+  function refuseBound(
+    trace: CallTrace,
+    code: EgressBoundCode,
+  ): EgressGuardError {
+    trace.code = code;
+    trace.rule = null;
+    return guardError(trace, BOUND_MESSAGES[code], code);
+  }
+
+  function checkUrl(
+    raw: string,
+    hop: number,
+    trace: CallTrace,
+    from?: UrlLike,
+  ): UrlLike {
+    trace.hop = hop;
     let url: UrlLike;
     try {
       url = from ? new UrlCtor(raw, from.href) : new UrlCtor(raw);
     } catch {
-      throw denied({
+      trace.url = undefined;
+      throw refuse(trace, {
         code: hop === 0 ? 'EGRESS_URL_INVALID' : 'EGRESS_REDIRECT_URL_INVALID',
         host: null,
         reason:
@@ -451,8 +879,9 @@ export function egressFetch(
         hop,
       });
     }
+    trace.url = url;
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw denied({
+      throw refuse(trace, {
         code:
           hop === 0
             ? 'EGRESS_SCHEME_NOT_ALLOWED'
@@ -462,8 +891,36 @@ export function egressFetch(
         hop,
       });
     }
-    if (!domainAllowed(normalizeDomain(url.hostname), normalizedHosts)) {
-      throw denied({
+    // The parser returns IPv6 in brackets and IPv4 as dotted decimal; any other
+    // host ending in a number is no DNS name either.
+    if (
+      denyIpLiterals &&
+      (url.hostname.startsWith('[') || endsInNumber(url.hostname))
+    ) {
+      throw refuse(trace, {
+        code: 'EGRESS_IP_LITERAL_DENIED',
+        host: url.hostname,
+        reason: `host '${url.hostname}' is an IP address`,
+        hop,
+      });
+    }
+    const host = normalizeDomain(url.hostname);
+    const denyRule = denyRules.find((rule) => domainAllowed(host, rule.hosts));
+    if (denyRule !== undefined) {
+      throw refuse(
+        trace,
+        {
+          code: 'EGRESS_HOST_DENYLISTED',
+          host: url.hostname,
+          reason: `host '${url.hostname}' is in the denied egress hosts`,
+          hop,
+        },
+        denyRule.entry,
+      );
+    }
+    const allowRule = matchingDomainEntry(host, normalizedHosts);
+    if (allowRule === undefined) {
+      throw refuse(trace, {
         code:
           hop === 0
             ? 'EGRESS_HOST_NOT_DECLARED'
@@ -473,10 +930,25 @@ export function egressFetch(
         hop,
       });
     }
+    trace.rule = allowRule;
+    const port = effectivePort(url);
+    if (allowedPorts !== undefined && !allowedPorts.has(port)) {
+      throw refuse(trace, {
+        code: 'EGRESS_PORT_NOT_ALLOWED',
+        host: url.hostname,
+        reason: `port ${port} is not in the allowed egress ports`,
+        hop,
+      });
+    }
     return url;
   }
 
-  function refuseUnsafeHop(from: UrlLike, next: UrlLike, hop: number): void {
+  function refuseUnsafeHop(
+    from: UrlLike,
+    next: UrlLike,
+    hop: number,
+    trace: CallTrace,
+  ): void {
     const fromPort = effectivePort(from);
     const nextPort = effectivePort(next);
     const downgrade = from.protocol === 'https:' && next.protocol === 'http:';
@@ -486,7 +958,7 @@ export function egressFetch(
       next.protocol === 'https:' &&
       nextPort === 443;
     if (downgrade || (fromPort !== nextPort && !defaultUpgrade)) {
-      throw denied({
+      throw refuse(trace, {
         code: downgrade
           ? 'EGRESS_REDIRECT_SCHEME_DOWNGRADE'
           : 'EGRESS_REDIRECT_PORT_CHANGED',
@@ -497,7 +969,99 @@ export function egressFetch(
     }
   }
 
-  return async function guardedFetch(input, init) {
+  function refuseInit(trace: CallTrace, url: UrlLike, reason: string): Error {
+    return refuse(trace, {
+      code: 'EGRESS_INPUT_INVALID',
+      host: url.hostname,
+      reason,
+      hop: trace.hop,
+    });
+  }
+
+  // Normalize init.headers once: an iterable initializer can be read only once.
+  function checkedHeaders(
+    initializer: unknown,
+    trace: CallTrace,
+    url: UrlLike,
+  ): HeadersLike {
+    const HeadersCtor = requireGlobal<HeadersConstructor>('Headers');
+    const headers = new HeadersCtor(initializer);
+    if (strictInit !== undefined) {
+      const names = connectionHeaderNames(headers);
+      if (
+        strictInit === 'refuse' &&
+        names.some((name) => headers.get(name) !== null)
+      ) {
+        throw refuseInit(
+          trace,
+          url,
+          'init.headers carries Host or a hop-by-hop header',
+        );
+      }
+      for (const name of names) headers.delete(name);
+    }
+    if (bounded && headers.get('upgrade') !== null) {
+      throw refuseInit(
+        trace,
+        url,
+        'init.headers asks for a protocol upgrade, which no bound can meter',
+      );
+    }
+    return headers;
+  }
+
+  async function send(
+    url: UrlLike,
+    init: EgressRequestInit,
+    trace: CallTrace,
+    exchange: EgressExchange | undefined,
+  ): Promise<EgressResponse> {
+    if (exchange === undefined) return base(url.href, init);
+    exchange.throwIfStopped();
+    const body = init.body ?? null;
+    const admitted = exchange.admitBody(
+      body,
+      declaredLength(init.headers as HeadersLike),
+    );
+    if (admitted.status === 'too-large') {
+      const error = refuseBound(trace, 'EGRESS_REQUEST_BODY_TOO_LARGE');
+      recordHop(trace);
+      throw error;
+    }
+    if (admitted.status === 'unmeasurable') {
+      throw refuseInit(
+        trace,
+        url,
+        'the length of init.body cannot be measured — send a string, bytes, Blob, URLSearchParams or ReadableStream',
+      );
+    }
+    recordHop(trace);
+    const hopInit: EgressRequestInit = { ...init, signal: exchange.signal };
+    if (admitted.body !== body) hopInit.body = admitted.body;
+    const response = await exchange.send(
+      () => base(url.href, hopInit),
+      releaseResponse,
+    );
+    if (bounded && switchedProtocols(response)) {
+      releaseResponse(response);
+      trace.code = 'EGRESS_INPUT_INVALID';
+      trace.rule = null;
+      throw denied({
+        code: 'EGRESS_INPUT_INVALID',
+        host: url.hostname,
+        reason: 'the response switched protocols, which no bound can meter',
+        hop: trace.hop,
+      });
+    }
+    return response;
+  }
+
+  async function follow(
+    input: Parameters<EgressGuardedFetch>[0],
+    init: EgressRequestInit | undefined,
+    trace: CallTrace,
+    exchange: EgressExchange | undefined,
+  ): Promise<EgressResponse> {
     const raw =
       typeof input === 'string'
         ? input
@@ -505,7 +1069,7 @@ export function egressFetch(
           ? input.href
           : undefined;
     if (raw === undefined) {
-      throw denied({
+      throw refuse(trace, {
         code: 'EGRESS_INPUT_INVALID',
         host: null,
         reason:
@@ -513,8 +1077,17 @@ export function egressFetch(
         hop: 0,
       });
     }
-    let url = checkUrl(raw, 0);
-    const requestInit = forwardedInit(init);
+    let url = checkUrl(raw, 0, trace);
+    const requestInit =
+      strictInit === undefined ? forwardedInit(init) : standardInit(init);
+    trace.method = recordedMethod(requestInit.method);
+    if (strictInit === 'refuse' && hasNonstandardMember(init)) {
+      throw refuseInit(
+        trace,
+        url,
+        'init carries a member outside the standard fetch set',
+      );
+    }
     // Reading the mode once and always sending 'manual' prevents conversion or
     // a changing getter from making the base follow a hop without a check.
     const mode: unknown = requestInit.redirect;
@@ -524,21 +1097,30 @@ export function egressFetch(
       mode !== 'manual' &&
       mode !== 'error'
     ) {
-      throw denied({
-        code: 'EGRESS_INPUT_INVALID',
-        host: url.hostname,
-        reason: "init.redirect must be 'follow', 'manual' or 'error'",
-        hop: 0,
-      });
+      throw refuseInit(
+        trace,
+        url,
+        "init.redirect must be 'follow', 'manual' or 'error'",
+      );
+    }
+    if (exchange !== undefined && !exchange.link(requestInit.signal)) {
+      throw refuseInit(trace, url, 'init.signal must be an AbortSignal');
+    }
+    // An aborted signal has ended the call, so no hop record may follow.
+    exchange?.throwIfStopped();
+    if (strictInit !== undefined || metered) {
+      requestInit.headers = checkedHeaders(requestInit.headers, trace, url);
     }
     // A malformed method can throw during normalization before a request is sent.
     let method = (requestInit.method ?? 'GET').toUpperCase();
     let body = requestInit.body ?? null;
     let headers: HeadersLike | undefined; // built on the first hop only
-    let response = await base(url.href, {
-      ...requestInit,
-      redirect: 'manual',
-    });
+    let response = await send(
+      url,
+      { ...requestInit, redirect: 'manual' },
+      trace,
+      exchange,
+    );
     if (mode === 'manual') return response;
     if (mode === 'error') {
       // workerd refuses 'error'; fetch rejects redirect statuses even without
@@ -555,12 +1137,11 @@ export function egressFetch(
     for (let hop = 1; ; hop++) {
       if (response.status === 0) {
         releaseResponse(response);
-        throw new EgressGuardError(
+        trace.hop = hop;
+        throw refuseRedirect(
+          trace,
           'egressFetch: received an opaque redirect (status 0) whose Location cannot be read — this guard cannot verify the hop, so it fails closed; on a browser use redirect: "manual" and handle the 3xx yourself',
-          {
-            code: 'EGRESS_REDIRECT_UNVERIFIABLE',
-            details: { host: normalizeDomain(url.hostname), hop },
-          },
+          'EGRESS_REDIRECT_UNVERIFIABLE',
         );
       }
       if (!REDIRECT_STATUSES.has(response.status)) return response;
@@ -569,42 +1150,65 @@ export function egressFetch(
       const status = response.status;
       releaseResponse(response);
       if (hop > maxRedirects) {
-        throw new EgressGuardError(
+        trace.hop = hop;
+        throw refuseRedirect(
+          trace,
           `egressFetch: exceeded ${maxRedirects} redirects`,
-          {
-            code: 'EGRESS_REDIRECT_LIMIT_EXCEEDED',
-            details: { host: normalizeDomain(url.hostname), hop },
-          },
+          'EGRESS_REDIRECT_LIMIT_EXCEEDED',
         );
       }
-      const nextUrl = checkUrl(location, hop, url);
-      refuseUnsafeHop(url, nextUrl, hop);
+      const nextMethod = redirectMethod(status, method);
+      trace.method = recordedMethod(nextMethod);
+      const nextUrl = checkUrl(location, hop, trace, url);
+      refuseUnsafeHop(url, nextUrl, hop, trace);
       headers ??= new (requireGlobal<HeadersConstructor>('Headers'))(
         requestInit.headers,
       );
-      const nextMethod = redirectMethod(status, method);
       if (nextMethod !== method) {
         body = null;
         for (const name of BODY_HEADER_NAMES) headers.delete(name);
       } else if (body !== null && isOneShotBody(body)) {
-        throw new EgressGuardError(
+        throw refuseRedirect(
+          trace,
           'egressFetch: cannot follow a redirect that re-sends a one-shot (stream) body — buffer the body or handle the 3xx with redirect: "manual"',
-          {
-            code: 'EGRESS_REDIRECT_BODY_UNREPLAYABLE',
-            details: { host: normalizeDomain(nextUrl.hostname), hop },
-          },
+          'EGRESS_REDIRECT_BODY_UNREPLAYABLE',
         );
       }
       for (const name of strippedHeaderNames) headers.delete(name);
       method = nextMethod;
       url = nextUrl;
-      response = await base(url.href, {
-        ...requestInit,
-        method,
-        headers,
-        body,
-        redirect: 'manual',
-      });
+      response = await send(
+        url,
+        { ...requestInit, method, headers, body, redirect: 'manual' },
+        trace,
+        exchange,
+      );
+    }
+  }
+
+  return async function guardedFetch(input, init) {
+    calls += 1;
+    const trace: CallTrace = {
+      call: calls,
+      init,
+      url: undefined,
+      hop: 0,
+      method: undefined,
+      code: null,
+      rule: null,
+    };
+    if (!metered) return follow(input, init, trace, undefined);
+    const exchange = new EgressExchange(
+      { maxRequestBytes, maxResponseBytes, timeoutMs },
+      {
+        refuse: (code) => refuseBound(trace, code),
+        report: (outcome) => recordCompletion(trace, outcome),
+      },
+    );
+    try {
+      return exchange.receive(await follow(input, init, trace, exchange));
+    } catch (error) {
+      throw exchange.fail(error, trace.code === null ? 'failed' : 'refused');
     }
   };
 }
