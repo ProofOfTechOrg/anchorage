@@ -22,10 +22,16 @@ import {
 import type { RunSummary } from '../do-runner/index.js';
 import { ownDataCopy } from '../do-runner/own-data-copy.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import {
+  MAX_REMOTE_STEP_DISPATCH_EPOCHS,
+  type RemoteCloseSettlementResult,
+  type RunClosePending,
+} from '../do-runner/remote-step-control.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import {
   isPauseReason,
   isRunTerminalErrorCode,
+  isSettlementDigest,
 } from '../do-runner/run-lifecycle.js';
 import {
   isChildRunDepth,
@@ -167,6 +173,78 @@ export async function doWorkflowRemoteStepResume(
   throw new RunRouteError(503, 'remote step outcome is unreadable');
 }
 
+/** @internal */
+export async function doRemoteStepCloseSettlement(
+  response: DoResponseLike,
+  digest: string,
+): Promise<RemoteCloseSettlementResult> {
+  if (!response.ok)
+    throw await objectAnswerError('run-object', response, 'run');
+  const value: unknown = await response.json();
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const { kind, status, settlementDigest } = value as Record<string, unknown>;
+    if (
+      (kind === 'committed' || kind === 'replay') &&
+      (status === 'cancelled' || status === 'timed_out') &&
+      settlementDigest === digest
+    )
+      return { kind, status, settlementDigest: digest };
+  }
+  throw new RunRouteError(503, 'run close outcome is unreadable');
+}
+
+function positiveInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+/** The public copy of a pending close, or undefined when it is malformed. */
+function closePendingCopy(value: unknown): RunClosePending | undefined {
+  const { status, requestedAt, runDeadlineAt, invocations } =
+    persistedStartRecord(value);
+  if (
+    (status !== 'cancelled' && status !== 'timed_out') ||
+    typeof requestedAt !== 'number' ||
+    !Number.isFinite(requestedAt) ||
+    (runDeadlineAt !== undefined &&
+      (typeof runDeadlineAt !== 'number' || !Number.isFinite(runDeadlineAt))) ||
+    !Array.isArray(invocations) ||
+    invocations.length === 0
+  )
+    return undefined;
+  const copies: RunClosePending['invocations'] = [];
+  for (const entry of invocations) {
+    const {
+      invocationId,
+      permitGeneration,
+      dispatchEpoch,
+      deadlineAt,
+      expired,
+    } = persistedStartRecord(entry);
+    if (
+      !isPathSafeId(invocationId) ||
+      !positiveInteger(permitGeneration) ||
+      !positiveInteger(dispatchEpoch) ||
+      dispatchEpoch > MAX_REMOTE_STEP_DISPATCH_EPOCHS ||
+      !positiveInteger(deadlineAt) ||
+      typeof expired !== 'boolean'
+    )
+      return undefined;
+    copies.push({
+      invocationId,
+      permitGeneration,
+      dispatchEpoch,
+      deadlineAt,
+      expired,
+    });
+  }
+  return {
+    status,
+    requestedAt,
+    ...(runDeadlineAt === undefined ? {} : { runDeadlineAt }),
+    invocations: copies,
+  };
+}
+
 const EXECUTION_AUTHORITY_FIELDS = new Set([
   'execution',
   'startIdentity',
@@ -246,6 +324,8 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
     'result',
     'error',
     'errorEnvelope',
+    'closePending',
+    'closeSettlementDigest',
     'deadlineAt',
     'pauseRequestedAt',
     'pausedAt',
@@ -329,6 +409,13 @@ export function publicRunSummary(value: unknown, runId: string): RunSummary {
       invalid();
     summary.pausedBy = { kind, id };
   }
+  if (summary.closePending !== undefined)
+    summary.closePending = closePendingCopy(summary.closePending) ?? invalid();
+  if (
+    summary.closeSettlementDigest !== undefined &&
+    !isSettlementDigest(summary.closeSettlementDigest)
+  )
+    invalid();
   if (
     summary.suspended !== undefined &&
     (!Array.isArray(summary.suspended) ||

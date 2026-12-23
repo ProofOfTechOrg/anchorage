@@ -309,6 +309,7 @@ export {
   type WorkflowRemoteStepResumeResult,
 } from './remote-step-journal.js';
 export type {
+  RunCloseHold,
   RunEconomicOperation,
   RunLifecyclePrincipal,
   RunLifecycleState,
@@ -317,6 +318,7 @@ export type {
   RunTerminalErrorEnvelope,
   RunTerminalStatus,
 } from './run-lifecycle.js';
+export { RunCloseRefusedError } from './run-lifecycle.js';
 export { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
@@ -327,6 +329,7 @@ export type {
   RecoveredStart,
   RequestContextProvider,
   ResumeRunOptions,
+  RunCloseGuard,
   RunLeg,
   RunLifecycleBlockedReason,
   RunLifecycleCas,

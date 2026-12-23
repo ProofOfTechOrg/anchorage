@@ -3,7 +3,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { openSqlite, sqliteUnitDatabase } from '../../test-support/sqlite.js';
-import type { WorkflowRemoteStepDispatchReader } from '../agent-host/thread-topology.js';
+import {
+  createAgentThreadTopology,
+  type WorkflowRemoteStepDispatchReader,
+} from '../agent-host/thread-topology.js';
 import {
   createWorkflowRemoteStepPreRoute,
   WORKFLOW_REMOTE_STEP_ROUTE,
@@ -30,6 +33,7 @@ import {
   type RunSummary,
   startIdempotencyFor,
 } from '../do-runner/index.js';
+import { DoStatusError } from '../do-runner/do-status-error.js';
 import {
   decodeRunRequester,
   RUN_REQUESTER_HEADER,
@@ -1732,6 +1736,314 @@ describe('createFlowsafeWorker fetch pipeline', () => {
     expect(rejected.status).toBe(403);
     expect(verify).toHaveBeenCalledTimes(2);
     expect(await store.listSchedules()).toHaveLength(1);
+  });
+});
+
+describe('private workflow remote-step controls', () => {
+  const SECRET = 'private-admin-secret-00000000000001';
+  const DIGEST = 'a'.repeat(64);
+  const invocationId = 'invocation-1';
+  const runId = 'run-1';
+  const principal = { kind: 'human', id: 'ada', role: 'operator' } as const;
+  const permit = {
+    invocationId,
+    generation: 1,
+    mutationEpoch: 1,
+    transitionRevision: 1,
+    expiresAt: 9000,
+  };
+  const fence = {
+    invocationId,
+    dispatchEpoch: 1,
+    permitGeneration: 1,
+    fenceDigest: DIGEST,
+  };
+  const hold = { invocationId, permitGeneration: 1, holdDigest: DIGEST };
+  const resolution = {
+    invocationId,
+    permitGeneration: 1,
+    outcome: 'cancel',
+    digest: DIGEST,
+  };
+  const settlement = {
+    invocationId,
+    digest: DIGEST,
+    invocations: [{ invocationId, permitGeneration: 1, outcome: 'cancel' }],
+  };
+  const operations = [
+    {
+      operation: 'ticket',
+      body: { invocationId, lifetimeMs: 60_000, dispatchEpoch: 2 },
+      effect: 'issuePermit',
+      args: [invocationId, 60_000, { dispatchEpoch: 2 }],
+    },
+    {
+      operation: 'fence',
+      body: fence,
+      effect: 'fenceDispatchEpoch',
+      args: [fence],
+    },
+    {
+      operation: 'epochs',
+      body: { invocationId },
+      effect: 'readDispatchEpochs',
+      args: [invocationId],
+    },
+    {
+      operation: 'hold',
+      body: hold,
+      effect: 'holdInvocation',
+      args: [hold],
+    },
+    {
+      operation: 'resolve-hold',
+      body: resolution,
+      effect: 'resolveHold',
+      args: [resolution],
+    },
+    {
+      operation: 'read-hold',
+      body: { invocationId, permitGeneration: 1 },
+      effect: 'readHold',
+      args: [invocationId, 1],
+    },
+    {
+      operation: 'settle-close',
+      body: settlement,
+      effect: 'runObject',
+      args: [
+        'http://do/runs/wf/run-1/remote-step-close',
+        expect.objectContaining({ body: JSON.stringify(settlement) }),
+      ],
+    },
+  ] as const;
+
+  class HeldRefusal extends DoStatusError {
+    readonly status = 409;
+    override readonly reason = { code: 'REMOTE_STEP_HELD' };
+  }
+
+  function harness({ controls = true } = {}) {
+    const { env, ctx } = makeEnv();
+    env.MAINTENANCE_ADMIN_SECRET = SECRET;
+    const answer = (value: unknown) =>
+      vi.fn(async (..._args: unknown[]): Promise<unknown> => value);
+    const runObject = vi.fn(async (..._args: unknown[]) =>
+      Response.json({
+        kind: 'committed',
+        status: 'cancelled',
+        settlementDigest: DIGEST,
+      }),
+    );
+    env.RUNNER = {
+      idFromName: (name: string) => name,
+      get: () => ({ fetch: runObject }),
+    };
+    const issuePermit = answer(permit);
+    const journalControls = {
+      fenceDispatchEpoch: answer({ kind: 'fenced' }),
+      readDispatchEpochs: answer({ current: 1 }),
+      holdInvocation: answer({ kind: 'held' }),
+      resolveHold: answer({ kind: 'resolved' }),
+      readHold: answer(undefined),
+    };
+    const getWorkflow = answer({
+      targetKind: 'workflow',
+      invocationId,
+      deploymentId: 'deployment-1',
+      tablePrefix: '',
+      workflowId: 'wf',
+      runId,
+      principal,
+      stepPath: ['remote-step'],
+      suspendedAt: 1000,
+      requestDigest: 'stored-request-digest',
+      deadlineAt: 9000,
+      status: 'dispatched',
+      permitGeneration: 1,
+    });
+    const journal = {
+      deploymentId: 'deployment-1',
+      tablePrefix: '',
+      getWorkflow,
+      readWorkflowDispatchRequestJson: answer('{}'),
+      issuePermit,
+      ...(controls ? journalControls : {}),
+    } as unknown as WorkflowRemoteStepDispatchReader;
+    const worker = makeWorker({
+      preRoutes: createWorkflowRemoteStepPreRoute(
+        journal,
+        createAgentThreadTopology(
+          {
+            idFromName: (name: string) => name,
+            get: () => {
+              throw new Error('thread object is not used');
+            },
+          },
+          env.DEPLOYMENT_IDENTITY_SECRET,
+          {
+            startIdempotency: 'none',
+            executionFence: 'none',
+            workflowRemoteStepDispatch: journal,
+          },
+        ),
+      ),
+    });
+    return {
+      effects: { issuePermit, ...journalControls, runObject },
+      getWorkflow,
+      own: (id: string) =>
+        approvalStoreFactoryFor(env.DB)
+          .resources()
+          .claim('run', runId, { kind: 'human', id }),
+      send: (operation: string, body: unknown, credential?: string) =>
+        worker.fetch(
+          new Request(`http://host${WORKFLOW_REMOTE_STEP_ROUTE}/${operation}`, {
+            method: 'POST',
+            headers: credential
+              ? { authorization: `Bearer ${credential}` }
+              : {},
+            body: JSON.stringify(body),
+          }),
+          env,
+          ctx,
+        ),
+    };
+  }
+
+  it.each(
+    operations,
+  )('refuses $operation without the private credential', async ({
+    operation,
+    body,
+    effect,
+  }) => {
+    const h = harness();
+    await h.own(principal.id);
+
+    for (const credential of [undefined, 'wrong', 'tok-ada'])
+      expect((await h.send(operation, body, credential)).status).toBe(401);
+    expect(h.getWorkflow).not.toHaveBeenCalled();
+    expect(h.effects[effect]).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    operations,
+  )('refuses $operation when another principal owns the run', async ({
+    operation,
+    body,
+    effect,
+  }) => {
+    const h = harness();
+    await h.own('foreign-owner');
+
+    expect((await h.send(operation, body, SECRET)).status).toBe(404);
+    expect(h.effects[effect]).not.toHaveBeenCalled();
+  });
+
+  it.each(operations)('accepts only the exact $operation body', async ({
+    operation,
+    body,
+    effect,
+    args,
+  }) => {
+    const h = harness();
+    await h.own(principal.id);
+    const { invocationId: _omitted, ...partial } = body;
+
+    for (const malformed of [partial, { ...body, principal }])
+      expect((await h.send(operation, malformed, SECRET)).status).toBe(400);
+    expect(h.effects[effect]).not.toHaveBeenCalled();
+
+    expect((await h.send(operation, body, SECRET)).status).toBe(200);
+    expect(h.effects[effect]).toHaveBeenCalledWith(...args);
+  });
+
+  it.each(operations)('passes a coded $operation refusal through', async ({
+    operation,
+    body,
+    effect,
+  }) => {
+    const h = harness();
+    await h.own(principal.id);
+    if (effect === 'runObject')
+      h.effects.runObject.mockResolvedValueOnce(
+        Response.json(
+          { error: 'held', reason: { code: 'REMOTE_STEP_HELD' } },
+          { status: 409 },
+        ),
+      );
+    else h.effects[effect].mockRejectedValueOnce(new HeldRefusal('held'));
+
+    const response = await h.send(operation, body, SECRET);
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      reason: { code: 'REMOTE_STEP_HELD' },
+    });
+  });
+
+  it.each(
+    operations,
+  )('answers $operation after the run released its ownership', async ({
+    operation,
+    body,
+  }) => {
+    const { status } = await harness().send(operation, body, SECRET);
+
+    expect(status).toBe(operation === 'ticket' ? 404 : 200);
+  });
+
+  it('refuses a malformed dispatch epoch', async () => {
+    const h = harness();
+    await h.own(principal.id);
+
+    for (const dispatchEpoch of [0, 1.5, '2', null])
+      expect(
+        (
+          await h.send(
+            'ticket',
+            { invocationId, lifetimeMs: 60_000, dispatchEpoch },
+            SECRET,
+          )
+        ).status,
+      ).toBe(400);
+    expect(h.effects.issuePermit).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 when the journal has no control methods', async () => {
+    const h = harness({ controls: false });
+
+    expect((await h.send('hold', hold, SECRET)).status).toBe(503);
+  });
+
+  it('bounds a close settlement at 1 MiB and other bodies at 64 KiB', async () => {
+    const h = harness();
+    await h.own(principal.id);
+    const listed = (count: number) => ({
+      ...settlement,
+      invocations: Array.from({ length: count }, (_, index) => ({
+        invocationId: index === 0 ? invocationId : `invocation-${index + 1}`,
+        permitGeneration: 1,
+        outcome: 'cancel',
+      })),
+    });
+
+    expect((await h.send('settle-close', listed(1_000), SECRET)).status).toBe(
+      200,
+    );
+    expect((await h.send('settle-close', listed(20_000), SECRET)).status).toBe(
+      413,
+    );
+    expect(
+      (
+        await h.send(
+          'hold',
+          { ...hold, holdDigest: 'a'.repeat(65_536) },
+          SECRET,
+        )
+      ).status,
+    ).toBe(413);
   });
 });
 
