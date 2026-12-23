@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -121,6 +122,45 @@ try {
   ]) {
     await readFile(join(packedPackageRoot, documentation), 'utf8');
   }
+
+  // The extracted package can resolve only what is linked here, so a runtime
+  // import of @mastra/core anywhere in the leaf entry's graph fails to load.
+  // The connector-sdk rejection shows that core is out of reach.
+  await mkdir(join(packedPackageRoot, 'node_modules'));
+  await symlink(
+    join(packageRoot, 'node_modules/zod'),
+    join(packedPackageRoot, 'node_modules/zod'),
+    'dir',
+  );
+  await writeFile(
+    join(packedPackageRoot, 'leaf.mjs'),
+    `import assert from 'node:assert/strict';
+import { EgressDeniedError, egressFetch } from '@proofoftech/breakwater/egress-fetch';
+
+const records = [];
+const guarded = egressFetch(['api.example.com'], {
+  fetch: async () => new Response('ok'),
+  onDecision: (record) => records.push(record),
+});
+assert.equal(await (await guarded('https://api.example.com/')).text(), 'ok');
+await assert.rejects(guarded('https://other.example/'), EgressDeniedError);
+assert.deepEqual(
+  records.map(({ call, kind, decision }) => [call, kind, decision]),
+  [
+    [1, 'hop', 'allowed'],
+    [1, 'completion', 'allowed'],
+    [2, 'hop', 'denied'],
+    [2, 'completion', 'denied'],
+  ],
+);
+await assert.rejects(import('@proofoftech/breakwater/connector-sdk'), (error) => {
+  assert.equal(error.code, 'ERR_MODULE_NOT_FOUND');
+  assert.match(error.message, /@mastra\\/core/);
+  return true;
+});
+`,
+  );
+  run(process.execPath, ['leaf.mjs'], { cwd: packedPackageRoot });
 
   await writeFile(
     join(consumerDirectory, 'package.json'),
@@ -245,6 +285,33 @@ import {
 } from '@proofoftech/breakwater/rbac';
 import type { AuditEvent } from '@proofoftech/breakwater/audit';
 import { CODEX_CLI } from '@proofoftech/breakwater/agent-cli';
+import type { EgressDecisionRecord } from '@proofoftech/breakwater';
+import type { EgressDecisionRecord as EgressDecisionRecordFromSdk } from '@proofoftech/breakwater/connector-sdk';
+import {
+  egressFetch,
+  type EgressCompletionRecord,
+  type EgressFetchOptions,
+  type EgressHopRecord,
+  type EgressTerminalReason,
+} from '@proofoftech/breakwater/egress-fetch';
+
+const egressRecords: (EgressHopRecord | EgressCompletionRecord)[] = [];
+const egressOptions: EgressFetchOptions = {
+  denyIpLiterals: true,
+  deniedHosts: ['**.internal.example'],
+  allowedPorts: [443],
+  maxRequestBytes: 1024,
+  maxResponseBytes: 1024,
+  timeoutMs: 1000,
+  strictInit: 'drop',
+  onDecision: (record: EgressDecisionRecord) => {
+    const fromSdk: EgressDecisionRecordFromSdk = record;
+    egressRecords.push(fromSdk);
+  },
+};
+const egressReason: EgressTerminalReason = 'completed';
+void egressFetch(['api.example.com'], egressOptions);
+void egressReason;
 
 const code: AgentCliErrorCode = 'nonzero-exit';
 const posture: ConnectorEgressPosture = 'enforced';
@@ -411,6 +478,7 @@ void [legacy, store, evaluator, invocation, validation, event, unknownCode, unsa
     `import assert from 'node:assert/strict';
 import * as root from '@proofoftech/breakwater';
 import * as sdk from '@proofoftech/breakwater/connector-sdk';
+import * as egress from '@proofoftech/breakwater/egress-fetch';
 import { RequestContext } from '@mastra/core/request-context';
 import {
   AgentCliError,
@@ -454,6 +522,8 @@ for (const name of [
   'ConnectorEvaluatorError', 'ConnectorInvocationError', 'ConnectorValidationError',
   'EgressDeniedError', 'EgressGuardError', 'connectorDecisionRetryable', 'isConnectorDecisionCode',
 ]) assert.equal(root[name], sdk[name], name);
+for (const name of ['EgressDeniedError', 'EgressGuardError', 'egressFetch'])
+  assert.equal(egress[name], sdk[name], name);
 // The harness's run guards are module-scoped. ConnectorConformanceError is
 // declared in the module that holds them, so one identity here is one copy of
 // those guards behind both entry points.
