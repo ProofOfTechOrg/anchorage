@@ -384,6 +384,8 @@ interface RunClose {
    * release an invocation; `'*'` while the run is close-pending.
    */
   blockedSteps?: '*' | string[];
+  /** The latest attempt was refused by the execution fence. */
+  fenceRefused?: boolean;
 }
 
 const MAX_CLOSE_SETTLEMENT_BYTES = 1_048_576;
@@ -1830,19 +1832,21 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
 
   /**
    * Finish a cancellation or expiry that stopped before the run ended, and
-   * collect the notices of what still waits for the host.
+   * collect the notices of what still waits for the host. Answers whether a due
+   * attempt could not read the run.
    */
-  async #finishRunClose(notices: RemoteClosePendingNotice[]): Promise<void> {
+  async #finishRunClose(notices: RemoteClosePendingNotice[]): Promise<boolean> {
     const storage = this.state?.storage;
     const record = await storage?.get<RunClose>(RUN_CLOSE_KEY);
     const now = Date.now();
-    if (!storage || !record || record.nextAttemptAt > now) return;
-    const { workflowId, runId, armedAt, attempts } = record;
+    if (!storage || !record || record.nextAttemptAt > now) return false;
+    const { workflowId, runId, armedAt, attempts, fenceRefused } = record;
     // Stored before any work, so an attempt that stops or throws leaves a
     // future due time.
     await storage.put<RunClose>(RUN_CLOSE_KEY, {
       ...record,
       attempts: attempts + 1,
+      fenceRefused: false,
       nextAttemptAt:
         now +
         Math.min(RUN_CLOSE_RETRY_MS * 2 ** attempts, RUN_CLOSE_RETRY_MAX_MS),
@@ -1856,9 +1860,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     try {
       this.#assertRunIdentity(workflowId, runId);
       const runtime = this.#ensureRuntime();
-      const current = await runtime.authoritativeStartState(workflowId, runId, {
-        includeLegacy: true,
-      });
+      const current = await runtime
+        .authoritativeStartState(workflowId, runId, { includeLegacy: true })
+        .catch((error: unknown) => {
+          console.error('run close recovery could not read the run', error);
+          return 'unreadable' as const;
+        });
+      // Kept without a time limit: the run may hold an accepted intent.
+      if (current === 'unreadable') return true;
       const lifecycle = lifecycleFromRequestContext(
         current?.snapshot.requestContext,
       );
@@ -1871,7 +1880,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         (!pending && isTerminalRunStatus(current.summary?.status))
       ) {
         await drop();
-        return;
+        return false;
       }
       if (!pending) {
         if (
@@ -1883,9 +1892,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
             notices,
           )
         )
-          return;
+          return false;
         if (now >= armedAt + RUN_CLOSE_INTENT_WAIT_MS) await drop();
-        return;
+        return false;
       }
       const hold = intent?.closeHold;
       const closeSettlement = hold
@@ -1900,13 +1909,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           runId,
           revision: lifecycle.revision,
         });
-        return;
+        return false;
       }
       if (
         intent?.childCascadeStarted &&
         (await storage.get(CHILD_CASCADE_KEY)) !== undefined
       )
-        return;
+        return false;
       const [principal] = pending.replayPrincipals;
       if (!principal) throw new RunStateUnreadableError(workflowId, runId);
       const owner =
@@ -1936,7 +1945,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           );
       if (result.closePending) {
         await this.#publishPendingClose(workflowId, runId, result.summary);
-        return;
+        return false;
       }
       await this.#finalizeAndPublishTerminal(
         runtime,
@@ -1947,14 +1956,21 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
     } catch (error) {
       if (!isExecutionFenceRefusal(error)) throw error;
+      if (!fenceRefused)
+        console.error(
+          'run close recovery refused by the execution fence',
+          error,
+        );
       const current = await storage.get<RunClose>(RUN_CLOSE_KEY);
       if (current)
         await storage.put<RunClose>(RUN_CLOSE_KEY, {
           ...current,
           attempts,
+          fenceRefused: true,
           nextAttemptAt: Date.now() + RUN_CLOSE_RETRY_MS,
         });
     }
+    return false;
   }
 
   async #childResult(
@@ -2110,11 +2126,12 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         throw new ChildRunRefusedError('HOST_REFUSED');
       return selected;
     };
+    // Read first: a run this object cannot read must not leave a record.
+    const selected = await read();
     const closeGuard = await this.#remoteCloseGuard(runtime, workflowId, runId);
     await this.#armRunClose(workflowId, runId, {
       required: closeGuard !== undefined,
     });
-    const selected = await read();
     const frameKey = this.#inFlightKey(workflowId, runId);
     const frame = this.#startsInFlight.get(frameKey);
     const frameOwner = matchesChildLineage(entry, frame?.childLineage)
@@ -4962,11 +4979,14 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
    * computed from a still-due entry that no ledger backed off lands on the
    * floor and wakes again a second later, forever. The one exception is the
    * 24 h abandonment of a continuously unreadable entry: that settles the
-   * entry, so it converges.
+   * entry, so it converges. With no entry due, an unreadable run also converges
+   * when `closeUnreadable` says the run-close record met the same fault: that
+   * record's backoff then sets the next wake in place of the watchdog.
    */
   async #runDueSuspensionDeadline(
     now: number,
     notices: RemoteClosePendingNotice[],
+    closeUnreadable: boolean,
   ): Promise<boolean> {
     let stored: SuspensionDeadlineRecord | undefined;
     let entry: SuspensionDeadlineEntry | undefined;
@@ -5082,7 +5102,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         // them all.
         return stored && entry
           ? await this.#markSuspensionDeadlineUnreadable(stored, now)
-          : false;
+          : closeUnreadable;
       }
       console.error('suspension deadline wake failed', error);
       // The charge names the entry this wake had in hand, never one re-selected
@@ -5648,8 +5668,9 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('child cascade recovery failed', error);
       }
+      let closeUnreadable = false;
       try {
-        await this.#finishRunClose(notices);
+        closeUnreadable = await this.#finishRunClose(notices);
       } catch (error) {
         console.error('run close recovery failed', error);
       }
@@ -5679,6 +5700,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       const converged = await this.#runDueSuspensionDeadline(
         Date.now(),
         notices,
+        closeUnreadable,
       );
       // A duty that converged nothing has no arm to compute: the watchdog set
       // at the top of this body IS the cadence it falls back to, and re-arming
@@ -6806,6 +6828,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         'run',
         runId,
       );
+      // The sweep selects rows without checking that their workflow is still
+      // registered, and a run this object cannot read must not leave a record.
+      await runtime.authoritativeStartState(workflowId, runId, {
+        includeLegacy: true,
+      });
       const closeGuard = await this.#remoteCloseGuard(
         runtime,
         workflowId,

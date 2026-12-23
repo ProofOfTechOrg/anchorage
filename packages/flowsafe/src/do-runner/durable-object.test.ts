@@ -5147,8 +5147,17 @@ describe('DurableObjectRunner interrupted closes', () => {
         now.mockRestore();
       }
     };
+    const named = {
+      ...journal.state,
+      id: { name: `gated:${runId}` },
+    } as DurableObjectState;
     // Each call is a new object on the same storage, with its own runtime.
-    const open = (state = journal.state) => new TestRunner(state, env);
+    const open = (state = named) => new TestRunner(state, env);
+    const wake = (offset: number) => at(offset, () => open().alarm());
+    const alarmOffset = async () => {
+      const alarm = await journal.storage.getAlarm?.();
+      return alarm == null ? null : alarm - startedAt;
+    };
     const lifecycle = async () => {
       const workflows = await env.storage.getStore('workflows');
       const snapshot = await workflows?.loadWorkflowSnapshot({
@@ -5174,7 +5183,32 @@ describe('DurableObjectRunner interrupted closes', () => {
       at,
       open,
       lifecycle,
-      wake: (offset: number) => at(offset, () => open().alarm()),
+      wake,
+      /** Fire every alarm due up to `end` and count them. */
+      wakesUntil: async (end: number) => {
+        let wakes = 0;
+        for (
+          let due = await alarmOffset();
+          due !== null && due <= end;
+          due = await alarmOffset()
+        ) {
+          await wake(due);
+          wakes += 1;
+        }
+        return wakes;
+      },
+      unregisterWorkflow: () => {
+        env.runtime = init(
+          { storage: env.storage },
+          {
+            executionFence: env.fence,
+            startIdempotency: newTestStartIdempotency(env.storage),
+          },
+        ).runtime;
+      },
+      registerWorkflow: () => {
+        env.runtime = undefined;
+      },
       terminate: (offset: number) =>
         at(offset, () => open().fetch(post(`${path}/terminate`, {}))),
       sweep: async (offset: number) => {
@@ -5201,7 +5235,7 @@ describe('DurableObjectRunner interrupted closes', () => {
           .prepare(
             `CREATE TRIGGER refuse_terminal
              BEFORE UPDATE ON mastra_workflow_snapshot
-             WHEN json_extract(NEW.snapshot, '$.status') = 'cancelled'
+             WHEN json_extract(NEW.snapshot, '$.status') IN ('cancelled', 'timed_out')
              BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END`,
           )
           .run(),
@@ -5214,10 +5248,7 @@ describe('DurableObjectRunner interrupted closes', () => {
         journal.values.get(RUN_CLOSE_KEY) as
           | { nextAttemptAt: number }
           | undefined,
-      alarmOffset: async () => {
-        const alarm = await journal.storage.getAlarm?.();
-        return alarm == null ? null : alarm - startedAt;
-      },
+      alarmOffset,
       startedAt,
     };
   }
@@ -5342,6 +5373,38 @@ describe('DurableObjectRunner interrupted closes', () => {
     expect(h.record()).toBeUndefined();
     expect(await h.alarmOffset()).toBeNull();
     expect(await h.status()).toBe('suspended');
+  });
+
+  it('leaves no wake after a sweep of an expired run whose workflow is unregistered', async () => {
+    const h = await closeFixture(1_000);
+    h.unregisterWorkflow();
+
+    expect((await h.sweep(2_000)).ok).toBe(false);
+
+    expect(await h.wakesUntil(86_400_000)).toBe(0);
+    expect(h.record()).toBeUndefined();
+  });
+
+  it('finishes a stored expiry once its unregistered workflow is registered again', async () => {
+    const h = await closeFixture(1_000);
+    await h.refuseTerminalWrites();
+    expect((await h.sweep(2_000)).status).toBe(500);
+    await h.acceptTerminalWrites();
+    expect((await h.lifecycle())?.transitionIntent?.status).toBe('timed_out');
+    h.unregisterWorkflow();
+
+    // Five wakes while the backoff grows, then one every 15 minutes.
+    expect(await h.wakesUntil(86_400_000)).toBe(99);
+    expect(h.record()).toBeDefined();
+
+    h.registerWorkflow();
+    const due = await h.alarmOffset();
+    if (due === null) throw new Error('missing run close wake');
+    await h.wake(due);
+
+    expect(await h.status()).toBe('timed_out');
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
   });
 });
 
