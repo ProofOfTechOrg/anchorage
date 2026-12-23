@@ -55,6 +55,29 @@ import type { RawWorkflowSnapshot } from './workflow-snapshot-row.js';
 const PROVENANCE = 'flowsafe.runProvenance';
 const OWNER = { kind: 'human' as const, id: 'Alice' };
 
+/** The lifecycle of a cancelled run that waits for its host to settle. */
+const CLOSE_PENDING = {
+  version: 2,
+  revision: 3,
+  transitionIntent: {
+    status: 'cancelled',
+    requestedAt: 50,
+    replayPrincipals: [OWNER],
+    closeHold: {
+      heldAt: 50,
+      invocations: [
+        {
+          invocationId: 'invocation-1',
+          permitGeneration: 1,
+          dispatchEpoch: 1,
+          deadlineAt: 90,
+          expired: false,
+        },
+      ],
+    },
+  },
+};
+
 async function fixture(
   options: {
     keyed?: boolean;
@@ -4061,28 +4084,7 @@ describe('settled-row guard on unscoped persistence', () => {
 
   it('refuses a leg write over a close-pending row', async () => {
     const h = await fixture();
-    await persist(
-      h.domain,
-      snapshot('waiting', {
-        version: 2,
-        revision: 3,
-        transitionIntent: {
-          ...INTENT,
-          closeHold: {
-            heldAt: 50,
-            invocations: [
-              {
-                invocationId: 'invocation-1',
-                permitGeneration: 1,
-                dispatchEpoch: 1,
-                deadlineAt: 90,
-                expired: false,
-              },
-            ],
-          },
-        },
-      }),
-    );
+    await persist(h.domain, snapshot('waiting', CLOSE_PENDING));
     const before = h.rows();
 
     await Promise.allSettled([
@@ -4844,6 +4846,20 @@ describe('settled-row guard on unscoped persistence', () => {
       expect(h.rows()).toEqual(settled);
     });
 
+    it.each(
+      STORED_FORMS,
+    )('reports a close-pending row settled and leaves it as it is (stored %s)', async (form) => {
+      const h = await fixture();
+      await persist(h.domain, snapshot('waiting', CLOSE_PENDING));
+      storeAs(h, form);
+      const pendingClose = h.rows();
+
+      expect(await h.capability.touchRun?.(ADDRESS, TOUCHED_MS)).toBe(
+        'settled',
+      );
+      expect(h.rows()).toEqual(pendingClose);
+    });
+
     it('reports an absent row and writes none', async () => {
       // #given no run row
       const h = await fixture();
@@ -5274,6 +5290,11 @@ describe('run lifecycle patch', () => {
         },
       }),
       expected: { status: 'running', lifecycleRevision: 1 },
+    },
+    {
+      label: 'its close waits for the host',
+      row: running({ [RUN_LIFECYCLE_CONTEXT_KEY]: CLOSE_PENDING }),
+      expected: { status: 'running', lifecycleRevision: 3 },
     },
     {
       label: 'its snapshot is not JSON',

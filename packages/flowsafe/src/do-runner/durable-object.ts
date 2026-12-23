@@ -691,7 +691,10 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   protected async workflowRemoteSteps(
     _env: TEnv,
     _runtime: RunnerRuntime,
-  ): Promise<WorkflowRemoteReader | undefined> {
+  ): Promise<
+    | (WorkflowRemoteStepContinuationReader & Partial<RemoteStepCloseReader>)
+    | undefined
+  > {
     return undefined;
   }
 

@@ -1283,6 +1283,7 @@ describe('DurableObjectRunner termination of descendants', () => {
       afterCascade?: (runId: string) => Promise<void>;
       holdChild?: (signal: AbortSignal) => Promise<void>;
       holdChildAdmission?: Promise<void>;
+      closeBlockers?: (runId: string) => RemoteStepCloseBlocker[];
     } = {},
   ) {
     const db = deploymentIdentityDatabase();
@@ -1296,6 +1297,23 @@ describe('DurableObjectRunner termination of descendants', () => {
     class TreeRunner extends DurableObjectRunner<typeof env> {
       protected runOwnership() {
         return owners;
+      }
+
+      protected async workflowRemoteSteps() {
+        const { closeBlockers } = options;
+        if (!closeBlockers) return undefined;
+        return {
+          hostHeldClose: true,
+          readCloseBlockers: async (_workflowId: string, runId: string) =>
+            closeBlockers(runId),
+        } as unknown as WorkflowRemoteStepContinuationReader &
+          RemoteStepCloseReader;
+      }
+
+      protected workflowRemoteStepHost(): WorkflowRemoteStepHost | undefined {
+        return options.closeBlockers
+          ? { notifyClosePending: async () => undefined }
+          : undefined;
       }
 
       protected runLifecycle(): DurableObjectRunLifecycleHooks {
@@ -1348,6 +1366,7 @@ describe('DurableObjectRunner termination of descendants', () => {
       }
     }
     const objects = new Map<string, TreeRunner>();
+    const stored = new Map<string, Map<string, unknown>>();
     const topology = createDoRunTopology<string>(
       {
         idFromName: (name) => name,
@@ -1355,13 +1374,9 @@ describe('DurableObjectRunner termination of descendants', () => {
           fetch: async (url, initRequest) => {
             let runner = objects.get(name);
             if (!runner) {
-              runner = new TreeRunner(
-                {
-                  id: { name },
-                  storage: durableKeyValueStorageFixture().storage,
-                },
-                env,
-              );
+              const { storage, values } = durableKeyValueStorageFixture();
+              stored.set(name, values);
+              runner = new TreeRunner({ id: { name }, storage }, env);
               objects.set(name, runner);
             }
             const request = new Request(url, initRequest);
@@ -1386,6 +1401,7 @@ describe('DurableObjectRunner termination of descendants', () => {
     return {
       ledger,
       topology,
+      storedBy: (runId: string) => stored.get(`${workflowId}:${runId}`),
       childOf: async (parentRunId: string) => {
         const child = await ledger.get({
           ...root,
@@ -1436,6 +1452,52 @@ describe('DurableObjectRunner termination of descendants', () => {
     });
     expect(order).toEqual([greatGrandchild, grandchild, child]);
     expect(parentStatuses).toEqual(['suspended', 'suspended', 'suspended']);
+  });
+
+  it('ends a parent while its child waits for the host to settle', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const tree = treeFixture({
+        closeBlockers: (runId) =>
+          runId === rootRunId
+            ? []
+            : [
+                {
+                  invocationId: 'child-invocation',
+                  permitGeneration: 1,
+                  dispatchEpoch: 1,
+                  deadlineAt: Date.now() + 3_600_000,
+                  stepPath: ['descend'],
+                  externallyHeld: false,
+                },
+              ],
+      });
+      await tree.start(1);
+      const child = await tree.childOf(rootRunId);
+      await tree.topology.dispatchStatus(workflowId, child);
+
+      await expect(tree.terminate()).resolves.toMatchObject({
+        status: 'cancelled',
+      });
+
+      await expect(
+        tree.topology.status(workflowId, child),
+      ).resolves.toMatchObject({
+        status: 'suspended',
+        closePending: {
+          status: 'cancelled',
+          invocations: [{ invocationId: 'child-invocation' }],
+        },
+      });
+      expect(tree.storedBy(child)?.get('flowsafe:run-close:v1')).toMatchObject({
+        blockedSteps: '*',
+      });
+      await expect(tree.ledger.getByRunId(child)).resolves.toMatchObject({
+        state: 'indeterminate',
+      });
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it('preserves a child completion racing the parent cascade', async () => {
@@ -5207,6 +5269,34 @@ describe('DurableObjectRunner interrupted closes', () => {
     await h.wake(62_000);
     expect(await h.status()).toBe('cancelled');
     expect(h.record()).toBeUndefined();
+  });
+
+  it('sweeps an expiry a parent stored without an expected revision', async () => {
+    const h = await closeFixture(1_000);
+    // The call a child makes when its parent's expiry reaches it.
+    await h.at(500, () =>
+      gatedRuntime(h.env.storage, h.env.fence).cancelActiveExecution(
+        'gated',
+        runId,
+        'timed_out',
+        [OWNER_PRINCIPAL],
+      ),
+    );
+
+    await expect(
+      sweepExpiredRunDeadlines(
+        testDatabase(h.env.storage) as unknown as SnapshotDatabase,
+        {
+          now: () => h.startedAt + 2_000,
+          transition: async () => {
+            expect((await h.sweep(2_000)).status).toBe(200);
+          },
+        },
+      ),
+    ).resolves.toBe(1);
+
+    await h.wake(62_000);
+    expect(await h.status()).toBe('timed_out');
   });
 
   it('terminates without a record on storage that has no alarms', async () => {
@@ -13997,12 +14087,16 @@ describe('workflow remote held close', () => {
     vi.restoreAllMocks();
   });
 
-  /** Workflow `held` waits on a remote step; `plain` waits on an ordinary one. */
+  /**
+   * Workflow `held` waits on a remote step; `plain` waits on an ordinary one;
+   * `parallel` waits on both. In `running` an ordinary step runs beside the
+   * remote one until it is aborted, and the start is left in flight.
+   */
   async function heldFixture({
     workflowId = 'held',
     deadlineMs,
   }: {
-    workflowId?: 'held' | 'plain';
+    workflowId?: 'held' | 'plain' | 'parallel' | 'running';
     deadlineMs?: number;
   } = {}) {
     const env = makeProductionEnv();
@@ -14013,6 +14107,16 @@ describe('workflow remote held close', () => {
     const holds = new Map<string, RemoteStepHold>();
     const settlements: RemoteCloseSettlement[] = [];
     const settings = { hostHeldClose: true };
+    const resumed: string[] = [];
+    const entered = deferredSignal();
+    const readCloseBlockers = vi.fn(async () => structuredClone(blockers));
+    const recordCloseSettlement = vi.fn(
+      async (settlement: RemoteCloseSettlement): Promise<void> => {
+        if (settlements.some(({ digest }) => digest !== settlement.digest))
+          throw new RunCloseRefusedError('RUN_CLOSE_SETTLEMENT_CONFLICT');
+        settlements.push(settlement);
+      },
+    );
     const notifyClosePending = vi.fn<RemoteClosePendingNotifier>(
       async () => undefined,
     );
@@ -14041,13 +14145,9 @@ describe('workflow remote held close', () => {
             status: 'dispatched',
           };
         },
-        readCloseBlockers: async () => structuredClone(blockers),
+        readCloseBlockers,
         readHold: async (id: string) => holds.get(id),
-        recordCloseSettlement: async (settlement: RemoteCloseSettlement) => {
-          if (settlements.some(({ digest }) => digest !== settlement.digest))
-            throw new RunCloseRefusedError('RUN_CLOSE_SETTLEMENT_CONFLICT');
-          settlements.push(settlement);
-        },
+        recordCloseSettlement,
         readCloseSettlement: async (id: string) => {
           for (const { digest, invocations } of settlements) {
             const named = invocations.find((held) => held.invocationId === id);
@@ -14069,32 +14169,58 @@ describe('workflow remote held close', () => {
           },
         );
         const schema = z.looseObject({});
-        for (const id of ['held', 'plain'])
-          app
-            .createWorkflow({ id, inputSchema: schema, outputSchema: schema })
-            .then(
-              app.createStep({
-                id: 'execute',
-                inputSchema: schema,
-                outputSchema: schema,
-                execute: async ({ resumeData, suspend }) =>
-                  resumeData
-                    ? { done: true }
-                    : suspend({
-                        type: 'suspension',
-                        ...(id === 'held'
-                          ? {
-                              remoteStep: {
-                                marker: WORKFLOW_REMOTE_STEP_MARKER,
-                                request: {},
-                              },
-                            }
-                          : {}),
-                        [SUSPENSION_DEADLINE_PAYLOAD_KEY]: TIMED_DEADLINE_MS,
-                      }),
-              }),
-            )
-            .commit();
+        const waiting = (id: string, remote: boolean) =>
+          app.createStep({
+            id,
+            inputSchema: schema,
+            outputSchema: schema,
+            execute: async ({ resumeData, suspend }) => {
+              if (!resumeData)
+                return suspend({
+                  type: 'suspension',
+                  ...(remote
+                    ? {
+                        remoteStep: {
+                          marker: WORKFLOW_REMOTE_STEP_MARKER,
+                          request: {},
+                        },
+                      }
+                    : {}),
+                  [SUSPENSION_DEADLINE_PAYLOAD_KEY]: TIMED_DEADLINE_MS,
+                });
+              resumed.push(id);
+              return { done: true };
+            },
+          });
+        const running = app.createStep({
+          id: 'sibling',
+          inputSchema: schema,
+          outputSchema: schema,
+          execute: async ({ abortSignal }) => {
+            entered.resolve();
+            if (!abortSignal.aborted)
+              await new Promise<void>((resolve) =>
+                abortSignal.addEventListener('abort', () => resolve(), {
+                  once: true,
+                }),
+              );
+            return { done: true };
+          },
+        });
+        const workflow = (id: string) =>
+          app.createWorkflow({
+            id,
+            inputSchema: schema,
+            outputSchema: schema,
+          });
+        workflow('held').then(waiting('execute', true)).commit();
+        workflow('plain').then(waiting('execute', false)).commit();
+        workflow('parallel')
+          .parallel([waiting('execute', true), waiting('sibling', false)])
+          .commit();
+        workflow('running')
+          .parallel([waiting('execute', true), running])
+          .commit();
         return app.runtime;
       }
 
@@ -14133,12 +14259,14 @@ describe('workflow remote held close', () => {
       );
       return { status: response.status, body: await response.json() };
     };
-    const started = await at(0, () =>
-      open().fetch(
+    const runner = open();
+    const started = at(0, () =>
+      runner.fetch(
         post('/runs', { workflowId, runId, inputData: {}, deadlineMs }),
       ),
     );
-    expect(started.status).toBe(200);
+    if (workflowId === 'running') await entered.promise;
+    else expect((await started).status).toBe(200);
     const lifecycle = async () => {
       const snapshot = await storedSnapshot(env.storage, workflowId, runId);
       return lifecycleFromRequestContext(
@@ -14146,16 +14274,27 @@ describe('workflow remote held close', () => {
       );
     };
     return {
+      env,
       host,
       holds,
       lifecycle,
       notifyClosePending,
+      readCloseBlockers,
+      recordCloseSettlement,
       resolveReader,
+      resumed,
+      runner,
       send,
       settings,
       settlements,
+      started,
       startedAt,
-      custody: (deadlineOffset = 3_600_000) =>
+      storage: kv.storage,
+      values: kv.values,
+      custody: (
+        deadlineOffset = 3_600_000,
+        changes: Partial<RemoteStepCloseBlocker> = {},
+      ) =>
         blockers.push({
           invocationId,
           permitGeneration: 1,
@@ -14163,17 +14302,26 @@ describe('workflow remote held close', () => {
           deadlineAt: startedAt + deadlineOffset,
           stepPath: ['execute'],
           externallyHeld: false,
+          ...changes,
         }),
       release: () => blockers.splice(0),
       settle: (
         offset: number,
         outcome: string,
-        { digest = DIGEST, permitGeneration = 1 } = {},
+        {
+          digest = DIGEST,
+          permitGeneration = 1,
+          ids = [invocationId],
+        }: { digest?: string; permitGeneration?: number; ids?: string[] } = {},
       ) =>
         send(offset, 'remote-step-close', {
           invocationId,
           digest,
-          invocations: [{ invocationId, permitGeneration, outcome }],
+          invocations: ids.map((id) => ({
+            invocationId: id,
+            permitGeneration,
+            outcome,
+          })),
         }),
       record: () =>
         kv.values.get('flowsafe:run-close:v1') as
@@ -14282,6 +14430,191 @@ describe('workflow remote held close', () => {
     });
   });
 
+  it('holds a stored cancel whose leg stopped, from the leg marker alone', async () => {
+    const h = await heldFixture();
+    h.custody();
+    h.readCloseBlockers.mockRejectedValueOnce(new Error('object stopped'));
+    expect((await h.send(1_000, 'terminate')).status).toBe(500);
+    h.values.delete('flowsafe:run-close:v1');
+    h.values.set('flowsafe:run-leg:v1', {
+      version: 1,
+      workflowId: 'held',
+      runId,
+      token: 'stopped-leg',
+      trigger: 'resume',
+      startedAt: h.startedAt,
+    });
+
+    await h.wake(400_000);
+
+    expect((await h.lifecycle())?.transitionIntent).toMatchObject({
+      status: 'cancelled',
+      requestedAt: h.startedAt + 1_000,
+      closeHold: { invocations: [{ invocationId }] },
+    });
+    expect(h.record()?.blockedSteps).toBe('*');
+    expect(h.values.has('flowsafe:run-leg:v1')).toBe(false);
+    expect(await h.alarmOffset()).toBe(401_000);
+  });
+
+  it('keeps a run live while its host settles a cancel that aborted a parallel leg', async () => {
+    const h = await heldFixture({ workflowId: 'running' });
+    h.custody();
+
+    const response = await h.runner.fetch(
+      post(`/runs/running/${runId}/terminate`, {}),
+    );
+    await h.started;
+
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({
+      status: 'waiting',
+      closePending: { status: 'cancelled', invocations: [{ invocationId }] },
+    });
+    const { count } = await new DeploymentInventory(
+      testDatabase(h.env.storage),
+    ).read('runs');
+    expect(count).toBe(1);
+
+    const workflows = await h.env.storage.getStore('workflows');
+    const address = { workflowName: 'running', runId };
+    const snapshot = await workflows?.loadWorkflowSnapshot(address);
+    if (!workflows || !snapshot) throw new Error('run row missing');
+    await Promise.allSettled([
+      workflows.persistWorkflowSnapshot({
+        ...address,
+        snapshot: { ...snapshot, status: 'canceled' },
+      }),
+    ]);
+    expect((await workflows.loadWorkflowSnapshot(address))?.status).toBe(
+      'waiting',
+    );
+  });
+
+  it.each([
+    ['intent', 'alarm'],
+    ['intent', 'request'],
+    ['hold', 'alarm'],
+    ['hold', 'request'],
+  ] as const)('holds a cancel that stopped after its %s, by %s alone', async (after, by) => {
+    const h = await heldFixture();
+    h.custody();
+    const put = h.storage.put.bind(h.storage);
+    const writes = vi.spyOn(h.storage, 'put');
+    if (after === 'intent')
+      h.readCloseBlockers.mockRejectedValueOnce(new Error('object stopped'));
+    else
+      writes.mockImplementation(async (key, value) => {
+        if ((await h.lifecycle())?.transitionIntent?.closeHold)
+          throw new Error('object stopped');
+        await put(key, value);
+      });
+    expect((await h.send(1_000, 'terminate')).status).toBe(500);
+    writes.mockRestore();
+    const stopped = (await h.lifecycle())?.transitionIntent;
+    expect(stopped?.status).toBe('cancelled');
+    expect(stopped?.closeHold !== undefined).toBe(after === 'hold');
+    expect(h.record()?.blockedSteps).toBeUndefined();
+
+    if (by === 'alarm') await h.wake(62_000);
+    else expect((await h.send(62_000, 'terminate')).status).toBe(202);
+
+    expect((await h.lifecycle())?.transitionIntent).toMatchObject({
+      status: 'cancelled',
+      requestedAt: h.startedAt + 1_000,
+      closeHold: { invocations: [{ invocationId }] },
+    });
+    expect(h.record()?.blockedSteps).toBe('*');
+    expect((await h.settle(63_000, 'cancel')).status).toBe(200);
+    expect((await h.lifecycle())?.terminal).toMatchObject({
+      status: 'cancelled',
+      settlement: { digest: DIGEST },
+    });
+  });
+
+  it.each([
+    ['settlement', 'alarm'],
+    ['settlement', 'request'],
+    ['terminal', 'alarm'],
+    ['terminal', 'request'],
+  ] as const)('ends once when a settlement stopped after its %s was stored, by %s alone', async (after, by) => {
+    const h = await heldFixture();
+    h.custody();
+    await h.send(1_000, 'terminate');
+    const stop = new Error('object stopped');
+    if (after === 'settlement')
+      h.recordCloseSettlement.mockImplementationOnce(async (settlement) => {
+        h.settlements.push(settlement);
+        throw stop;
+      });
+    else
+      h.env.lifecycle = {
+        abandonApprovals: vi
+          .fn(async () => undefined)
+          .mockRejectedValueOnce(stop),
+      };
+    expect((await h.settle(2_000, 'cancel')).status).toBe(500);
+    expect((await h.lifecycle())?.terminal !== undefined).toBe(
+      after === 'terminal',
+    );
+
+    if (by === 'alarm') await h.wake(62_000);
+    else
+      expect(await h.settle(3_000, 'cancel')).toMatchObject({
+        status: 200,
+        body: { kind: after === 'terminal' ? 'replay' : 'committed' },
+      });
+
+    expect((await h.lifecycle())?.terminal).toMatchObject({
+      status: 'cancelled',
+      settlement: { digest: DIGEST },
+    });
+    // A replay leaves unfinished cleanup, and its record, to the alarm.
+    expect(h.record() !== undefined).toBe(
+      after === 'terminal' && by === 'request',
+    );
+  });
+
+  it.each([
+    ['leaves one out', ['invocation-1']],
+    ['adds one', ['invocation-1', 'invocation-2', 'invocation-3']],
+    ['replaces one', ['invocation-1', 'invocation-3']],
+  ])('refuses a settlement that %s', async (_label, ids) => {
+    const h = await heldFixture();
+    h.custody();
+    h.custody(undefined, { invocationId: 'invocation-2' });
+    await h.send(1_000, 'terminate');
+
+    expect(await h.settle(2_000, 'cancel', { ids })).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'RUN_CLOSE_SETTLEMENT_MISMATCH' } },
+    });
+    expect(h.settlements).toEqual([]);
+    expect(
+      await h.settle(3_000, 'cancel', {
+        ids: ['invocation-1', 'invocation-2'],
+      }),
+    ).toMatchObject({ status: 200, body: { kind: 'committed' } });
+  });
+
+  it('refuses another digest once a settlement is recorded but not committed', async () => {
+    const h = await heldFixture();
+    h.custody();
+    await h.send(1_000, 'terminate');
+    h.settlements.push({
+      digest: DIGEST,
+      invocations: [{ invocationId, permitGeneration: 1, outcome: 'cancel' }],
+    });
+
+    expect(
+      await h.settle(2_000, 'cancel', { digest: 'b'.repeat(64) }),
+    ).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'RUN_CLOSE_SETTLEMENT_CONFLICT' } },
+    });
+    expect((await h.lifecycle())?.terminal).toBeUndefined();
+  });
+
   it('refuses a cancel outcome for an invocation that expired before the cancel', async () => {
     const h = await heldFixture();
     h.custody(500);
@@ -14351,6 +14684,66 @@ describe('workflow remote held close', () => {
     expect((await h.lifecycle())?.terminal?.status).toBe('cancelled');
   });
 
+  it('aborts a pending notice that hangs and keeps its next attempt', async () => {
+    const h = await heldFixture();
+    h.custody();
+    expect((await h.send(1_000, 'terminate')).status).toBe(202);
+    const controller = new AbortController();
+    h.notifyClosePending.mockImplementationOnce(() => {
+      controller.abort(new Error('call timed out'));
+      return new Promise(() => {});
+    });
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValue(controller.signal);
+
+    await h.wake(2_000);
+
+    expect(h.notifyClosePending).toHaveBeenCalledTimes(1);
+    expect(timeout).toHaveBeenCalledWith(25_000);
+    expect(await h.alarmOffset()).toBe(62_000);
+  });
+
+  it('resumes a due parallel step in the wake that leaves a step in custody', async () => {
+    const h = await heldFixture({ workflowId: 'parallel' });
+    h.custody();
+    const before = h.entry();
+    expect(before).toBeDefined();
+
+    await h.wake(TIMED_DEADLINE_MS);
+
+    expect(h.resumed).toEqual(['sibling']);
+    expect(h.entry()).toEqual(before);
+    expect(await h.alarmOffset()).toBe(TIMED_DEADLINE_MS + 60_000);
+  });
+
+  it('keeps an externally held step waiting until the hold is resolved', async () => {
+    const h = await heldFixture();
+    h.settings.hostHeldClose = false;
+    h.host.mockReturnValue(undefined);
+    h.custody(undefined, { externallyHeld: true });
+    const before = h.entry();
+    expect(before).toBeDefined();
+    expect(
+      await h.send(1_000, 'resume', {
+        step: 'execute',
+        resumeData: { go: true },
+      }),
+    ).toMatchObject({
+      status: 409,
+      body: { reason: { code: 'REMOTE_STEP_HELD' } },
+    });
+
+    await h.wake(TIMED_DEADLINE_MS);
+    expect(h.entry()).toEqual(before);
+    expect(h.resumed).toEqual([]);
+
+    h.release();
+    h.custody();
+    await h.wake(TIMED_DEADLINE_MS + 60_000);
+    expect(h.resumed).toEqual(['execute']);
+  });
+
   it('leaves a due step in custody uncharged until its invocation is released', async () => {
     const h = await heldFixture();
     h.custody();
@@ -14405,5 +14798,25 @@ describe('workflow remote held close', () => {
     expect((await plain.send(1_000, 'resume', body)).status).toBe(200);
     expect(plain.resolveReader).not.toHaveBeenCalled();
     expect((await held.send(1_000, 'resume', body)).status).toBe(500);
+  });
+
+  it('needs the reader for a due remote step and never for another step', async () => {
+    const plain = await heldFixture({ workflowId: 'plain' });
+    const held = await heldFixture();
+    for (const h of [plain, held]) {
+      h.host.mockReturnValue(undefined);
+      h.resolveReader.mockRejectedValue(new Error('journal unavailable'));
+    }
+    const before = held.entry();
+    expect(before).toBeDefined();
+
+    await plain.wake(TIMED_DEADLINE_MS);
+    await held.wake(TIMED_DEADLINE_MS);
+
+    expect(plain.resumed).toEqual(['execute']);
+    expect(plain.resolveReader).not.toHaveBeenCalled();
+    expect(held.resumed).toEqual([]);
+    expect(held.entry()).toEqual(before);
+    expect(await held.alarmOffset()).toBe(TIMED_DEADLINE_MS + 60_000);
   });
 });
