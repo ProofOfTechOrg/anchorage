@@ -244,7 +244,7 @@ const remoteStepHost: WorkflowRemoteStepHost = {
 };
 ```
 
-A cancelled or expired run with such an invocation then stays open. Terminate answers `202`, and the run summary has `closePending` with the invocations to settle. Flowsafe repeats the callback until you settle the close, with no time limit. Make it idempotent on `runId`, `revision` and `stepDeadlineAt`. A notice with `stepDeadlineAt` is about one step whose suspension deadline is due, not about a close: hold that invocation and resolve the hold.
+A cancelled or expired run with such an invocation then stays open. Terminate answers `202`, and the run summary has `closePending` with the invocations to settle. Flowsafe repeats the callback until you settle the close, with no time limit. Once the close completes, a status poll answers `404`; to read the final result, repeat terminate as the same principal. Make the callback idempotent on `runId`, `revision` and `stepDeadlineAt`. A notice with `stepDeadlineAt` is about one step whose suspension deadline is due, not about a close: hold that invocation and resolve the hold.
 
 Settle a close with `POST /_flowsafe/workflow-remote-step/settle-close`. Name every listed invocation with its `permitGeneration` and one outcome:
 

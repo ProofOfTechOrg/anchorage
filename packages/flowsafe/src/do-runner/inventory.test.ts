@@ -451,6 +451,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
       outcome = null,
       result = null,
       consumedAt = null,
+      suspendedAt = NOW - 100,
     }: {
       runId?: string;
       prefix?: string;
@@ -458,6 +459,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
       outcome?: string | null;
       result?: string | null;
       consumedAt?: number | null;
+      suspendedAt?: number;
     } = {},
   ) => {
     sqlite
@@ -473,7 +475,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
         '{"kind":"human","id":"operator-1","role":"operator"}',
         prefix,
         runId,
-        NOW - 100,
+        suspendedAt,
         NOW,
         status,
         consumedAt,
@@ -590,8 +592,12 @@ describe('deployment drain inventory', () => {
   it('keeps held and previously dispatched invocations of a closed run in drain work', async () => {
     const h = await remoteStepInventoryFixture();
     h.snapshot('failed-run', 'failed');
-    for (const id of ['held', 'reissued', 'released'])
-      h.invocation(id, { runId: 'failed-run', status: 'dispatched' });
+    for (const [index, id] of ['held', 'reissued', 'released'].entries())
+      h.invocation(id, {
+        runId: 'failed-run',
+        status: 'dispatched',
+        suspendedAt: NOW - 100 + index,
+      });
     h.sqlite.exec(`INSERT INTO ${REMOTE_STEP_HOLD_TABLE} VALUES
       ('held', 1, 'external', 'digest', 500, NULL, NULL, NULL),
       ('released', 1, 'external', 'digest', 500, 'finalize', 'digest', 600)`);

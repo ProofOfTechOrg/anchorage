@@ -569,7 +569,7 @@ A close then proceeds in this order:
 4. The alarm calls `notifyClosePending(notice, signal)` about one second later and repeats the call until the host settles the close. The delay between calls starts at one minute and grows to 15.
 5. The host stops its executors and sends `settle-close`. The run ends, its children are cancelled and cleanup runs. The summary then has `closeSettlementDigest`, and so does a `notifyClosed` notice for the run.
 
-The composed Worker’s public terminate route returns the summary of step 3 with status `202` as well. Repeating terminate returns the same pending close.
+The composed Worker’s public terminate route returns the summary of step 3 with status `202` as well. Repeating terminate returns the same pending close. Once the close completes, a status poll answers `404`, and repeating terminate as the same principal returns the final result.
 
 The callback runs outside the object’s operation lock, so it can settle the close before it resolves. The call is abandoned after 25 seconds. Delivery is at least once: make the callback idempotent on `runId`, `revision` and, when present, `stepDeadlineAt`.
 

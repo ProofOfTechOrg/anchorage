@@ -1190,16 +1190,21 @@ describe('workflow remote result continuation', () => {
     const values = await Promise.all(
       attempts.map((response) => response.json()),
     );
-    expect(values).toEqual([
-      expect.objectContaining({
-        kind: 'applied',
-        summary: expect.objectContaining({
-          status: 'suspended',
-          suspendPayload: { next: { answer: 42 } },
+    // Each request verifies its identity before it takes the operation lock, so
+    // either one can take it first.
+    expect(values).toHaveLength(2);
+    expect(values).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'applied',
+          summary: expect.objectContaining({
+            status: 'suspended',
+            suspendPayload: { next: { answer: 42 } },
+          }),
         }),
-      }),
-      { kind: 'already-applied', invocationId: h.invocation.invocationId },
-    ]);
+        { kind: 'already-applied', invocationId: h.invocation.invocationId },
+      ]),
+    );
     expect(h.effects()).toBe(1);
     expect(
       (await h.runner.fetch(post('/runs/remote/remote-run/terminate', {})))
@@ -14769,6 +14774,21 @@ describe('workflow remote held close', () => {
     expect(await h.alarmOffset()).toBe(62_000);
   });
 
+  it('logs a pending close whose host has no callback and tries again', async () => {
+    const h = await heldFixture();
+    h.custody();
+    expect((await h.send(1_000, 'terminate')).status).toBe(202);
+    h.host.mockReturnValue(undefined);
+
+    await h.wake(2_000);
+
+    expect(console.error).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(new RegExp(`'${runId}'.*notifyClosePending`)),
+    );
+    expect(await h.alarmOffset()).toBe(62_000);
+  });
+
   it('resumes a due parallel step in the wake that leaves a step in custody', async () => {
     const h = await heldFixture({ workflowId: 'parallel' });
     h.custody();
@@ -14802,6 +14822,7 @@ describe('workflow remote held close', () => {
     await h.wake(TIMED_DEADLINE_MS);
     expect(h.entry()).toEqual(before);
     expect(h.resumed).toEqual([]);
+    expect(console.error).not.toHaveBeenCalled();
 
     h.release();
     h.custody();

@@ -481,6 +481,7 @@ describe('close settlement', () => {
   const EXPIRIES = ['expire-no-effect', 'expire-settled-effect'] as const;
 
   async function pendingClose(close: Close, hold: Hold) {
+    vi.setSystemTime(START);
     const h = await heldCloseHarness();
     const run = await h.start('run-1', {
       deadlineMs: close === 'timed_out' ? 10_000 : undefined,

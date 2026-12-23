@@ -1814,8 +1814,17 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       notify = this.#closePendingNotifier();
     } catch (error) {
       logFailure(error);
+      return;
     }
-    if (!notify) return;
+    if (!notify) {
+      // A host that only holds invocations needs no callback for a due step.
+      for (const { workflowId, runId, stepDeadlineAt } of notices)
+        if (stepDeadlineAt === undefined)
+          console.error(
+            `run '${runId}' of workflow '${workflowId}' stays open until its host settles the pending close, but workflowRemoteStepHost returns no notifyClosePending: restore the callback, or settle the invocations in the run's closePending through settle-close`,
+          );
+      return;
+    }
     const send = notify;
     await Promise.all(
       notices.map(async (notice) => {
