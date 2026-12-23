@@ -142,6 +142,26 @@ features. The stored-cancel fix is a separate pull request and can ship alone.
   settlement. Rejected: `version: 1` with an extra field, which 0.39.0 drops.
 - **D-8. The custody rule is a database trigger.** A Worker whose journal was
   built without the option then cannot settle an invocation in custody.
+- **D-8a. Held close has a scope, and the scope is stored as rows.** One
+  database can hold a workflow whose executor can still act after a cancel and
+  another whose executor cannot. `hostHeldClose` is therefore `true` or
+  `{ workflowIds }`. The trigger reads `flowsafe_remote_step_held_workflows`.
+  Reasoning: the journal compares the stored trigger text with its constant and
+  answers 503 on a difference, so the text must not depend on the scope, and
+  adding the scope in a later release would need a migration. Rejected: the ids
+  in the trigger text, for that reason; a column on the invocation, because the
+  main table's schema version would change (D-5).
+  Journals only add rows, so two scopes on one database form a union and a
+  journal built without the option applies it. Removing a workflow follows the
+  procedure that turns held close off.
+- **D-8b. A workflow outside the scope behaves as if the option were off.** The
+  run object asks the journal once per run (`holdsClose`) and passes no close
+  guard for such a run. A cancel at or after the run deadline therefore stays
+  `cancelled`, and an external hold does not keep the run open; the held
+  invocation stays open until it is resolved, as on a host without held close.
+  Rejected: keeping the guard for external holds only. It would also bring the
+  tie rule of B/A-6, the required alarm and the separate intent write to runs
+  that have nothing to settle.
 - **D-9. The run's status uses the run deadline; each invocation's outcome
   uses its own deadline, and at that deadline expiry wins.** A cancel decided
   at or after the run deadline becomes an expiry. A cancel decided earlier
@@ -406,7 +426,10 @@ WHEN NOT (OLD.status = 'dispatched' AND NEW.status = 'result-retained')
     WHERE h.invocation_id = OLD.invocation_id AND h.reason = 'external' AND h.outcome IS NULL)
 BEGIN SELECT RAISE(ABORT, 'remote step invocation is held'); END
 
--- created only by a journal built with hostHeldClose, also on first use
+-- created only by a journal built with hostHeldClose, also on first use; the
+-- table and its rows come before the trigger
+CREATE TABLE flowsafe_remote_step_held_workflows (workflow_id TEXT NOT NULL PRIMARY KEY)
+
 CREATE TRIGGER flowsafe_remote_step_custody BEFORE UPDATE OF status ON flowsafe_remote_step_invocations
 WHEN OLD.target_kind = 'workflow' AND OLD.status = 'dispatched' AND OLD.result_json IS NULL
   AND NEW.status = 'failed'
@@ -415,13 +438,20 @@ WHEN OLD.target_kind = 'workflow' AND OLD.status = 'dispatched' AND OLD.result_j
   AND NOT EXISTS (SELECT 1 FROM flowsafe_remote_step_holds h
     WHERE h.invocation_id = OLD.invocation_id AND h.permit_generation = OLD.permit_generation
       AND h.outcome IN ('expire-no-effect', 'expire-settled-effect', 'cancel'))
+  AND EXISTS (SELECT 1 FROM flowsafe_remote_step_held_workflows w
+    WHERE w.workflow_id IN ('*', OLD.workflow_id))
 BEGIN SELECT RAISE(ABORT, 'remote step invocation awaits host settlement'); END
 ```
 
+The scope table has one row per listed workflow, or the single row `*` for
+`true`. A path-safe id cannot be `*`. The step inserts missing rows with
+`INSERT OR IGNORE` and never deletes one.
+
 The additive step reads whether the custody trigger exists. A journal built
-without `hostHeldClose` on a database that has the trigger behaves as if the
-option were set, and `get hostHeldClose()` returns that effective value. Before
-the step has run, it returns the constructor option.
+without `hostHeldClose` on a database that has the trigger applies the stored
+scope, and `get hostHeldClose()` is then `true`: it means that some workflow is
+held. Before the step has run, it reflects the constructor option. A trigger
+without its scope table is an unreadable schema (503).
 Otherwise a Worker built without the option could record a result on a
 close-pending run. One gap remains: a journal instance built without the option
 that ran the step before another Worker created the trigger can still record
@@ -430,8 +460,10 @@ such a result, until it is initialized again or replaced.
 Turning held close off takes a manual
 `DROP TRIGGER flowsafe_remote_step_custody` once nothing is in custody and
 every writer is deployed without the option. Running instances keep the value
-they read, so replace them afterwards. An instance still built with the option
-creates the trigger again. Document that procedure.
+they read, so replace them afterwards, and only then run
+`DROP TABLE flowsafe_remote_step_held_workflows`: an instance that read the
+trigger still names the table. An instance still built with the option creates
+both again. Document that procedure.
 
 New code also puts the matching conditions in its own `WHERE` clauses, so
 normal operation returns coded refusals and never reaches a trigger.
@@ -489,6 +521,7 @@ second and both import this file.
 ```ts
 export const REMOTE_STEP_EPOCH_TABLE = 'flowsafe_remote_step_epochs';
 export const REMOTE_STEP_HOLD_TABLE = 'flowsafe_remote_step_holds';
+export const REMOTE_STEP_HELD_WORKFLOW_TABLE = 'flowsafe_remote_step_held_workflows';
 export const REMOTE_STEP_HELD_TRIGGER = 'flowsafe_remote_step_held';
 export const REMOTE_STEP_CUSTODY_TRIGGER = 'flowsafe_remote_step_custody';
 export const MAX_REMOTE_STEP_DISPATCH_EPOCHS = 3;
@@ -579,7 +612,10 @@ export type RemoteClosePendingNotifier = (
 
 /** What the run object needs from the journal. */
 export interface RemoteStepCloseReader {
+  /** Whether the host settles closes of any workflow. */
   readonly hostHeldClose: boolean;
+  /** Whether the host settles closes of this workflow. */
+  holdsClose(workflowId: string): Promise<boolean>;
   readCloseBlockers(workflowId: string, runId: string): Promise<RemoteStepCloseBlocker[]>;
   /** The external hold on one generation, open or resolved. */
   readHold(
@@ -611,9 +647,10 @@ A step notice carries `status: 'timed_out'`, one invocation,
 `RemoteStepJournal`:
 
 - Constructor: `maxDispatchEpochs?: 1 | 2 | 3` (default 1) and
-  `hostHeldClose?: boolean` (default false). `hostHeldClose` without
-  `verifyWorkflowCompletion` throws, because such a journal cannot dispatch
-  workflow steps.
+  `hostHeldClose?: boolean | { workflowIds: readonly string[] }` (default
+  false). `hostHeldClose` without `verifyWorkflowCompletion` throws, because
+  such a journal cannot dispatch workflow steps. An empty list, a repeated id
+  and an id that is not path-safe throw.
 - `issuePermit(invocationId, lifetimeMs, options?: { dispatchEpoch?: number })`.
   Omitting it means the current epoch and keeps today's refusal once the permit
   is consumed, even if it is fenced.
@@ -1072,7 +1109,8 @@ Target:
   resolving the reader, so other hosts gain no failure mode. Otherwise it
   resolves the reader and returns a `RunCloseGuard` over `readCloseBlockers`.
   If nothing threw, a missing reader or `hostHeldClose` not `true` answers 503
-  for every run and stores nothing.
+  for every run and stores nothing. When the reader's `holdsClose(workflowId)` is
+  false, it returns `undefined`, even if `workflowRemoteStepHost` throws (D-8b).
 - When `workflowRemoteStepHost` or `workflowRemoteSteps` throws,
   `#remoteCloseGuard` reads the stored run. If its `context` contains the
   workflow remote step marker (`mayHoldRemoteStep`), it answers 503 and stores
@@ -1185,7 +1223,8 @@ placeholder number moves:
 - *custody*: the condition of the custody trigger up to its `NOT EXISTS`;
 - *settling row*: a hold row of the current generation with one of the three
   settling outcomes;
-- *awaits the host*: custody and no settling row.
+- *in scope*: a scope row equal to `*` or to the row's `workflow_id`;
+- *awaits the host*: custody, in scope and no settling row.
 
 **`issuePermit`**, current:
 
@@ -1256,7 +1295,7 @@ write becomes:
           AND (target_kind <> 'workflow' OR deadline_at > ?)
 ```
 
-With effective `hostHeldClose` and a workflow target, append
+For a workflow target that `holdsClose` covers, append
 `AND EXISTS (this run's snapshot row that satisfies SNAPSHOT_EXECUTION_OPEN_SQL)`.
 On a miss with no result stored, reread the snapshot to answer
 `REMOTE_STEP_RUN_CLOSING`. Agents have no epoch rows, so the epoch branch never
@@ -1372,6 +1411,8 @@ Current, in `#remoteStepQuery`:
 - Add the `work` category `remote-step-holds`: unresolved `external` rows, key
   `invocation_id, permit_generation`, detail `held_at`.
 - Register both tables in `FLOWSAFE_TABLES` and in the category descriptors.
+  Register `flowsafe_remote_step_held_workflows` there as `excluded`: it is
+  configuration, and `remote-steps` counts the invocations it covers.
 - Probe `sqlite_schema` for both tables, as the method does for the snapshot
   table. A database without them reads as before.
 
@@ -1461,6 +1502,7 @@ Files are under `packages/flowsafe/src/`. "Clock" means a controlled clock.
 | 21 | Suspension deadlines | same file, clock → a step in custody is not resumed and spends no attempt; a parallel due step resumes in the same wake; the object does not wake every second; the host gets a step notice; after hold and resolve the step resumes |
 | 22 | Notice delivery | same file → the handler settles the close before it resolves; a handler that hangs is aborted at 25 s and terminate has already answered |
 | 23 | Activation | same file → `notifyClosed` alone: terminate works without `hostHeldClose`; `notifyClosePending` without it: 503 and nothing stored; no hook and a throwing reader: terminate unaffected; either hook throws: a run without a remote step ends, a run with one answers 503 and stores nothing, also while its row is `running`; a run that reaches a remote step during the request answers 503 and keeps its intent |
+| 23a | Held-close scope (D-8a, D-8b) | `host-kit/remote-step-held-close.test.ts` → with one of two workflows listed: a consumed run of the other ends at once with 200 and its invocation settles; the listed one answers 202; a cancel at the run deadline is `timed_out` only for the listed one; a held invocation does not keep an unlisted run open; the sweep settles the unlisted invocation and reports the listed one. `do-runner/remote-step-journal.test.ts` → malformed scopes, union of two scopes, a journal without the option, custody and late results outside the scope, a missing scope table, the turn-off order. `do-runner/durable-object.test.ts` → a throwing host hook outside the scope |
 | 24 | Lifecycle versions | `do-runner/run-lifecycle.test.ts` → the 0.39.0 parser logic throws on `version: 2` and reads a terminal with `settlement`; each malformed `closeHold` is refused |
 | 25 | Private routes | `host-kit/flowsafe-worker.test.ts`, which holds the existing tests of this route → authorization, exact body, optional `dispatchEpoch`, principal mismatch, coded refusal passed through, for each operation; a `settle-close` body above 64 KiB is accepted |
 | 26 | Workerd | `packages/flowsafe/scripts/spike-verify.mjs`, CI step `Spike verify` → consume, terminate with 202, kill and restart workerd, the notice arrives, the fixture host settles inside its handler, the run is `cancelled` with the digest, the settlement replays. Second scenario: epoch 1 consumed and fenced, epoch 2 issued, epoch 1's late result wins, the run resumes. |
@@ -1579,11 +1621,12 @@ Branch `feat/flowsafe-close-notice`. Not specified here. Done when it is on
   implementation still type-checks.
 - `spike-verify.mjs` pins the number of `work` categories: 11 after CP-NOTICE,
   12 here.
-- Docs state: that `hostHeldClose` applies to the whole database; that both
+- Docs state: that `hostHeldClose` covers every workflow or the listed ones, and
+  that the stored list is a union for the whole database; that both
   `hostHeldClose` and `notifyClosePending` must be set; the upgrade order (every
   writer on the new version and restarted before the option is turned on); that
   invocations in custody at that moment will need a settlement; the
-  `DROP TRIGGER` command; the rollback table; the two settlement tables; that
+  `DROP TRIGGER` and `DROP TABLE` commands in order; the rollback table; the two settlement tables; that
   only the host can release a pending close, with no time limit; `awaitingHost`,
   `onAwaitingHost` and how to settle the list; when `resolveHold` refuses to
   discard a result; what a throwing hook does to terminate and deadline; the 15-minute recheck after a hold is resolved.
