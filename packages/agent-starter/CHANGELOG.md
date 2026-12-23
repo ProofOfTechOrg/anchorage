@@ -1,5 +1,12 @@
 # anchorage-agent-starter
 
+## 0.0.40
+
+### Patch Changes
+
+- Updated dependencies [5670542]
+  - @proofoftech/flowsafe@0.41.0
+
 ## 0.0.39
 
 ### Patch Changes
