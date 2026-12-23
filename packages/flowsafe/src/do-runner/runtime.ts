@@ -1234,8 +1234,13 @@ export interface RunLifecycleTransitionResult {
   closePending?: RunClosePending;
 }
 
-/** Reads the invocations that stop a run closing. */
-export type RunCloseGuard = () => Promise<readonly RemoteStepCloseBlocker[]>;
+/**
+ * Reads the invocations that stop a run closing. `state` is the run as stored
+ * with its accepted intent.
+ */
+export type RunCloseGuard = (
+  state: WorkflowRunState,
+) => Promise<readonly RemoteStepCloseBlocker[]>;
 
 type RunCloseSettlement = { digest: string; settledAt: number };
 
@@ -3666,7 +3671,7 @@ export class RunnerRuntime {
       // this write cannot grow.
       if (!lifecycle?.transitionIntent) await writeIntent({});
       if (closeGuard && !lifecycle?.transitionIntent?.closeHold) {
-        const blockers = await closeGuard();
+        const blockers = await closeGuard(state);
         if (blockers.length > 0) {
           now = Date.now();
           await writeIntent(

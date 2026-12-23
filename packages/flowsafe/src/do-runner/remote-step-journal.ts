@@ -382,6 +382,7 @@ type HoldRow = {
   outcome: RemoteStepHoldOutcome | null;
   resolution_digest: string | null;
   resolved_at: number | null;
+  result_recorded: number;
 };
 
 type CloseBlockerRow = {
@@ -430,6 +431,21 @@ function awaitsHostSql(row: string): string {
   return `(${custodySql(row)} AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
     WHERE h.invocation_id = ${row}.invocation_id AND h.permit_generation = ${row}.permit_generation
       AND h.outcome IN ('expire-no-effect', 'expire-settled-effect', 'cancel')))`;
+}
+
+/** The columns of `HoldRow`, read from the hold table under its own name. */
+const HOLD_COLUMNS_SQL = `*, (SELECT i.result_json IS NOT NULL FROM ${REMOTE_STEP_TABLE} i
+    WHERE i.invocation_id = ${REMOTE_STEP_HOLD_TABLE}.invocation_id) AS result_recorded`;
+
+/** The settlement outcome a recorded close gives `row`, or `otherwise`. */
+function closeOutcomeSql(row: string, otherwise: string): string {
+  return `COALESCE(
+    (SELECT CASE h.outcome WHEN 'cancel' THEN 'terminal-not-success' ELSE 'deadline-expired' END
+      FROM ${REMOTE_STEP_HOLD_TABLE} h
+      WHERE h.invocation_id = ${row}.invocation_id
+        AND h.permit_generation = ${row}.permit_generation
+        AND h.reason = 'close'),
+    ${otherwise})`;
 }
 
 function closeBlockerColumnsSql(row: string): string {
@@ -493,6 +509,7 @@ function externalHold(row: HoldRow): RemoteStepHold {
             resolvedAt: row.resolved_at,
           },
         }),
+    ...(row.result_recorded === 1 ? { resultRecorded: true } : {}),
   };
 }
 
@@ -597,6 +614,10 @@ export interface RemoteStepExpirySweepResult {
   closeNotices?: { delivered: number; failed: number };
 }
 
+export type RemoteStepAwaitingHostListener = (
+  awaitingHost: RemoteStepExpirySweepResult['awaitingHost'],
+) => void | Promise<void>;
+
 export interface RecordedRemoteStepResult {
   invocationId: string;
   resultJson: string;
@@ -659,7 +680,7 @@ export interface RemoteStepNotificationOperation {
 
 class RemoteStepRefusal extends DoStatusError {
   readonly status: number;
-  override readonly reason?: DoRefusalReason;
+  declare readonly reason?: DoRefusalReason;
 
   constructor(status: number, message: string, reason?: DoRefusalReason) {
     super(message);
@@ -2414,14 +2435,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     // A host can settle a close after the deadline of an invocation that was
     // cancelled in time, so its recorded outcome stands over the clock.
     const outcome = `CASE WHEN result_json IS NOT NULL THEN 'terminal-not-success'
-              ELSE COALESCE(
-                (SELECT CASE h.outcome WHEN 'cancel' THEN 'terminal-not-success' ELSE 'deadline-expired' END
-                  FROM ${REMOTE_STEP_HOLD_TABLE} h
-                  WHERE h.invocation_id = ${REMOTE_STEP_TABLE}.invocation_id
-                    AND h.permit_generation = ${REMOTE_STEP_TABLE}.permit_generation
-                    AND h.reason = 'close'),
-                CASE WHEN deadline_at <= ?1
-                  THEN 'deadline-expired' ELSE 'terminal-not-success' END) END`;
+              ELSE ${closeOutcomeSql(
+                REMOTE_STEP_TABLE,
+                `CASE WHEN deadline_at <= ?1
+                  THEN 'deadline-expired' ELSE 'terminal-not-success' END`,
+              )} END`;
     const values = [...bindings, ...gate.values];
     const inserts: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
     const updates: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
@@ -2732,9 +2750,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     const invocationPredicate = settlingRetainedResult
       ? RETAINED_WORKFLOW_INVOCATION_SQL
       : `${RESULTLESS_OPEN_INVOCATION_SQL} AND deadline_at <= ?1`;
+    // The sweep can reach an invocation between its recorded close settlement
+    // and the commit of the run.
     const outcome = settlingRetainedResult
-      ? 'terminal-not-success'
-      : 'deadline-expired';
+      ? `'terminal-not-success'`
+      : closeOutcomeSql(REMOTE_STEP_TABLE, `'deadline-expired'`);
     const where = `invocation_id = ? AND ${invocationPredicate} AND operation_state IS NULL
           AND ${this.#settleableSql(REMOTE_STEP_TABLE)}
           AND deployment_id = ? AND table_prefix = ?
@@ -2744,7 +2764,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     const values = [...bindings, ...gate.values];
     const update = this.#db
       .prepare(`UPDATE ${REMOTE_STEP_TABLE}
-        SET status = 'failed', settlement_outcome = '${outcome}', settled_at = ?1,
+        SET status = 'failed', settlement_outcome = ${outcome}, settled_at = ?1,
             write_revision = write_revision + 1, write_generation = write_generation + 1
         WHERE ${where}
         RETURNING *`)
@@ -2755,11 +2775,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       const committed = await this.#transaction([
         this.#db
           .prepare(
-            closeNoticeInsertSql(
-              where,
-              `'${outcome}'`,
-              `?${values.length + 1}`,
-            ),
+            closeNoticeInsertSql(where, outcome, `?${values.length + 1}`),
           )
           .bind(...values, runStatus ?? null),
         update,
@@ -2785,12 +2801,19 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     throw new RemoteStepRefusal(409, 'remote step settlement changed');
   }
 
+  /**
+   * Throws the first settlement failure after it has tried the other rows.
+   * `onAwaitingHost` receives a list that is not empty before that throw, so an
+   * invocation that never settles cannot hide the ones the host must settle.
+   */
   async settleExpiredInvocations({
     limit,
     closeNotices = false,
+    onAwaitingHost,
   }: {
     limit: number;
     closeNotices?: boolean;
+    onAwaitingHost?: RemoteStepAwaitingHostListener;
   }): Promise<RemoteStepExpirySweepResult> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new RemoteStepRefusal(400, 'remote step expiry limit is malformed');
@@ -2886,9 +2909,16 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       if (candidates.length < limit) break;
       after = candidates.at(-1);
     }
+    if (this.#hostHeldClose) {
+      try {
+        result.awaitingHost = await this.#readAwaitingHost(limit, now);
+        if (result.awaitingHost.length > 0)
+          await onAwaitingHost?.(result.awaitingHost);
+      } catch (error) {
+        firstFailure ??= { error };
+      }
+    }
     if (firstFailure) throw firstFailure.error;
-    if (this.#hostHeldClose)
-      result.awaitingHost = await this.#readAwaitingHost(limit, now);
     return result;
   }
 
@@ -3088,7 +3118,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
           AND i.status IN ('dispatched', 'result-retained')
           AND NOT EXISTS (${closeRow})
           AND ${gate.predicate}
-        ON CONFLICT DO NOTHING RETURNING *`)
+        ON CONFLICT DO NOTHING RETURNING ${HOLD_COLUMNS_SQL}`)
       .bind(...bindings, ...gate.values)
       .all<HoldRow>();
     if (results[0]) return { kind: 'held', hold: externalHold(results[0]) };
@@ -3131,7 +3161,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       throw new RemoteStepRefusal(400, 'remote step control is malformed');
     await this.#ensureControl();
     const { results } = await this.#db
-      .prepare(`SELECT * FROM ${REMOTE_STEP_HOLD_TABLE}
+      .prepare(`SELECT ${HOLD_COLUMNS_SQL} FROM ${REMOTE_STEP_HOLD_TABLE}
         WHERE invocation_id = ? AND permit_generation = ? AND reason = 'external'`)
       .bind(invocationId, permitGeneration)
       .all<HoldRow>();
@@ -3141,7 +3171,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
   /**
    * `finalize` releases the invocation to wait for its result; any other
    * outcome settles it. A finalized hold accepts one settling outcome once no
-   * result can arrive.
+   * result can arrive. A settling outcome is refused while the run can still
+   * use a recorded result; `finalize` then releases that result.
    */
   async resolveHold({
     invocationId,
@@ -3193,10 +3224,14 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
         : outcome === 'cancel'
           ? cancellable
           : '1';
+    const usableResult = `(i.result_json IS NOT NULL AND ${finalizable})`;
+    const contradictsClose = `EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+      WHERE h.invocation_id = ?1 AND h.permit_generation = ?2
+        AND h.reason = 'close' AND h.outcome <> ?3)`;
     const resolvable = settles
-      ? `(${REMOTE_STEP_HOLD_TABLE}.outcome IS NULL OR (
+      ? `((${REMOTE_STEP_HOLD_TABLE}.outcome IS NULL AND NOT ${usableResult}) OR (
             ${REMOTE_STEP_HOLD_TABLE}.outcome = 'finalize'
-            AND ${custodySql('i')} AND NOT ${finalizable}))`
+            AND ${custodySql('i')} AND NOT ${finalizable} AND NOT ${contradictsClose}))`
       : `${REMOTE_STEP_HOLD_TABLE}.outcome IS NULL`;
     const statements = [
       this.#db
@@ -3208,7 +3243,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
                 AND i.status IN ('dispatched', 'result-retained')
                 AND ${resolvable} AND ${legal})
             AND ${gate.predicate}
-          RETURNING *`)
+          RETURNING ${HOLD_COLUMNS_SQL}`)
         .bind(...bindings, ...gate.values),
     ];
     // The hold trigger aborts this write unless the hold is already resolved.
@@ -3250,22 +3285,35 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     await this.#assertSettlementFenceUnchanged(gate.observed);
     const { results: states } = await this.#db
       .prepare(`SELECT ${custodySql('i')} AS custody, ${finalizable} AS finalizable,
-          ${cancellable} AS cancellable
+          ${cancellable} AS cancellable, ${usableResult} AS usable_result,
+          ${contradictsClose} AS contradicts_close
         FROM ${REMOTE_STEP_TABLE} AS i
         WHERE i.invocation_id = ?1 AND i.permit_generation = ?2`)
       .bind(...bindings)
-      .all<{ custody: number; finalizable: number; cancellable: number }>();
+      .all<{
+        custody: number;
+        finalizable: number;
+        cancellable: number;
+        usable_result: number;
+        contradicts_close: number;
+      }>();
     const state = states[0];
     if (
       hold.resolution &&
       (!settles ||
         hold.resolution.outcome !== 'finalize' ||
         state?.custody !== 1 ||
-        state.finalizable === 1)
+        state.finalizable === 1 ||
+        state.contradicts_close === 1)
     )
       throw controlRefusal(
         'REMOTE_STEP_HOLD_CONFLICT',
         'remote step hold has another resolution',
+      );
+    if (settles && state?.usable_result === 1)
+      throw controlRefusal(
+        'REMOTE_STEP_RESULT_RETAINED',
+        'remote step invocation has a result its run can still use',
       );
     if (outcome === 'finalize' && state?.finalizable !== 1)
       throw controlRefusal(
@@ -3356,6 +3404,10 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
             JOIN ${REMOTE_STEP_TABLE} AS i ON i.invocation_id = json_extract(l.value, '$[0]')
               AND i.permit_generation = json_extract(l.value, '$[1]')
             WHERE i.target_kind = 'workflow' AND i.deployment_id = ?4 AND i.table_prefix = ?5
+              AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} AS h
+                WHERE h.invocation_id = i.invocation_id AND h.permit_generation = i.permit_generation
+                  AND h.reason = 'external'
+                  AND h.outcome NOT IN ('finalize', json_extract(l.value, '$[2]')))
           ) = json_array_length(?1)
           AND ${gate.predicate}
         ON CONFLICT DO NOTHING`)
@@ -3388,7 +3440,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
     throw controlRefusal(
       'RUN_CLOSE_SETTLEMENT_MISMATCH',
-      'remote step close settlement names another invocation',
+      'remote step close settlement does not match its invocations',
     );
   }
 

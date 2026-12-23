@@ -258,11 +258,19 @@ A hold changes these outcomes: an unresolved hold blocks the settlement, and a h
 The sweep result's `awaitingHost` lists the invocations that no close will settle, for example in a run that failed while its executor was still running. Call `holdInvocation` and then `resolveHold` for each one:
 
 ```typescript
-const tick = createRemoteStepExpirySweep({ journal, host: remoteStepHost });
-const { awaitingHost } = await tick();
-for (const invocation of awaitingHost)
-  await stopExecutorAndResolveHold(invocation);
+const tick = createRemoteStepExpirySweep({
+  journal,
+  host: remoteStepHost,
+  async onAwaitingHost(awaitingHost) {
+    for (const invocation of awaitingHost)
+      await stopExecutorAndResolveHold(invocation);
+  },
+});
 ```
+
+The callback also runs when the sweep then throws because another invocation could not be settled.
+
+If a result arrived during a hold and the run can still use it, `resolveHold` accepts only `finalize`. Any other outcome answers `REMOTE_STEP_RESULT_RETAINED`.
 
 You can also use `holdInvocation` and `resolveHold` without `hostHeldClose` to freeze one invocation. To replace a dispatch whose executor you lost, set `maxDispatchEpochs`, fence the epoch with `fenceDispatchEpoch`, and issue a permit for the next one. The executor must deduplicate its effect by `invocationId`, because a result from the fenced dispatch still counts.
 

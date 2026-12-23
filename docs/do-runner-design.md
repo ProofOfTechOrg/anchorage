@@ -520,18 +520,20 @@ A fence does not stop the executor and does not refuse its result. A result from
 - `expire-no-effect` and `expire-settled-effect` settle it as `deadline-expired`.
 - `cancel` settles it as `terminal-not-success`.
 
+If a result was recorded, `hold.resultRecorded` is `true` in the answers of `holdInvocation`, `resolveHold` and `readHold`. While the run can still use that result, which is whenever `finalize` is accepted, a settling outcome answers `REMOTE_STEP_RESULT_RETAINED`. Use `finalize` to release the result to the run. Once `finalize` is refused, a settling outcome discards the result, and `resultRecorded` tells you that it did.
+
 The stored hold keeps the exact outcome and digest. The outcomes a host can use depend on the run. In this table, a closing run has an accepted cancellation or expiry and has not ended. Its invocation is expired if `deadlineAt` is at or before the time the cancellation was accepted.
 
 | Run state | `finalize` | `expire-no-effect`, `expire-settled-effect` | `cancel` |
 | --- | --- | --- | --- |
-| Open, before the invocation’s deadline | Accepted | Accepted | Accepted |
+| Open, before the invocation’s deadline | Accepted | Accepted without a recorded result, otherwise `REMOTE_STEP_RESULT_RETAINED` | Accepted without a recorded result, otherwise `REMOTE_STEP_RESULT_RETAINED` |
 | Open, at or after the invocation’s deadline | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
 | Closing as `cancelled`, invocation not expired | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | Accepted |
 | Closing as `cancelled`, invocation expired | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
 | Closing as `timed_out` | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
 | Ended | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | Accepted if the invocation’s deadline is later than the recorded end of a `cancelled` run. Refused for a `timed_out` run. For any other ended run, or a run whose snapshot is gone, the deadline is compared with the current time. |
 
-One generation can have one hold. After `finalize`, the same hold accepts one settling outcome if the invocation is still in custody and `finalize` would be refused. Before that point, it answers `REMOTE_STEP_HOLD_CONFLICT`.
+One generation can have one hold. After `finalize`, the same hold accepts one settling outcome if the invocation is still in custody and `finalize` would be refused. Before that point, or if the outcome differs from a recorded close settlement, it answers `REMOTE_STEP_HOLD_CONFLICT`.
 
 Resolving a hold does not wake the run’s Durable Object. A step whose suspension deadline came due during the hold resumes when the object next checks it, up to 15 minutes later.
 
@@ -547,6 +549,8 @@ Two settings turn it on, and both are required:
 | Yes | No | The run closes at once. Its invocations in custody stay open and appear in [`awaitingHost`](#settle-invocations-reported-in-awaitinghost). |
 | No | Yes | Terminate and deadline requests answer `503` and store nothing |
 | No | No | The run closes at once and its invocations are settled with it |
+
+If `workflowRemoteStepHost` or `workflowRemoteSteps` throws, terminate and deadline requests answer `503` only for a run in which a step has suspended on a workflow remote step. Any other run ends as usual. If a run first reaches such a step while the request is in progress, the request also answers `503`, the cancellation stays stored, and the alarm finishes the close when the hooks work again.
 
 `notifyClosed` alone does not turn it on. `hostHeldClose` requires `verifyWorkflowCompletion`. The run object needs Durable Object alarms and the storage that `createD1Storage()` composes.
 
@@ -618,7 +622,7 @@ Under `hostHeldClose`, the expiry sweep leaves invocations in custody alone and 
 
 For each entry, stop the executor or confirm that it stopped, then call `holdInvocation` and `resolveHold` with a settling outcome. If its hold was resolved with `finalize` earlier, call `resolveHold` alone. An entry is returned by later sweeps until it is settled.
 
-Each sweep returns at most `limit` entries, starting at a random invocation, so later sweeps reach the rest. A sweep that throws returns no list. Read the list from the result of `createRemoteStepExpirySweep` or `settleExpiredInvocations`; the `remote-step-expiry` log also contains it. Without `hostHeldClose` the list is empty.
+Each sweep returns at most `limit` entries, starting at a random invocation, so later sweeps reach the rest. Read the list from the result of `createRemoteStepExpirySweep` or `settleExpiredInvocations`; the `remote-step-expiry` log also contains it. A sweep throws its first settlement failure and then returns no result. Pass `onAwaitingHost` to either function to receive a list that is not empty before that failure is thrown, so that one invocation that never settles cannot hide the others. The sweep waits for the callback, and throws the callback’s error if no settlement failed. Without `hostHeldClose` the list is empty.
 
 #### Turn host-held close off
 
@@ -1001,6 +1005,7 @@ The runner preserves stable statuses and structured refusal reasons across Durab
 | `REMOTE_STEP_HELD` | The invocation is held, or is in custody and only the host can settle it |
 | `REMOTE_STEP_HOLD_CONFLICT` | The generation has another hold, another resolution or a close settlement |
 | `REMOTE_STEP_HOLD_NOT_FOUND` | The generation has no hold to resolve |
+| `REMOTE_STEP_RESULT_RETAINED` | A settling outcome would discard a recorded result that the run can still use |
 | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | No result can arrive any more: the deadline passed, or the run is closing or ended |
 | `REMOTE_STEP_CANCEL_EXPIRED` | The invocation’s own deadline came before the cancellation, or its run timed out |
 | `REMOTE_STEP_RUN_CLOSING` | A result arrived after the close was accepted |

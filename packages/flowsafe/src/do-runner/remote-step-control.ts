@@ -66,6 +66,7 @@ export const REMOTE_STEP_CONTROL_REFUSALS = {
   REMOTE_STEP_HOLD_CONFLICT: 409,
   REMOTE_STEP_HOLD_NOT_FOUND: 404,
   REMOTE_STEP_FINALIZE_UNAVAILABLE: 409,
+  REMOTE_STEP_RESULT_RETAINED: 409,
   REMOTE_STEP_CANCEL_EXPIRED: 409,
   REMOTE_STEP_RUN_CLOSING: 409,
   RUN_CLOSE_NOT_PENDING: 409,
@@ -96,6 +97,11 @@ export interface RemoteStepHold {
     digest: string;
     resolvedAt: number;
   };
+  /**
+   * Present when the invocation has a recorded result. With a settling
+   * resolution, the run never received that result.
+   */
+  resultRecorded?: true;
 }
 
 export interface RemoteStepDispatchEpoch {

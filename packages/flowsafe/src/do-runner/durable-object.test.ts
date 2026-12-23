@@ -5201,7 +5201,7 @@ describe('DurableObjectRunner interrupted closes', () => {
         env.runtime = init(
           { storage: env.storage },
           {
-            executionFence: env.fence,
+            executionFence: env.fence ?? newTestExecutionFence(env.storage),
             startIdempotency: newTestStartIdempotency(env.storage),
           },
         ).runtime;
@@ -14847,6 +14847,113 @@ describe('workflow remote held close', () => {
       status: 200,
       body: { status: 'cancelled' },
     });
+  });
+
+  const HOOK_FAILURES = ['workflowRemoteStepHost', 'workflowRemoteSteps'];
+
+  /** Makes one hook throw, as a host does during an outage. */
+  function failHook(
+    h: Awaited<ReturnType<typeof heldFixture>>,
+    hook: string,
+  ): void {
+    const fault = new Error('host unavailable');
+    if (hook === 'workflowRemoteSteps')
+      h.resolveReader.mockRejectedValue(fault);
+    else
+      h.host.mockImplementation(() => {
+        throw fault;
+      });
+  }
+
+  async function patchSnapshot(
+    h: Awaited<ReturnType<typeof heldFixture>>,
+    path: string,
+    value: unknown,
+  ): Promise<void> {
+    await testDatabase(h.env.storage)
+      .prepare(
+        'UPDATE mastra_workflow_snapshot SET snapshot = json_set(snapshot, ?, json(?)) WHERE run_id = ?',
+      )
+      .bind(path, JSON.stringify(value), runId)
+      .run();
+  }
+
+  it.each(
+    HOOK_FAILURES,
+  )('ends a run without a remote step although %s throws', async (hook) => {
+    const cancelled = await heldFixture({ workflowId: 'plain' });
+    const expired = await heldFixture({
+      workflowId: 'plain',
+      deadlineMs: 10_000,
+    });
+    for (const h of [cancelled, expired]) failHook(h, hook);
+
+    expect(await cancelled.send(1_000, 'terminate')).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+    expect(await expired.sweep(10_000)).toMatchObject({
+      status: 200,
+      body: { status: 'timed_out' },
+    });
+  });
+
+  it.each(
+    HOOK_FAILURES.flatMap((hook) =>
+      ['suspended', 'running'].map((status) => [hook, status] as const),
+    ),
+  )('refuses to end a remote step run while %s throws and its row is %s', async (hook, status) => {
+    const h = await heldFixture();
+    await patchSnapshot(h, '$.status', status);
+    failHook(h, hook);
+
+    expect((await h.send(1_000, 'terminate')).status).toBe(503);
+    expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
+    expect(h.record()).toBeUndefined();
+  });
+
+  it('waits for the reader when a run reaches a remote step before its cancel is stored', async () => {
+    const h = await heldFixture({ workflowId: 'plain' });
+    failHook(h, 'workflowRemoteSteps');
+    const put = h.storage.put.bind(h.storage);
+    vi.spyOn(h.storage, 'put').mockImplementation(async (key, value) => {
+      if (key === 'flowsafe:run-close:v1')
+        await patchSnapshot(h, '$.context.execute.suspendPayload.remoteStep', {
+          marker: WORKFLOW_REMOTE_STEP_MARKER,
+          request: {},
+        });
+      await put(key, value);
+    });
+
+    expect((await h.send(1_000, 'terminate')).status).toBe(503);
+
+    const lifecycle = await h.lifecycle();
+    expect(lifecycle?.transitionIntent?.status).toBe('cancelled');
+    expect(lifecycle?.terminal).toBeUndefined();
+    expect(h.record()).toBeDefined();
+  });
+
+  it.each(
+    HOOK_FAILURES,
+  )('settles an interrupted run without a remote step although %s throws', async (hook) => {
+    const h = await heldFixture({ workflowId: 'plain' });
+    await patchSnapshot(h, '$.status', 'running');
+    h.values.set('flowsafe:run-leg:v1', {
+      version: 1,
+      workflowId: 'plain',
+      runId,
+      token: 'stopped-leg',
+      trigger: 'resume',
+      startedAt: h.startedAt,
+    });
+    failHook(h, hook);
+
+    await h.wake(400_000);
+
+    expect((await storedSnapshot(h.env.storage, 'plain', runId))?.status).toBe(
+      'failed',
+    );
+    expect(h.values.has('flowsafe:run-leg:v1')).toBe(false);
   });
 
   it('needs the reader to resume a remote step and never for another step', async () => {

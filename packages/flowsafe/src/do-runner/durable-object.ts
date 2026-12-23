@@ -1404,7 +1404,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
   /**
    * The custody read a close must pass, or undefined for a host that does not
    * settle closes. It refuses before anything is stored when the host asks for
-   * held close and its journal cannot serve it.
+   * held close and its journal cannot serve it. A hook that throws refuses only
+   * a run whose stored state can hold a workflow remote step.
    */
   async #remoteCloseGuard(
     runtime: RunnerRuntime,
@@ -1435,10 +1436,23 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       hostError !== undefined ||
       reader?.hostHeldClose !== true ||
       !readCloseBlockers
-    )
-      throw new HeldCloseUnavailableError('held close is unavailable', {
-        cause: hostError ?? readerError,
+    ) {
+      const cause = hostError ?? readerError;
+      const unavailable = () =>
+        new HeldCloseUnavailableError('held close is unavailable', { cause });
+      if (cause === undefined) throw unavailable();
+      const stored = await runtime.authoritativeStartState(workflowId, runId, {
+        includeLegacy: true,
       });
+      if (stored && mayHoldRemoteStep(stored.snapshot)) throw unavailable();
+      console.error('remote step hooks are unavailable', cause);
+      // The run can suspend on a remote step before its intent is stored, and
+      // no permit is consumed after that.
+      return async (state) => {
+        if (mayHoldRemoteStep(state)) throw unavailable();
+        return [];
+      };
+    }
     return () => readCloseBlockers(workflowId, runId);
   }
 
@@ -6976,6 +6990,22 @@ function suspendedOnRemoteStep(summary: RunSummary | undefined): boolean {
   return Object.values(payloads).some(
     (payload: { remoteStep?: { marker?: unknown } | null } | null) =>
       payload?.remoteStep?.marker === WORKFLOW_REMOTE_STEP_MARKER,
+  );
+}
+
+/**
+ * Whether any step of a stored run has suspended on a workflow remote step. A
+ * permit is consumed only against such a stored suspension. A resumed parallel
+ * leg leaves the run running with its siblings' suspensions in `context`, which
+ * the run summary omits.
+ */
+function mayHoldRemoteStep({
+  context,
+}: {
+  readonly context?: unknown;
+}): boolean {
+  return (
+    JSON.stringify(context)?.includes(WORKFLOW_REMOTE_STEP_MARKER) ?? false
   );
 }
 

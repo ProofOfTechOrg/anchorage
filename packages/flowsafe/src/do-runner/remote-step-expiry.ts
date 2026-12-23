@@ -8,6 +8,7 @@ import {
   waitForSignal,
 } from './remote-step-close-notice.js';
 import {
+  type RemoteStepAwaitingHostListener,
   type RemoteStepExpirySweepResult,
   type RemoteStepJournal,
   RemoteStepSettlementFencedError,
@@ -17,25 +18,32 @@ import {
  * `host` takes the object the runner returns from `workflowRemoteStepHost`.
  * With its `notifyClosed`, each pass stores a notice with every settlement and
  * then delivers one page of notices for up to `limit` runs.
+ *
+ * `onAwaitingHost` receives the pass's `awaitingHost` even when the pass then
+ * throws a settlement failure. The pass waits for it.
  */
 export function createRemoteStepExpirySweep({
   journal,
   limit = 16,
   host,
+  onAwaitingHost,
 }: {
   journal: RemoteStepJournal;
   limit?: number;
   host?: WorkflowRemoteStepHost;
+  onAwaitingHost?: RemoteStepAwaitingHostListener;
 }): () => Promise<RemoteStepExpirySweepResult> {
   return async () => {
     const notifyClosed = host?.notifyClosed?.bind(host);
-    if (!notifyClosed) return journal.settleExpiredInvocations({ limit });
+    if (!notifyClosed)
+      return journal.settleExpiredInvocations({ limit, onAwaitingHost });
     let swept: RemoteStepExpirySweepResult | undefined;
     let failure: { error: unknown } | undefined;
     try {
       swept = await journal.settleExpiredInvocations({
         limit,
         closeNotices: true,
+        onAwaitingHost,
       });
     } catch (error) {
       failure = { error };

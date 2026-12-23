@@ -296,6 +296,7 @@ export {
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,
+  type RemoteStepAwaitingHostListener,
   type RemoteStepExpirySettlement,
   type RemoteStepExpirySweepResult,
   type RemoteStepInvocation,
