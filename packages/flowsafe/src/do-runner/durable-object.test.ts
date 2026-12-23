@@ -5216,9 +5216,7 @@ describe('DurableObjectRunner interrupted closes', () => {
     expect((await h.terminate(1_000)).status).toBe(500);
 
     let due = 61_000;
-    for (const delay of [
-      60_000, 120_000, 240_000, 480_000, 900_000, 900_000,
-    ]) {
+    for (const delay of [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
       await h.wake(due);
       due += delay;
       expect(h.record()?.nextAttemptAt).toBe(h.startedAt + due);
