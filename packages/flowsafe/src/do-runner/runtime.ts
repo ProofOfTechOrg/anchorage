@@ -3173,7 +3173,7 @@ export class RunnerRuntime {
         }
         const { state, row } = read;
         const existingIntent = lifecycle?.transitionIntent;
-        if (existingIntent?.childCascadeStarted) {
+        if (existingIntent) {
           if (
             cas &&
             (existingIntent.status !== intendedStatus ||
@@ -3182,14 +3182,6 @@ export class RunnerRuntime {
           )
             return undefined;
           return cancelTarget(existingIntent.status);
-        }
-        if (
-          existingIntent?.status === intendedStatus &&
-          (cas === undefined ||
-            (existingIntent.expectedRevision === cas.expectedRevision &&
-              existingIntent.expectedDeadlineAt === cas.expectedDeadlineAt))
-        ) {
-          return cancelTarget();
         }
         if (
           cas &&
@@ -3203,7 +3195,6 @@ export class RunnerRuntime {
         if (
           state.status === 'canceled' &&
           intendedStatus === 'cancelled' &&
-          existingIntent === undefined &&
           cas === undefined
         ) {
           return undefined;
@@ -3440,8 +3431,7 @@ export class RunnerRuntime {
         state.status as RunStatus,
       );
     }
-    if (transitionIntent?.childCascadeStarted && cas === undefined)
-      status = transitionIntent.status;
+    if (transitionIntent && cas === undefined) status = transitionIntent.status;
     const intentMatchesTransition =
       transitionIntent?.status === status &&
       (cas === undefined ||
@@ -3451,7 +3441,8 @@ export class RunnerRuntime {
     if (
       cas !== undefined &&
       !intentMatchesCas &&
-      (lifecycle?.revision !== cas.expectedRevision ||
+      (transitionIntent !== undefined ||
+        lifecycle?.revision !== cas.expectedRevision ||
         lifecycle.deadlineAt !== cas.expectedDeadlineAt ||
         lifecycle.deadlineAt === undefined ||
         lifecycle.deadlineAt > now)

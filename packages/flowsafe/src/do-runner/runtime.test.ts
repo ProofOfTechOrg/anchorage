@@ -5614,6 +5614,87 @@ describe('RunnerRuntime run lifecycle', () => {
     expect(first.summary).not.toHaveProperty('error');
   });
 
+  async function expiredRun(runId: string) {
+    const storage = new InMemoryStore();
+    const { runtime } = buildRuntime(storage);
+    await runtime.start('demo-approval', {
+      runId,
+      inputData: { topic: 'close' },
+      deadlineMs: 0,
+    });
+    const workflows = await storage.getStore('workflows');
+    return {
+      runtime,
+      // The sweep's compare-and-set, as read from the row at this moment.
+      cas: async () => {
+        const snapshot = await workflows?.loadWorkflowSnapshot({
+          workflowName: 'demo-approval',
+          runId,
+        });
+        const lifecycle = lifecycleFromRequestContext(snapshot?.requestContext);
+        if (lifecycle?.deadlineAt === undefined)
+          throw new Error('run deadline missing');
+        return {
+          expectedRevision: lifecycle.revision,
+          expectedDeadlineAt: lifecycle.deadlineAt,
+        };
+      },
+    };
+  }
+
+  it('keeps a recorded cancellation when a deadline sweep reads the row after it', async () => {
+    const runId = 'cancel-before-sweep';
+    const { runtime, cas } = await expiredRun(runId);
+    await runtime.cancelActiveExecution('demo-approval', runId, 'cancelled', [
+      principal,
+    ]);
+
+    const swept = await cas();
+    await runtime.cancelActiveExecution(
+      'demo-approval',
+      runId,
+      'timed_out',
+      [principal],
+      swept,
+    );
+    await expect(
+      runtime.timeOut('demo-approval', runId, swept),
+    ).resolves.toMatchObject({
+      transitioned: false,
+      casMatched: false,
+      summary: { status: 'suspended' },
+    });
+
+    await expect(
+      runtime.terminate('demo-approval', runId),
+    ).resolves.toMatchObject({
+      transitioned: true,
+      summary: { status: 'cancelled' },
+    });
+  });
+
+  it('completes a recorded expiry when a cancellation arrives after it', async () => {
+    const runId = 'expiry-before-cancel';
+    const { runtime, cas } = await expiredRun(runId);
+    await runtime.cancelActiveExecution(
+      'demo-approval',
+      runId,
+      'timed_out',
+      [principal],
+      await cas(),
+    );
+
+    await runtime.cancelActiveExecution('demo-approval', runId, 'cancelled', [
+      principal,
+    ]);
+    await expect(
+      runtime.terminate('demo-approval', runId),
+    ).resolves.toMatchObject({
+      transitioned: true,
+      summary: { status: 'timed_out' },
+    });
+  });
+
   it('refuses a persisted disputed settlement before cancellation', async () => {
     const { runtime } = buildRuntime(new InMemoryStore());
     const started = await runtime.start('demo-approval', {

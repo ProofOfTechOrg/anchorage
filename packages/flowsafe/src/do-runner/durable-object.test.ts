@@ -5047,6 +5047,204 @@ describe('DurableObjectRunner.fetch', () => {
   });
 });
 
+describe('DurableObjectRunner interrupted closes', () => {
+  const RUN_CLOSE_KEY = 'flowsafe:run-close:v1';
+  const runId = 'interrupted-close';
+  const path = `/runs/gated/${runId}`;
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** A suspended run on a clock counted in milliseconds from its start. */
+  async function closeFixture(deadlineMs?: number) {
+    const env = makeProductionEnv();
+    const journal = durableKeyValueStorageFixture();
+    const startedAt = Date.now();
+    const at = async <T>(offset: number, work: () => Promise<T>) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(startedAt + offset);
+      try {
+        return await work();
+      } finally {
+        now.mockRestore();
+      }
+    };
+    // Each call is a new object on the same storage, with its own runtime.
+    const open = (state = journal.state) => new TestRunner(state, env);
+    const lifecycle = async () => {
+      const workflows = await env.storage.getStore('workflows');
+      const snapshot = await workflows?.loadWorkflowSnapshot({
+        workflowName: 'gated',
+        runId,
+      });
+      return lifecycleFromRequestContext(snapshot?.requestContext);
+    };
+    const started = await at(0, () =>
+      open().fetch(
+        post('/runs', {
+          workflowId: 'gated',
+          runId,
+          inputData: { topic: 't' },
+          deadlineMs,
+        }),
+      ),
+    );
+    expect(started.status).toBe(200);
+    return {
+      env,
+      journal,
+      at,
+      open,
+      lifecycle,
+      wake: (offset: number) => at(offset, () => open().alarm()),
+      terminate: (offset: number) =>
+        at(offset, () => open().fetch(post(`${path}/terminate`, {}))),
+      sweep: async (offset: number) => {
+        const stored = await lifecycle();
+        return at(offset, () =>
+          open().fetch(
+            post(
+              `${path}/deadline`,
+              {
+                expectedRevision: stored?.revision,
+                expectedDeadlineAt: stored?.deadlineAt,
+              },
+              {
+                kind: 'system',
+                id: 'maintenance',
+                purpose: 'run-deadline-maintenance',
+              },
+            ),
+          ),
+        );
+      },
+      refuseTerminalWrites: () =>
+        testDatabase(env.storage)
+          .prepare(
+            `CREATE TRIGGER refuse_terminal
+             BEFORE UPDATE ON mastra_workflow_snapshot
+             WHEN json_extract(NEW.snapshot, '$.status') = 'cancelled'
+             BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END`,
+          )
+          .run(),
+      acceptTerminalWrites: () =>
+        testDatabase(env.storage).prepare('DROP TRIGGER refuse_terminal').run(),
+      status: async () =>
+        (await gatedRuntime(env.storage, env.fence).status('gated', runId))
+          ?.status,
+      record: () =>
+        journal.values.get(RUN_CLOSE_KEY) as
+          | { nextAttemptAt: number }
+          | undefined,
+      alarmOffset: async () => {
+        const alarm = await journal.storage.getAlarm?.();
+        return alarm == null ? null : alarm - startedAt;
+      },
+      startedAt,
+    };
+  }
+
+  it('finishes from the alarm a cancellation that stopped after its intent', async () => {
+    const h = await closeFixture();
+    await h.refuseTerminalWrites();
+    expect((await h.terminate(1_000)).status).toBe(500);
+    await h.acceptTerminalWrites();
+    expect(await h.status()).toBe('suspended');
+    expect(await h.alarmOffset()).toBe(61_000);
+
+    await h.wake(61_000);
+
+    expect(await h.status()).toBe('cancelled');
+    expect((await h.lifecycle())?.terminal?.cleanupCompletedAt).toEqual(
+      expect.any(Number),
+    );
+    await expect(h.env.owners.owner('run', runId)).resolves.toBeUndefined();
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+  });
+
+  it('leaves no record and no wake after a cancellation that completes', async () => {
+    const h = await closeFixture();
+
+    expect((await h.terminate(1_000)).status).toBe(200);
+
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+  });
+
+  it('finishes a cancellation stored without a record after one deadline sweep', async () => {
+    const h = await closeFixture(1_000);
+    await h.at(500, () =>
+      gatedRuntime(h.env.storage, h.env.fence).cancelActiveExecution(
+        'gated',
+        runId,
+        'cancelled',
+        [OWNER_PRINCIPAL],
+      ),
+    );
+    expect(h.record()).toBeUndefined();
+
+    const swept = await h.sweep(2_000);
+    expect(swept.status).toBe(200);
+    expect(await swept.json()).toMatchObject({ status: 'suspended' });
+
+    await h.wake(62_000);
+    expect(await h.status()).toBe('cancelled');
+    expect(h.record()).toBeUndefined();
+  });
+
+  it('terminates without a record on storage that has no alarms', async () => {
+    const h = await closeFixture();
+    const { setAlarm: _setAlarm, ...storage } = h.journal.storage;
+    const runner = h.open({ storage } as unknown as DurableObjectState);
+
+    const response = await runner.fetch(post(`${path}/terminate`, {}));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'cancelled' });
+    expect(h.record()).toBeUndefined();
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('backs off to 15 minutes while the close keeps failing', async () => {
+    const h = await closeFixture();
+    await h.refuseTerminalWrites();
+    expect((await h.terminate(1_000)).status).toBe(500);
+
+    let due = 61_000;
+    for (const delay of [
+      60_000, 120_000, 240_000, 480_000, 900_000, 900_000,
+    ]) {
+      await h.wake(due);
+      due += delay;
+      expect(h.record()?.nextAttemptAt).toBe(h.startedAt + due);
+      expect(await h.alarmOffset()).toBe(due);
+    }
+    expect(await h.status()).toBe('suspended');
+  });
+
+  it('keeps a record without a stored intent for 15 minutes, then drops it', async () => {
+    const h = await closeFixture(86_400_000);
+    // The run is not due, so the sweep records a close and stores no intent.
+    expect((await h.sweep(1_000)).status).toBe(200);
+    expect((await h.lifecycle())?.transitionIntent).toBeUndefined();
+
+    for (const offset of [61_000, 121_000, 241_000, 481_000]) {
+      await h.wake(offset);
+      expect(h.record()).toBeDefined();
+    }
+    await h.wake(961_000);
+
+    expect(h.record()).toBeUndefined();
+    expect(await h.alarmOffset()).toBeNull();
+    expect(await h.status()).toBe('suspended');
+  });
+});
+
 const TIMED_DEADLINE_MS = 900_000;
 const RETRY_DEADLINE_MS = 1_800_000;
 const DOTTED_STEP = 'wait.signal';
