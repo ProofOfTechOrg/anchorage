@@ -269,6 +269,32 @@ describe('networkEgress', () => {
     }
   });
 
+  it.each([
+    '2130706433',
+    '0x7f000001',
+    '0177.0.0.1',
+    '127.1',
+    '256.0.0.1',
+    '1.2.3.4.5',
+    'api.example.1',
+    '*.0x1',
+    '*.01',
+    '*.10.0.0.1',
+  ])('rejects %s, which no parsed host can equal', (entry) => {
+    expect(() => networkEgress({ allowedDomains: [entry] })).toThrow(TypeError);
+  });
+
+  it.each([
+    ['127.0.0.1', '127.0.0.1'],
+    ['*.0.0.1', '127.0.0.1'],
+    ['api2.example.com', 'api2.example.com'],
+    ['*.1password.com', 'my.1password.com'],
+    ['0x.example', '0x.example'],
+  ])('keeps the matchable entry %s', async (entry, host) => {
+    const policy = networkEgress({ allowedDomains: [entry] });
+    expect(await policy.evaluate(call([host]))).toEqual({ allowed: true });
+  });
+
   it.each(
     nonStringHostEntries,
   )('refuses %s as an allowlist entry at construction', (_label, allowedDomains, got) => {

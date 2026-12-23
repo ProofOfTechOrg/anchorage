@@ -89,8 +89,59 @@ export interface NetworkEgressOptions {
 
 // Bare hostname or leading '*.' wildcard. A malformed entry could never match
 // and would read as a silent permanent deny or as a dead allowlist line an
-// admin believes is live, so it fails fast instead.
+// admin believes is live, so it fails fast instead. isEgressHostEntry adds the
+// check for a name that ends in a number, which this pattern cannot decide.
 export const EGRESS_HOSTNAME_PATTERN = /^(\*\.)?[a-z0-9][a-z0-9.-]*$/i;
+
+/**
+ * @internal Whether the last label is a decimal or hexadecimal number. The URL
+ * parser reads such a host as an IPv4 address or refuses it, so no DNS name it
+ * returns ends this way.
+ */
+export function endsInNumber(host: string): boolean {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === '.') end -= 1;
+  const label = host.slice(host.lastIndexOf('.', end - 1) + 1, end);
+  return /^(?:\d+|0x[0-9a-f]*)$/i.test(label);
+}
+
+/**
+ * @internal Whether a normalized host has an empty label, as '.example.com' and
+ * 'a..example.com' do. The URL parser keeps such a host, but no DNS name has an
+ * empty label before its root.
+ */
+export function hasEmptyLabel(host: string): boolean {
+  return host.split('.').includes('');
+}
+
+/**
+ * @internal Whether an entry can match a host the URL parser returns. An entry
+ * ending in a number can match only an address in the parser's own dotted form,
+ * so '127.1' and '2130706433' are refused where '127.0.0.1' is not. A wildcard
+ * is completed to four labels and held to the same form.
+ */
+export function isEgressHostEntry(
+  entry: string,
+  pattern: RegExp = EGRESS_HOSTNAME_PATTERN,
+): boolean {
+  if (!pattern.test(entry)) return false;
+  if (!endsInNumber(entry)) return true;
+  let host = normalizeDomain(entry);
+  if (host.startsWith('*.')) {
+    const suffix = host.slice(2);
+    const missingLabels = 4 - suffix.split('.').length;
+    if (missingLabels < 1) return false;
+    host = '1.'.repeat(missingLabels) + suffix;
+  }
+  const { URL: UrlCtor } = globalThis as unknown as {
+    readonly URL: new (input: string) => { readonly hostname: string };
+  };
+  try {
+    return new UrlCtor(`http://${host}/`).hostname === host;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 'API.x.com.' and 'api.x.com' are the same DNS name: lowercase, then strip a
@@ -110,6 +161,14 @@ export function domainAllowed(
   domain: string,
   allowed: readonly string[],
 ): boolean {
+  return matchingDomainEntry(domain, allowed) !== undefined;
+}
+
+/** @internal The first entry that admits `domain`; see {@link domainAllowed}. */
+export function matchingDomainEntry(
+  domain: string,
+  allowed: readonly string[],
+): string | undefined {
   for (const entry of allowed) {
     if (entry.startsWith('*.')) {
       // Keeping the leading dot in the suffix holds the label boundary:
@@ -117,21 +176,21 @@ export function domainAllowed(
       // 'example.com' stays excluded (declare it separately).
       const suffix = entry.slice(1);
       if (domain.length > suffix.length && domain.endsWith(suffix)) {
-        return true;
+        return entry;
       }
     } else if (domain === entry) {
-      return true;
+      return entry;
     }
   }
-  return false;
+  return undefined;
 }
 
 /**
  * One-shot public wrapper: normalizes `domain` and each string entry in
  * `allowedDomains` (case/trailing-dot) then delegates to `domainAllowed` for
  * the match, for a single normalized comparison without keeping a normalized
- * allowlist. A `domain` or entry that is not a string matching
- * EGRESS_HOSTNAME_PATTERN, or a list that is not an array, matches nothing:
+ * allowlist. A `domain` or entry that is not a string isEgressHostEntry
+ * accepts, or a list that is not an array, matches nothing:
  * this wrapper refuses no list, an object could answer the matcher's string
  * methods itself, and an empty host would otherwise match an empty entry. The
  * list is read by index into a fresh array, so a method of the caller's
@@ -143,7 +202,7 @@ export function egressDomainAllowed(
 ): boolean {
   if (
     typeof domain !== 'string' ||
-    !EGRESS_HOSTNAME_PATTERN.test(domain) ||
+    !isEgressHostEntry(domain) ||
     !Array.isArray(allowedDomains)
   ) {
     return false;
@@ -152,7 +211,7 @@ export function egressDomainAllowed(
   const normalizedAllowed: string[] = [];
   for (let index = 0; index < length; index += 1) {
     const entry: unknown = allowedDomains[index];
-    if (typeof entry === 'string' && EGRESS_HOSTNAME_PATTERN.test(entry)) {
+    if (typeof entry === 'string' && isEgressHostEntry(entry)) {
       normalizedAllowed.push(normalizeDomain(entry));
     }
   }
@@ -160,14 +219,14 @@ export function egressDomainAllowed(
 }
 
 /**
- * Read an egress host list once into a frozen snapshot, validate it against
- * EGRESS_HOSTNAME_PATTERN, and return it. A caller normalizes the snapshot,
+ * Read an egress host list once into a frozen snapshot, validate it with
+ * isEgressHostEntry, and return it. A caller normalizes the snapshot,
  * never its input, so a list whose reads change cannot pass with one entry
  * and register another. A string container would be read by index as
  * one-character hosts, and a non-string entry could pass the pattern through
  * its `toString` and then answer the matcher's string methods itself, so both
  * are refused without coercion. `subject` names the caller's field; `describe`
- * builds each call site's exact message for a string the pattern refuses.
+ * builds each call site's exact message for a string the check refuses.
  */
 export function assertEgressHostList(
   subject: string,
@@ -186,7 +245,7 @@ export function assertEgressHostList(
         `${subject} entry ${index} must be a string (got ${entry === null ? 'null' : typeof entry})`,
       );
     }
-    if (!EGRESS_HOSTNAME_PATTERN.test(entry)) {
+    if (!isEgressHostEntry(entry)) {
       throw new TypeError(describe(entry));
     }
     snapshot.push(entry);

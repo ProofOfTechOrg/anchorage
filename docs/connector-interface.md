@@ -128,6 +128,7 @@ Hostnames:
 - may use an exact name such as `api.example.com`;
 - may use a leading wildcard such as `*.googleapis.com`;
 - may not include a scheme, port, path, or allow-all token;
+- may end in a number only as a dotted IPv4 address such as `192.0.2.1`, or a wildcard over the end of one; entries such as `127.1`, `2130706433`, and `foo.1` fail at construction because no parsed URL host can match them;
 - are normalized for case and one trailing dot;
 - use label-boundary wildcard matching, and a wildcard does not include its apex.
 
@@ -298,18 +299,25 @@ Import `CONNECTOR_DECISIONS`, `isConnectorDecisionCode`, `connectorDecisionRetry
 | `PERMISSION_GRANTED` | existing connector.authorize allow event | false |
 | `APPROVAL_GRANTED` | existing connector.approval allow event | false |
 | `IDEMPOTENCY_TAKEOVER` | existing separate stale-reservation takeover event; no new takeover behavior | false |
-| `EGRESS_INPUT_INVALID` | guard received neither a supported URL string nor a URL-like object, or an `init.redirect` other than `'follow'`, `'manual'` or `'error'` | false |
+| `EGRESS_INPUT_INVALID` | guard received neither a supported URL string nor a URL-like object, or an `init.redirect` other than `'follow'`, `'manual'` or `'error'`; with the [standalone guard options](#standalone-guard-options), also a refused `init` member or header, an unmeasurable request body, an invalid `init.signal`, or a protocol upgrade under a bound | false |
 | `EGRESS_URL_INVALID` | initial URL parsing refusal | false |
 | `EGRESS_SCHEME_NOT_ALLOWED` | initial non-http(s) scheme | false |
-| `EGRESS_HOST_NOT_DECLARED` | initial actual request host outside manifest | false |
+| `EGRESS_HOST_NOT_DECLARED` | initial actual request host outside manifest, or with an empty label | false |
 | `EGRESS_REDIRECT_URL_INVALID` | unparseable redirect Location | false |
 | `EGRESS_REDIRECT_SCHEME_NOT_ALLOWED` | redirect to non-http(s) scheme | false |
-| `EGRESS_REDIRECT_HOST_DENIED` | redirect host outside manifest | false |
+| `EGRESS_REDIRECT_HOST_DENIED` | redirect host outside manifest, or with an empty label | false |
 | `EGRESS_REDIRECT_SCHEME_DOWNGRADE` | redirect from HTTPS to HTTP | false |
 | `EGRESS_REDIRECT_PORT_CHANGED` | effective port changes between hops, except HTTP port 80 upgrading to HTTPS port 443 | false |
 | `EGRESS_REDIRECT_UNVERIFIABLE` | opaque status-0 redirect; Location unavailable | false |
 | `EGRESS_REDIRECT_LIMIT_EXCEEDED` | guard refuses to follow beyond configured cap | false |
 | `EGRESS_REDIRECT_BODY_UNREPLAYABLE` | one-shot body cannot be resent safely | false |
+| `EGRESS_IP_LITERAL_DENIED` | standalone guard: URL host is an IP address under `denyIpLiterals` | false |
+| `EGRESS_HOST_DENYLISTED` | standalone guard: URL host matches `deniedHosts` | false |
+| `EGRESS_PORT_NOT_ALLOWED` | standalone guard: effective port outside `allowedPorts` | false |
+| `EGRESS_REQUEST_BODY_TOO_LARGE` | standalone guard: request body exceeds `maxRequestBytes` | false |
+| `EGRESS_RESPONSE_BODY_TOO_LARGE` | standalone guard: response body exceeds `maxResponseBytes` | false |
+| `EGRESS_TIMEOUT` | standalone guard: call exceeds `timeoutMs` | false |
+| `EGRESS_RESPONSE_STATUS_UNSUPPORTED` | standalone guard: a metered response has a body and a status outside 200-599 | false |
 | `EGRESS_DENIED` | backward-compatible manually constructed standalone EgressDeniedError without explicit metadata | false |
 | `EGRESS_HOST_NOT_ALLOWED_BY_ORG` | networkEgress rejects a declared host; independent of name override | false |
 | `PERMISSION_PROJECTION_INVALID` | required-permission projection absent or malformed | false |
@@ -378,6 +386,7 @@ Omit the policy when the deployment intentionally does not restrict declarations
 
 - accepts HTTP and HTTPS only;
 - rejects invalid URLs;
+- refuses a host with an empty label, such as `.api.example.com` or `api..example.com`, on the first request and every hop, even when a wildcard would match it; one trailing dot is accepted;
 - refuses an `init.redirect` other than `'follow'`, `'manual'` or `'error'` before any request;
 - checks the initial request and every redirect hop;
 - follows redirects manually;
@@ -395,6 +404,123 @@ The base fetch never runs for a denied hop.
 Declare every secret-bearing header name in `policies.credentialHeaders` or in `credentialHeaders` for standalone `egressFetch()`. The guard requires valid HTTP token names and matches them case-insensitively.
 
 Configure the final endpoint directly if it needs credentials. If an endpoint responds to a write with a redirect, call it with `redirect: 'manual'` and handle the redirect response in the connector. An unauthenticated follow-up can fail after the write commits. If the connector throws on that failure, retrying with the same idempotency key can repeat the write.
+
+### Standalone guard options
+
+Use `egressFetch(allowedHosts, options)` to guard requests outside a connector. Import it from `@proofoftech/breakwater/egress-fetch` when the bundle must not contain `@mastra/core`; that entry does not load it at runtime. The package still declares `@mastra/core` as a required peer, so a package manager can ask for it at install time.
+
+```typescript
+import { egressFetch } from '@proofoftech/breakwater/egress-fetch';
+
+const guardedFetch = egressFetch(['*.example.com'], {
+  denyIpLiterals: true,
+  deniedHosts: ['**.internal.example.com'],
+  allowedPorts: [443],
+  maxRequestBytes: 1_000_000,
+  maxResponseBytes: 5_000_000,
+  timeoutMs: 30_000,
+  strictInit: 'drop',
+  onDecision: (record) => console.log(JSON.stringify(record)),
+});
+```
+
+An invalid option value throws a `TypeError` when the guard is constructed. Connectors do not expose the options below the `credentialHeaders` row.
+
+| Option | Default | Effect | Refusal code |
+| --- | --- | --- | --- |
+| `fetch` | The global `fetch`, resolved per call | Transport the guard wraps | None |
+| `denied` | Creates an `EgressDeniedError` | Maps a request denial to your own error; it does not receive `EgressGuardError` refusals | None |
+| `maxRedirects` | `20` | Limits followed redirects; `0` refuses the first one | `EGRESS_REDIRECT_LIMIT_EXCEEDED` |
+| `credentialHeaders` | No additional names | Adds header names to strip on followed redirects | None |
+| `denyIpLiterals` | `false` | Refuses a URL whose parsed host is an IPv4 or IPv6 address, in any form the URL parser accepts. An IP address or a wildcard over one in `allowedHosts` throws at construction | `EGRESS_IP_LITERAL_DENIED` |
+| `deniedHosts` | No denied hosts | Refuses matching hosts even when `allowedHosts` admits them: `api.example.com` is exact, `*.example.com` covers subdomains, and `**.example.com` covers the apex and its subdomains. Unlike an `allowedHosts` entry, a label may contain an underscore | `EGRESS_HOST_DENYLISTED` |
+| `allowedPorts` | Any port | Limits the effective port, counting an omitted port as 80 for HTTP or 443 for HTTPS. An empty list refuses every port | `EGRESS_PORT_NOT_ALLOWED` |
+| `maxRequestBytes` | No limit | Limits each request body. A known or declared length over the limit is refused before sending; a stream is counted as it is sent and aborted past the limit. A body whose length cannot be measured, such as `FormData`, is refused | `EGRESS_REQUEST_BODY_TOO_LARGE`, or `EGRESS_INPUT_INVALID` for an unmeasurable body |
+| `maxResponseBytes` | No limit | Limits response bytes as the caller reads them, after any decompression by the transport. Passing the limit errors the read and cancels the upstream body | `EGRESS_RESPONSE_BODY_TOO_LARGE` |
+| `timeoutMs` | No limit | Limits the whole call, across redirects and until the response body is read to its end | `EGRESS_TIMEOUT` |
+| `onDecision` | No records | Receives [decision records](#decision-records) synchronously | None |
+| `waitUntil` | None | Receives one promise per call that resolves once the completion record has been delivered; see [completion records on Workers](#completion-records-on-workers). Requires `onDecision` | None |
+| `strictInit` | Off; `init` members and headers are forwarded | `'drop'` removes members outside the standard fetch set (including `cf`, `fetcher`, and `encodeResponseBody`), `Host`, hop-by-hop headers, and headers named by `Connection`. `'refuse'` denies a call that carries any of them | `EGRESS_INPUT_INVALID` with `'refuse'` |
+
+The guard applies the host, port, and IP-address checks to the first request and to every redirect hop. A deny match wins over an allow match. `allowedPorts` does not permit a redirect to change ports; the rule under [Runtime fetch](#runtime-fetch) still applies.
+
+`EGRESS_REQUEST_BODY_TOO_LARGE`, `EGRESS_RESPONSE_BODY_TOO_LARGE`, `EGRESS_TIMEOUT`, and `EGRESS_RESPONSE_STATUS_UNSUPPORTED` arrive as `EgressGuardError`. The other codes this section adds arrive as `EgressDeniedError`, or as the error your `denied` mapper returns.
+
+Setting `maxRequestBytes`, `maxResponseBytes`, `timeoutMs`, or `onDecision` changes what the guard returns and sends:
+
+- A response with a body is a new platform `Response` over a counted copy of that body, not the base fetch's own object. The base fetch must resolve to a platform `Response`.
+- A response with a body and a status outside 200-599 is refused with `EGRESS_RESPONSE_STATUS_UNSUPPORTED`, because a platform `Response` cannot carry that status. The origin has already received the request.
+- The base fetch receives the guard's abort signal, which follows `init.signal`. An `init.signal` that is not an `AbortSignal` is refused with `EGRESS_INPUT_INVALID`.
+- A stream request body is wrapped to count it. On Workers, a stream sent with a `content-length` header keeps that length, and a stream that yields more or fewer bytes than it declares fails. Without the header, or on another runtime, the transport may send the stream chunked. Pass bytes instead when the origin requires `Content-Length`.
+
+### Decision records
+
+`onDecision` receives a frozen `EgressDecisionRecord`. A `hop` record reports the decision on a request before it is sent. One `completion` record reports how the call ended. A call aborted before its first request is sent can produce only the completion record.
+
+Both kinds contain:
+
+| Field | Content |
+| --- | --- |
+| `kind` | `hop` or `completion` |
+| `call` | Number of the call on this guard, starting at 1; joins the records of one call |
+| `decision` | `allowed` or `denied` |
+| `code` | Refusal code, or `null` when allowed |
+| `rule` | Normalized `allowedHosts` or `deniedHosts` entry that decided the hop, or `null` when no entry did |
+| `host`, `port`, `scheme` | Normalized hostname, effective port, and scheme without its colon; `null` when the URL is invalid. `port` is also `null` when a non-HTTP URL names none |
+| `method` | Uppercase method, or `null` when it is not an HTTP token of at most 32 characters |
+| `hop` | `0` for the first request, or the redirect number |
+
+A redirect refused with `EGRESS_REDIRECT_LIMIT_EXCEEDED` or `EGRESS_REDIRECT_UNVERIFIABLE` reports the destination that sent the redirect, because the guard did not check a next one.
+
+A completion record describes the last hop and adds:
+
+| Field | Content |
+| --- | --- |
+| `reason` | `completed`, `cancelled` (the caller cancelled the response body), `aborted` (the caller's signal), `refused` (the guard; see `code`), or `failed` (the transport or the caller's input) |
+| `bytesSent` | Request body bytes handed to the transport, summed over hops, or `null` when a body could not be measured |
+| `bytesReceived` | Response body bytes read for the caller |
+| `durationMs` | Milliseconds from the start of the call to its end |
+
+Records never contain the path, query, headers, or body. A hostname can itself identify a customer or carry data, so handle the records accordingly.
+
+A throw from `onDecision` on a hop record stops the call before that request is sent. A throw on the completion record is discarded.
+
+### Completion records on Workers
+
+When the caller of a Worker cancels the response, disconnects, or stops without reading the body, the runtime can end the Worker's context. The guard then gets no cancel callback and its `timeoutMs` timer does not run, so the call has hop records but no completion record. To receive one, do both of the following:
+
+- Pass the incoming `request.signal` as `init.signal`. It aborts on a disconnect from compatibility date `2026-11-17`, or with the `enable_request_signal` compatibility flag on an earlier date. The completion record then has the reason `aborted`, not `cancelled`.
+- Hold the context with the `waitUntil` option until the guard has delivered the record. `onDecision` is synchronous, so pass the promise of any asynchronous write to `ctx.waitUntil()` as well.
+
+```typescript
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    const guardedFetch = egressFetch(['*.example.com'], {
+      timeoutMs: 20_000,
+      onDecision: (record) => ctx.waitUntil(storeRecord(env, record)),
+      waitUntil: (delivered) => ctx.waitUntil(delivered),
+    });
+    const response = await guardedFetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+      signal: request.signal,
+    });
+    return response as unknown as Response;
+  },
+};
+```
+
+A guard built once at module scope can use the `waitUntil` export of `cloudflare:workers` instead of `ctx.waitUntil()`.
+
+Workers cancels `waitUntil()` work 30 seconds after the response is sent or the client disconnects. Without `request.signal`, a call whose remaining `timeoutMs` is longer than that still loses its completion record. Treat a call that has an allowed hop record and no completion record as one whose outcome is unknown.
+
+### Standalone guard limits
+
+- The guard does not resolve DNS. A hostname that resolves to a private, loopback, or link-local address is not refused, with or without `denyIpLiterals`. Block those addresses at the network layer.
+- A response whose body is neither read to its end nor cancelled produces no completion record unless `init.signal` or `timeoutMs` ends the call. On Workers, `timeoutMs` ends it only while the context is alive; see [completion records on Workers](#completion-records-on-workers).
+- A body cut short can look complete to an HTTP client. When `maxResponseBytes`, `timeoutMs`, or an upstream failure stops a metered body that a Worker is already sending to its own HTTP client, the client can receive a normally terminated, shorter body with the original status. Code that reads the guarded response itself gets the error, including a Worker that calls the guarding Worker and reads its response. If an HTTP client relies on the whole body, read it with `arrayBuffer()` before responding, and send an error status when that read rejects. If you stream it instead, only a completion record with the reason `completed` shows that the guard passed on the whole body; the client needs its own check, such as a length or digest it compares.
+- The guard cannot meter an upgraded connection such as a WebSocket. With `maxRequestBytes`, `maxResponseBytes`, or `timeoutMs` set, it refuses a request that carries an `Upgrade` header before sending it, and refuses a response that switched protocols. Both use `EGRESS_INPUT_INVALID`. `strictInit: 'drop'` removes the header first, so the request goes out as plain HTTP. `onDecision` alone does not refuse an upgrade, and its records do not cover the upgraded connection's traffic.
 
 ### Residual boundary
 

@@ -16,9 +16,10 @@ These boundaries solve different problems. A processor cannot protect a tool inv
 | `@proofoftech/breakwater/rbac` | Actor contract, five roles, and agent input authorization |
 | `@proofoftech/breakwater/audit` | Shared audit logger, metrics adapter, and sink fan-out |
 | `@proofoftech/breakwater/connector-sdk` | Enforced permission manifest, guarded fetch, replay, dry-run, rate limit, and stores |
+| `@proofoftech/breakwater/egress-fetch` | The connector SDK's guarded fetch as a leaf entry that does not load Mastra at runtime |
 | `@proofoftech/breakwater/agent-cli` | Approval-gated Claude Code and Codex workspace connectors |
 
-The package root re-exports all six modules, including the guarded agent and agent CLI. Prefer the explicit `@proofoftech/breakwater/agent-cli` subpath for CLI connectors so their Node-specific process boundary remains visible at the import site.
+The package root re-exports these modules, including the guarded agent and agent CLI. Prefer the explicit `@proofoftech/breakwater/agent-cli` subpath for CLI connectors so their Node-specific process boundary remains visible at the import site.
 
 ## Enforcement flow
 

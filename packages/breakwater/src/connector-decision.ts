@@ -52,6 +52,13 @@ export const CONNECTOR_DECISIONS = Object.freeze({
   EGRESS_REDIRECT_UNVERIFIABLE: decision('egress-fetch', false),
   EGRESS_REDIRECT_LIMIT_EXCEEDED: decision('egress-fetch', false),
   EGRESS_REDIRECT_BODY_UNREPLAYABLE: decision('egress-fetch', false),
+  EGRESS_IP_LITERAL_DENIED: decision('egress-fetch', false),
+  EGRESS_HOST_DENYLISTED: decision('egress-fetch', false),
+  EGRESS_PORT_NOT_ALLOWED: decision('egress-fetch', false),
+  EGRESS_REQUEST_BODY_TOO_LARGE: decision('egress-fetch', false),
+  EGRESS_RESPONSE_BODY_TOO_LARGE: decision('egress-fetch', false),
+  EGRESS_TIMEOUT: decision('egress-fetch', false),
+  EGRESS_RESPONSE_STATUS_UNSUPPORTED: decision('egress-fetch', false),
   EGRESS_DENIED: decision('egress-fetch', false),
   EGRESS_HOST_NOT_ALLOWED_BY_ORG: decision('network-egress', false),
   PERMISSION_PROJECTION_INVALID: decision('required-permissions', false),
@@ -120,6 +127,13 @@ export type ConnectorDenialCode =
   | 'EGRESS_REDIRECT_UNVERIFIABLE'
   | 'EGRESS_REDIRECT_LIMIT_EXCEEDED'
   | 'EGRESS_REDIRECT_BODY_UNREPLAYABLE'
+  | 'EGRESS_IP_LITERAL_DENIED'
+  | 'EGRESS_HOST_DENYLISTED'
+  | 'EGRESS_PORT_NOT_ALLOWED'
+  | 'EGRESS_REQUEST_BODY_TOO_LARGE'
+  | 'EGRESS_RESPONSE_BODY_TOO_LARGE'
+  | 'EGRESS_TIMEOUT'
+  | 'EGRESS_RESPONSE_STATUS_UNSUPPORTED'
   | 'EGRESS_DENIED'
   | 'EGRESS_HOST_NOT_ALLOWED_BY_ORG'
   | 'PERMISSION_PROJECTION_INVALID'
@@ -217,6 +231,13 @@ const denialDetails = {
   EGRESS_REDIRECT_UNVERIFIABLE: egressDetails,
   EGRESS_REDIRECT_LIMIT_EXCEEDED: egressDetails,
   EGRESS_REDIRECT_BODY_UNREPLAYABLE: egressDetails,
+  EGRESS_IP_LITERAL_DENIED: egressDetails,
+  EGRESS_HOST_DENYLISTED: egressDetails,
+  EGRESS_PORT_NOT_ALLOWED: egressDetails,
+  EGRESS_REQUEST_BODY_TOO_LARGE: egressDetails,
+  EGRESS_RESPONSE_BODY_TOO_LARGE: egressDetails,
+  EGRESS_TIMEOUT: egressDetails,
+  EGRESS_RESPONSE_STATUS_UNSUPPORTED: egressDetails,
   EGRESS_DENIED: egressDetails,
   EGRESS_HOST_NOT_ALLOWED_BY_ORG: z
     .strictObject({ declaredHost: normalizedDeclaration.optional() })
