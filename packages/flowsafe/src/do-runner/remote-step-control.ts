@@ -172,6 +172,11 @@ export interface RemoteStepCloseReader {
     workflowId: string,
     runId: string,
   ): Promise<RemoteStepCloseBlocker[]>;
+  /** The external hold on one generation, open or resolved. */
+  readHold(
+    invocationId: string,
+    permitGeneration: number,
+  ): Promise<RemoteStepHold | undefined>;
   recordCloseSettlement(settlement: RemoteCloseSettlement): Promise<void>;
   readCloseSettlement(
     invocationId: string,

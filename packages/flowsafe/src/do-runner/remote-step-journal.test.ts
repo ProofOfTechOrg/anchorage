@@ -34,6 +34,13 @@ import {
   REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
   type RemoteStepCloseNotifier,
 } from './remote-step-close-notice.js';
+import {
+  REMOTE_STEP_CUSTODY_TRIGGER,
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HELD_TRIGGER,
+  REMOTE_STEP_HOLD_TABLE,
+  type RemoteStepHoldOutcome,
+} from './remote-step-control.js';
 import { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 import {
   REMOTE_STEP_MARKER,
@@ -303,8 +310,11 @@ describe('remote step journal dispatch admission', () => {
     h.setSummary(summary(request));
     let now = 1_000;
     const verifyWorkflowCompletion = vi.fn(async () => undefined);
-    const journal = () =>
+    const journal = (
+      options: { maxDispatchEpochs?: 1 | 2 | 3; hostHeldClose?: boolean } = {},
+    ) =>
       new RemoteStepJournal({
+        ...options,
         db: h.db,
         fence: h.fence,
         runtime: h.runtime,
@@ -1121,6 +1131,7 @@ describe('remote step journal dispatch admission', () => {
         skippedLiveRun: 0,
         suspendedRuns: 1,
         refused: 0,
+        awaitingHost: [],
       });
       expect(log.mock.calls.map(([line]) => JSON.parse(line))).toContainEqual({
         type: 'remote-step-expired-run-suspended',
@@ -3350,6 +3361,1022 @@ describe('remote step journal dispatch admission', () => {
     expect(stored.intent).toBe('object');
     await expect(journal.consumePermit(permit)).rejects.toMatchObject({
       status: 409,
+    });
+  });
+
+  const FENCE = 'a'.repeat(64);
+  const DIGEST = 'b'.repeat(64);
+  const OTHER_DIGEST = 'c'.repeat(64);
+
+  async function controlFixture() {
+    const h = await workflowFixture();
+    const suspendedAt = new Map<string, number>();
+    vi.spyOn(h.runtime, 'authoritativeStatus').mockImplementation(
+      async (_workflowId, runId) => ({
+        ...h.summary({ query: 'x' }),
+        runId,
+        suspendedAt: { execute: suspendedAt.get(runId) ?? 500 },
+      }),
+    );
+    const { workflowId } = h.address;
+    return {
+      ...h,
+      workflowId,
+      start: async (
+        journal: RemoteStepJournal,
+        runId: string,
+        { deadlineAt = 10_000, suspended = 500 } = {},
+      ) => {
+        suspendedAt.set(runId, suspended);
+        h.sqlite
+          .prepare(
+            'INSERT OR IGNORE INTO mastra_workflow_snapshot VALUES (?, ?, ?)',
+          )
+          .run(workflowId, runId, '{"status":"suspended"}');
+        const { invocationId } = await journal.registerWorkflow(
+          { ...h.address, runId },
+          deadlineAt,
+          PRINCIPAL,
+        );
+        return invocationId;
+      },
+      dispatch: async (
+        journal: RemoteStepJournal,
+        invocationId: string,
+        dispatchEpoch = 1,
+      ) => {
+        const consumed = await journal.consumePermit(
+          await journal.issuePermit(invocationId, 500, { dispatchEpoch }),
+        );
+        if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+        return consumed.rawPermit;
+      },
+      /** Replaces a run's snapshot, or removes it. */
+      setRun: (runId: string, snapshot: unknown) => {
+        if (snapshot === undefined)
+          h.sqlite
+            .prepare('DELETE FROM mastra_workflow_snapshot WHERE run_id = ?')
+            .run(runId);
+        else
+          h.sqlite
+            .prepare(
+              'UPDATE mastra_workflow_snapshot SET snapshot = ? WHERE run_id = ?',
+            )
+            .run(JSON.stringify(snapshot), runId);
+      },
+      /** Leaves the schema that journals without side tables created. */
+      dropControlSchema: () =>
+        h.sqlite.exec(`DROP TRIGGER IF EXISTS ${REMOTE_STEP_HELD_TRIGGER};
+          DROP TABLE IF EXISTS ${REMOTE_STEP_EPOCH_TABLE};
+          DROP TABLE IF EXISTS ${REMOTE_STEP_HOLD_TABLE}`),
+      rows: () =>
+        h.sqlite
+          .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE} ORDER BY invocation_id`)
+          .all(),
+    };
+  }
+
+  function lifecycleSnapshot(
+    lifecycle: Record<string, unknown>,
+    status = 'suspended',
+  ) {
+    return {
+      status,
+      requestContext: {
+        'flowsafe.runLifecycle': { version: 1, revision: 2, ...lifecycle },
+      },
+    };
+  }
+
+  const refusal = (code: string, status = 409) => ({
+    status,
+    reason: { code },
+  });
+
+  it('adds the side tables to an existing journal without changing its rows', async () => {
+    const h = await controlFixture();
+    const journal = h.journal();
+    await h.start(journal, 'pending');
+    await journal.issuePermit(await h.start(journal, 'dispatched'), 500);
+    await h.dispatch(journal, await h.start(journal, 'consumed'));
+    for (const runId of ['retained', 'resuming', 'settled']) {
+      const id = await h.start(journal, runId);
+      await journal.recordResult(id, await h.dispatch(journal, id), '1', '{}');
+      if (runId !== 'retained') await journal.claimWorkflowResume(id, 100);
+    }
+    h.sqlite.exec(`UPDATE ${REMOTE_STEP_TABLE}
+      SET status = 'settled', settlement_outcome = 'applied', settled_at = 1000,
+        write_revision = write_revision + 1, write_generation = write_generation + 1
+      WHERE run_id = 'settled'`);
+    await h.start(journal, 'failed');
+    h.setRun('failed', { status: 'failed' });
+    await journal.settleClosedRunInvocations(h.workflowId, 'failed');
+    h.dropControlSchema();
+    const before = h.rows();
+    expect(before).toHaveLength(7);
+
+    await h.journal().initialize();
+    await h.journal().initialize();
+
+    expect(h.rows()).toEqual(before);
+    expect(
+      h.sqlite.prepare('SELECT version FROM flowsafe_remote_step_schema').get(),
+    ).toMatchObject({ version: 5 });
+    expect(
+      await h.journal().readCloseBlockers(h.workflowId, 'consumed'),
+    ).toMatchObject([{ dispatchEpoch: 1, externallyHeld: false }]);
+  });
+
+  it.each([
+    `DROP TABLE ${REMOTE_STEP_EPOCH_TABLE}`,
+    `DROP TABLE ${REMOTE_STEP_HOLD_TABLE}`,
+    `DROP TRIGGER ${REMOTE_STEP_HELD_TRIGGER}`,
+    `DROP TRIGGER ${REMOTE_STEP_CUSTODY_TRIGGER}`,
+  ])('restores the side schema after %s', async (statement) => {
+    const h = await controlFixture();
+    const schema = () =>
+      h.sqlite
+        .prepare('SELECT type, name, sql FROM sqlite_schema ORDER BY name')
+        .all();
+    await h.journal({ hostHeldClose: true }).initialize();
+    const complete = schema();
+    h.sqlite.exec(statement);
+
+    await h.journal({ hostHeldClose: true }).initialize();
+
+    expect(schema()).toEqual(complete);
+  });
+
+  it('refuses a side table with another definition', async () => {
+    const h = await controlFixture();
+    h.sqlite.exec(`DROP TABLE ${REMOTE_STEP_EPOCH_TABLE};
+      CREATE TABLE ${REMOTE_STEP_EPOCH_TABLE} (invocation_id TEXT)`);
+    await expect(h.journal().initialize()).rejects.toMatchObject({
+      status: 503,
+      message: 'remote step schema is unreadable',
+    });
+  });
+
+  it('serves an upgraded database that no new journal has initialized', async () => {
+    const h = await controlFixture();
+    const upgraded = () => {
+      h.dropControlSchema();
+      return h.journal();
+    };
+    const id = await h.start(upgraded(), 'run-a');
+    const permit = await upgraded().issuePermit(id, 500);
+    const consumed = await upgraded().consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    expect(
+      await upgraded().recordResult(id, consumed.rawPermit, '1', '{}'),
+    ).toMatchObject({ kind: 'recorded' });
+    expect(await upgraded().claimWorkflowResume(id, 100)).toEqual(
+      expect.any(String),
+    );
+    expect(await upgraded().readCloseBlockers(h.workflowId, 'run-a')).toEqual(
+      [],
+    );
+
+    await h.start(h.journal(), 'run-b', { deadlineAt: 2_000 });
+    const single = await h.start(h.journal(), 'run-c', { deadlineAt: 2_001 });
+    await h.start(h.journal(), 'run-d');
+    h.setWorkflowNow(2_000);
+    expect(
+      await upgraded().settleExpiredInvocations({ limit: 5 }),
+    ).toMatchObject({ settled: 1, awaitingHost: [] });
+    h.setWorkflowNow(2_001);
+    expect(await upgraded().settleExpiredInvocation(single)).toMatchObject({
+      kind: 'settled',
+    });
+    h.setRun('run-d', { status: 'failed' });
+    expect(
+      await upgraded().settleClosedRunInvocations(h.workflowId, 'run-d', {
+        closeNotices: true,
+      }),
+    ).toEqual({ settled: 1 });
+    expect(
+      await upgraded().readCloseNotice(h.workflowId, 'run-d'),
+    ).toMatchObject({ invocations: [{ permitConsumed: false }] });
+  });
+
+  it('records an agent result on an upgraded database that no new journal has initialized', async () => {
+    const h = await fixture();
+    const invocation = await h.journal.register(ADDRESS, 10_000, PRINCIPAL);
+    const consumed = await h.journal.consumePermit(
+      await h.journal.issuePermit(invocation.invocationId, 1_000),
+    );
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    h.sqlite.exec(`DROP TRIGGER ${REMOTE_STEP_HELD_TRIGGER};
+      DROP TABLE ${REMOTE_STEP_EPOCH_TABLE};
+      DROP TABLE ${REMOTE_STEP_HOLD_TABLE}`);
+    const recorded = await h
+      .reopen()
+      .recordResult(invocation.invocationId, consumed.rawPermit, '1', '{}');
+    expect(recorded).toEqual({
+      kind: 'recorded',
+      resultJson: '1',
+      resultDigest: expect.any(String),
+    });
+  });
+
+  it('reads a database without a journal as having nothing to settle', async () => {
+    const h = await controlFixture();
+    h.dropControlSchema();
+    h.sqlite.exec(`DROP TABLE ${REMOTE_STEP_TABLE}`);
+    const journal = h.journal({ hostHeldClose: true });
+    expect(await journal.readCloseBlockers(h.workflowId, 'run-a')).toEqual([]);
+    expect(await journal.settleExpiredInvocations({ limit: 5 })).toMatchObject({
+      settled: 0,
+      awaitingHost: [],
+    });
+  });
+
+  it('advances a dispatch epoch only past a fence and within the host limit', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ maxDispatchEpochs: 3 });
+    const id = await h.start(journal, 'run-a');
+    const next = (dispatchEpoch: number, writer = journal) =>
+      writer.issuePermit(id, 500, { dispatchEpoch });
+    const fence = (dispatchEpoch: number, permitGeneration: number) =>
+      journal.fenceDispatchEpoch({
+        invocationId: id,
+        dispatchEpoch,
+        permitGeneration,
+        fenceDigest: FENCE,
+      });
+    await h.dispatch(journal, id);
+    await expect(next(2)).rejects.toMatchObject(
+      refusal('REMOTE_STEP_EPOCH_UNFENCED'),
+    );
+    await expect(fence(2, 1)).rejects.toMatchObject(
+      refusal('REMOTE_STEP_EPOCH_CHANGED'),
+    );
+    expect(await fence(1, 1)).toMatchObject({ kind: 'fenced' });
+    expect(await fence(1, 1)).toMatchObject({ kind: 'replay' });
+    await expect(
+      journal.fenceDispatchEpoch({
+        invocationId: id,
+        dispatchEpoch: 1,
+        permitGeneration: 1,
+        fenceDigest: OTHER_DIGEST,
+      }),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_FENCE_CONFLICT'));
+    await expect(journal.issuePermit(id, 500)).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step dispatch is active',
+    });
+    await expect(next(2, h.journal())).rejects.toMatchObject(
+      refusal('REMOTE_STEP_EPOCH_CAP'),
+    );
+    await expect(next(3)).rejects.toMatchObject(
+      refusal('REMOTE_STEP_EPOCH_CHANGED'),
+    );
+
+    const issued = (await Promise.allSettled([next(2), next(2)])).flatMap(
+      (result) => (result.status === 'fulfilled' ? [result.value] : []),
+    );
+    expect(new Set(issued.map(({ generation }) => generation))).toEqual(
+      new Set([2]),
+    );
+    // A permit that expires unused is reissued within the same epoch.
+    h.setWorkflowNow(1_600);
+    await h.dispatch(journal, id, 2);
+    await fence(2, 3);
+    await h.dispatch(journal, id, 3);
+    await fence(3, 4);
+    await expect(next(4)).rejects.toMatchObject(
+      refusal('REMOTE_STEP_EPOCH_CAP'),
+    );
+    expect(await journal.readDispatchEpochs(id)).toMatchObject({
+      current: 3,
+      permitGeneration: 4,
+      fenced: [
+        { dispatchEpoch: 1, permitGeneration: 1 },
+        { dispatchEpoch: 2, permitGeneration: 3 },
+        { dispatchEpoch: 3, permitGeneration: 4 },
+      ],
+    });
+    expect(
+      h.sqlite
+        .prepare(
+          `SELECT COUNT(DISTINCT permit_digest) AS digests FROM ${REMOTE_STEP_EPOCH_TABLE}`,
+        )
+        .get(),
+    ).toMatchObject({ digests: 3 });
+  });
+
+  it('resumes from an earlier epoch result stored before the next dispatch starts', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ maxDispatchEpochs: 2 });
+    const id = await h.start(journal, 'run-a');
+    const first = await h.dispatch(journal, id);
+    await journal.fenceDispatchEpoch({
+      invocationId: id,
+      dispatchEpoch: 1,
+      permitGeneration: 1,
+      fenceDigest: FENCE,
+    });
+    const second = await journal.issuePermit(id, 500, { dispatchEpoch: 2 });
+
+    expect(await journal.recordResult(id, first, '1', '{}')).toMatchObject({
+      kind: 'recorded',
+      dispatchEpoch: 1,
+    });
+    expect(h.verifyWorkflowCompletion).toHaveBeenCalledWith(
+      expect.objectContaining({ dispatchEpoch: 1, permitGeneration: 1 }),
+    );
+    expect(await journal.consumePermit(second)).toEqual({
+      kind: 'already-consumed',
+    });
+    expect(await journal.recordResult(id, first, '1', '{}')).toMatchObject({
+      kind: 'replay',
+      dispatchEpoch: 1,
+    });
+    await expect(
+      journal.recordResult(id, first, '2', '{}'),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step result conflicts',
+    });
+    expect(await journal.readRetainedResult(id)).toMatchObject({
+      resultJson: '1',
+    });
+    expect(await journal.claimWorkflowResume(id, 100)).toEqual(
+      expect.any(String),
+    );
+  });
+
+  it.each([
+    { winner: 1, loser: 2 },
+    { winner: 2, loser: 1 },
+  ] as const)('keeps the epoch $winner result when both dispatches ran', async ({
+    winner,
+    loser,
+  }) => {
+    const h = await controlFixture();
+    const journal = h.journal({ maxDispatchEpochs: 2 });
+    const id = await h.start(journal, 'run-a');
+    const first = await h.dispatch(journal, id);
+    await journal.fenceDispatchEpoch({
+      invocationId: id,
+      dispatchEpoch: 1,
+      permitGeneration: 1,
+      fenceDigest: FENCE,
+    });
+    const permits = { 1: first, 2: await h.dispatch(journal, id, 2) };
+
+    expect(
+      await journal.recordResult(id, permits[winner], '1', '{}'),
+    ).toMatchObject({ kind: 'recorded', dispatchEpoch: winner });
+    expect(
+      await journal.recordResult(id, permits[loser], '1', '{}'),
+    ).toMatchObject({ kind: 'replay', dispatchEpoch: loser });
+    await expect(
+      journal.recordResult(id, permits[loser], '2', '{}'),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: 'remote step result conflicts',
+    });
+    expect(await journal.readRetainedResult(id)).toMatchObject({
+      resultJson: '1',
+    });
+  });
+
+  it('refuses dispatch and settlement of a held invocation', async () => {
+    const h = await controlFixture();
+    const journal = h.journal();
+    const id = await h.start(journal, 'run-a', { deadlineAt: 2_000 });
+    const permit = await journal.issuePermit(id, 500);
+    const hold = {
+      invocationId: id,
+      permitGeneration: 1,
+      holdDigest: DIGEST,
+    };
+    expect(await journal.holdInvocation(hold)).toMatchObject({ kind: 'held' });
+    expect(await journal.holdInvocation(hold)).toMatchObject({
+      kind: 'replay',
+    });
+    await expect(
+      journal.holdInvocation({ ...hold, holdDigest: OTHER_DIGEST }),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_HOLD_CONFLICT'));
+    const held = refusal('REMOTE_STEP_HELD');
+    await expect(journal.issuePermit(id, 500)).rejects.toMatchObject(held);
+    await expect(journal.consumePermit(permit)).rejects.toMatchObject(held);
+    const stored = await journal.getWorkflow(id);
+    expect(
+      await journal.registerWorkflow(
+        { ...h.address, runId: 'run-a' },
+        1_500,
+        PRINCIPAL,
+      ),
+    ).toEqual(stored);
+
+    h.setWorkflowNow(2_000);
+    await expect(journal.settleExpiredInvocation(id)).rejects.toMatchObject(
+      held,
+    );
+    h.setRun('run-a', { status: 'failed' });
+    expect(
+      await journal.settleClosedRunInvocations(h.workflowId, 'run-a', {
+        closeNotices: true,
+      }),
+    ).toEqual({ settled: 0 });
+    expect(
+      await journal.readCloseNotice(h.workflowId, 'run-a'),
+    ).toBeUndefined();
+    expect(await journal.getWorkflow(id)).toEqual(stored);
+  });
+
+  it('retains a result during a hold and resumes it only after finalize', async () => {
+    const h = await controlFixture();
+    const journal = h.journal();
+    const id = await h.start(journal, 'run-a');
+    const rawPermit = await h.dispatch(journal, id);
+    await journal.holdInvocation({
+      invocationId: id,
+      permitGeneration: 1,
+      holdDigest: DIGEST,
+    });
+    expect(await journal.recordResult(id, rawPermit, '1', '{}')).toMatchObject({
+      kind: 'recorded',
+    });
+    await expect(journal.claimWorkflowResume(id, 100)).rejects.toMatchObject(
+      refusal('REMOTE_STEP_HELD'),
+    );
+    await journal.resolveHold({
+      invocationId: id,
+      permitGeneration: 1,
+      outcome: 'finalize',
+      digest: DIGEST,
+    });
+    expect(await journal.claimWorkflowResume(id, 100)).toEqual(
+      expect.any(String),
+    );
+  });
+
+  it('keeps the hold of an earlier generation readable', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ maxDispatchEpochs: 2 });
+    const id = await h.start(journal, 'run-a');
+    await h.dispatch(journal, id);
+    const generation = { invocationId: id, permitGeneration: 1 };
+    await journal.holdInvocation({ ...generation, holdDigest: DIGEST });
+    await journal.fenceDispatchEpoch({
+      ...generation,
+      dispatchEpoch: 1,
+      fenceDigest: FENCE,
+    });
+    await expect(
+      journal.issuePermit(id, 500, { dispatchEpoch: 2 }),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_HELD'));
+    await journal.resolveHold({
+      ...generation,
+      outcome: 'finalize',
+      digest: OTHER_DIGEST,
+    });
+    await journal.issuePermit(id, 500, { dispatchEpoch: 2 });
+    expect(await journal.readHold(id, 1)).toEqual({
+      ...generation,
+      holdDigest: DIGEST,
+      heldAt: 1_000,
+      resolution: {
+        outcome: 'finalize',
+        digest: OTHER_DIGEST,
+        resolvedAt: 1_000,
+      },
+    });
+    expect(await journal.readHold(id, 2)).toBeUndefined();
+    await expect(
+      journal.resolveHold({
+        invocationId: id,
+        permitGeneration: 2,
+        outcome: 'cancel',
+        digest: DIGEST,
+      }),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_HOLD_NOT_FOUND', 404));
+  });
+
+  const FINALIZE_UNAVAILABLE = 'REMOTE_STEP_FINALIZE_UNAVAILABLE';
+  const CANCEL_EXPIRED = 'REMOTE_STEP_CANCEL_EXPIRED';
+  const HOLD_CONFLICT = 'REMOTE_STEP_HOLD_CONFLICT';
+  // The invocation deadline is 10_000 in every row.
+  it.each([
+    {
+      run: 'open before the deadline',
+      now: 9_999,
+      snapshot: { status: 'suspended' },
+      finalize: undefined,
+      cancel: undefined,
+      afterFinalize: { expire: HOLD_CONFLICT, cancel: HOLD_CONFLICT },
+    },
+    {
+      run: 'open at the deadline',
+      now: 10_000,
+      snapshot: { status: 'suspended' },
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'cancelling since before the deadline',
+      now: 12_000,
+      snapshot: lifecycleSnapshot({
+        transitionIntent: { status: 'cancelled', requestedAt: 9_999 },
+      }),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: undefined,
+    },
+    {
+      run: 'cancelling since the deadline',
+      now: 12_000,
+      snapshot: lifecycleSnapshot({
+        transitionIntent: { status: 'cancelled', requestedAt: 10_000 },
+      }),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'timing out',
+      now: 2_000,
+      snapshot: lifecycleSnapshot({
+        transitionIntent: { status: 'timed_out', requestedAt: 1_500 },
+      }),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'cancelled before the deadline',
+      now: 12_000,
+      snapshot: lifecycleSnapshot(
+        { terminal: { status: 'cancelled', transitionedAt: 9_999 } },
+        'cancelled',
+      ),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: undefined,
+    },
+    {
+      run: 'cancelled at the deadline',
+      now: 12_000,
+      snapshot: lifecycleSnapshot(
+        { terminal: { status: 'cancelled', transitionedAt: 10_000 } },
+        'cancelled',
+      ),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'timed out',
+      now: 2_000,
+      snapshot: lifecycleSnapshot(
+        { terminal: { status: 'timed_out', transitionedAt: 1_500 } },
+        'timed_out',
+      ),
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'failed, before the deadline',
+      now: 9_999,
+      snapshot: { status: 'failed' },
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: undefined,
+    },
+    {
+      run: 'failed, at the deadline',
+      now: 10_000,
+      snapshot: { status: 'failed' },
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+    {
+      run: 'absent, before the deadline',
+      now: 9_999,
+      snapshot: undefined,
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: undefined,
+    },
+    {
+      run: 'absent, at the deadline',
+      now: 10_000,
+      snapshot: undefined,
+      finalize: FINALIZE_UNAVAILABLE,
+      cancel: CANCEL_EXPIRED,
+    },
+  ])('applies the hold resolution rules to a run that is $run', async ({
+    now,
+    snapshot,
+    finalize,
+    cancel,
+    afterFinalize = { expire: undefined, cancel },
+  }) => {
+    const settled = {
+      finalize: { status: 'dispatched' },
+      'expire-no-effect': {
+        status: 'failed',
+        settlementOutcome: 'deadline-expired',
+      },
+      'expire-settled-effect': {
+        status: 'failed',
+        settlementOutcome: 'deadline-expired',
+      },
+      cancel: { status: 'failed', settlementOutcome: 'terminal-not-success' },
+    };
+    const cases: [RemoteStepHoldOutcome, boolean, string | undefined][] = [
+      ['finalize', false, finalize],
+      ['expire-no-effect', false, undefined],
+      ['expire-settled-effect', false, undefined],
+      ['cancel', false, cancel],
+      ['expire-no-effect', true, afterFinalize.expire],
+      ['expire-settled-effect', true, afterFinalize.expire],
+      ['cancel', true, afterFinalize.cancel],
+    ];
+    for (const [outcome, finalized, code] of cases) {
+      const h = await controlFixture();
+      const journal = h.journal({ hostHeldClose: true });
+      const id = await h.start(journal, 'run-a');
+      await h.dispatch(journal, id);
+      const generation = { invocationId: id, permitGeneration: 1 };
+      await journal.holdInvocation({ ...generation, holdDigest: DIGEST });
+      const finalizeHold = () =>
+        journal.resolveHold({
+          ...generation,
+          outcome: 'finalize',
+          digest: DIGEST,
+        });
+      if (finalized) await finalizeHold();
+      h.setRun('run-a', snapshot);
+      h.setWorkflowNow(now);
+      const resolution = { ...generation, outcome, digest: OTHER_DIGEST };
+      const label = `${finalized ? 'finalize, then ' : ''}${outcome}`;
+      if (code) {
+        await expect(
+          journal.resolveHold(resolution),
+          label,
+        ).rejects.toMatchObject(refusal(code));
+        expect(await journal.getWorkflow(id), label).toMatchObject({
+          status: 'dispatched',
+        });
+        continue;
+      }
+      expect(await journal.resolveHold(resolution), label).toMatchObject({
+        kind: 'resolved',
+        hold: {
+          resolution: { outcome, digest: OTHER_DIGEST, resolvedAt: now },
+        },
+      });
+      expect(await journal.getWorkflow(id), label).toMatchObject(
+        settled[outcome],
+      );
+      expect(await journal.resolveHold(resolution), label).toMatchObject({
+        kind: 'replay',
+      });
+      await expect(
+        journal.resolveHold({ ...resolution, digest: FENCE }),
+        label,
+      ).rejects.toMatchObject({ status: 409 });
+      if (finalized)
+        await expect(finalizeHold(), label).rejects.toMatchObject(
+          refusal('REMOTE_STEP_HOLD_CONFLICT'),
+        );
+    }
+  });
+
+  it('stores a close settlement for every listed invocation or for none', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ hostHeldClose: true });
+    const ids = [
+      await h.start(journal, 'run-a'),
+      await h.start(journal, 'run-b'),
+    ];
+    for (const id of ids) await h.dispatch(journal, id);
+    const settlement = {
+      digest: DIGEST,
+      invocations: ids.map((invocationId) => ({
+        invocationId,
+        permitGeneration: 1,
+        outcome: 'cancel' as const,
+      })),
+    };
+    const [first, second] = ids as [string, string];
+    await journal.holdInvocation({
+      invocationId: second,
+      permitGeneration: 1,
+      holdDigest: FENCE,
+    });
+    await expect(
+      journal.recordCloseSettlement(settlement),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_HELD'));
+    expect(await journal.readCloseSettlement(first, 1)).toBeUndefined();
+    await journal.resolveHold({
+      invocationId: second,
+      permitGeneration: 1,
+      outcome: 'finalize',
+      digest: FENCE,
+    });
+    await expect(
+      journal.recordCloseSettlement({
+        digest: DIGEST,
+        invocations: settlement.invocations.map((invocation, index) => ({
+          ...invocation,
+          permitGeneration: index + 1,
+        })),
+      }),
+    ).rejects.toMatchObject(refusal('RUN_CLOSE_SETTLEMENT_MISMATCH'));
+    expect(await journal.readCloseSettlement(first, 1)).toBeUndefined();
+
+    await journal.recordCloseSettlement(settlement);
+    await journal.recordCloseSettlement(settlement);
+    for (const id of ids)
+      expect(await journal.readCloseSettlement(id, 1)).toEqual({
+        outcome: 'cancel',
+        digest: DIGEST,
+      });
+    await expect(
+      journal.recordCloseSettlement({ ...settlement, digest: OTHER_DIGEST }),
+    ).rejects.toMatchObject(refusal('RUN_CLOSE_SETTLEMENT_CONFLICT'));
+    await expect(
+      journal.holdInvocation({
+        invocationId: first,
+        permitGeneration: 1,
+        holdDigest: FENCE,
+      }),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_HOLD_CONFLICT'));
+  });
+
+  it('settles a host-settled close by its recorded outcome after the deadline', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ hostHeldClose: true });
+    const id = await h.start(journal, 'run-a', { deadlineAt: 2_000 });
+    await h.dispatch(journal, id);
+    await journal.recordCloseSettlement({
+      digest: DIGEST,
+      invocations: [
+        { invocationId: id, permitGeneration: 1, outcome: 'cancel' },
+      ],
+    });
+    h.setRun(
+      'run-a',
+      lifecycleSnapshot(
+        {
+          terminal: {
+            status: 'cancelled',
+            transitionedAt: 1_500,
+            cleanupCompletedAt: 1_600,
+          },
+        },
+        'cancelled',
+      ),
+    );
+    h.setWorkflowNow(5_000);
+    expect(
+      await journal.settleClosedRunInvocations(h.workflowId, 'run-a', {
+        closeNotices: true,
+      }),
+    ).toEqual({ settled: 1 });
+    expect(await journal.readCloseNotice(h.workflowId, 'run-a')).toMatchObject({
+      closeSettlementDigest: DIGEST,
+      invocations: [
+        { invocationId: id, settlementOutcome: 'terminal-not-success' },
+      ],
+    });
+  });
+
+  it.each([
+    true,
+    false,
+  ])('settles expired and closed neighbors with host-held close %s', async (hostHeldClose) => {
+    const h = await controlFixture();
+    const journal = h.journal({ hostHeldClose, maxDispatchEpochs: 2 });
+    const consumed: string[] = [];
+    const neighbors: string[] = [];
+    for (const runId of ['run-expired', 'run-closed']) {
+      const deadlineAt = runId === 'run-expired' ? 2_000 : 10_000;
+      const id = await h.start(journal, runId, { deadlineAt });
+      await h.dispatch(journal, id);
+      const reissued = await h.start(journal, runId, {
+        deadlineAt,
+        suspended: 600,
+      });
+      await h.dispatch(journal, reissued);
+      await journal.fenceDispatchEpoch({
+        invocationId: reissued,
+        dispatchEpoch: 1,
+        permitGeneration: 1,
+        fenceDigest: FENCE,
+      });
+      await journal.issuePermit(reissued, 500, { dispatchEpoch: 2 });
+      consumed.push(id, reissued);
+      neighbors.push(
+        await h.start(journal, runId, { deadlineAt, suspended: 700 }),
+      );
+    }
+    h.setRun('run-closed', { status: 'failed' });
+    h.setWorkflowNow(2_000);
+    await journal.settleClosedRunInvocations(h.workflowId, 'run-closed', {
+      closeNotices: true,
+    });
+    await journal.settleExpiredInvocations({ limit: 10, closeNotices: true });
+
+    for (const id of neighbors)
+      expect(await journal.getWorkflow(id)).toMatchObject({ status: 'failed' });
+    for (const id of consumed)
+      expect(await journal.getWorkflow(id)).toMatchObject({
+        status: hostHeldClose ? 'dispatched' : 'failed',
+      });
+    const noticed: { invocationId: string; permitConsumed: boolean }[] = [];
+    for (const runId of ['run-expired', 'run-closed'])
+      noticed.push(
+        ...((await journal.readCloseNotice(h.workflowId, runId))?.invocations ??
+          []),
+      );
+    expect(
+      new Map(
+        noticed.map(({ invocationId, permitConsumed }) => [
+          invocationId,
+          permitConsumed,
+        ]),
+      ),
+    ).toEqual(
+      new Map([
+        ...neighbors.map((id) => [id, false] as const),
+        ...(hostHeldClose ? [] : consumed).map((id) => [id, true] as const),
+      ]),
+    );
+    if (hostHeldClose)
+      await expect(
+        journal.settleExpiredInvocation(consumed[0] as string),
+      ).rejects.toMatchObject(refusal('REMOTE_STEP_HELD'));
+  });
+
+  it('reports every invocation that only the host can settle', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ hostHeldClose: true });
+    const ids: Record<string, string> = {};
+    for (const runId of [
+      'due',
+      'closing',
+      'held',
+      'failed',
+      'absent',
+      'live',
+    ]) {
+      const id = await h.start(journal, runId, {
+        deadlineAt: ['due', 'closing', 'held'].includes(runId) ? 2_000 : 10_000,
+      });
+      await h.dispatch(journal, id);
+      ids[runId] = id;
+    }
+    await journal.holdInvocation({
+      invocationId: ids.held as string,
+      permitGeneration: 1,
+      holdDigest: DIGEST,
+    });
+    h.setRun('failed', { status: 'failed' });
+    h.setRun('absent', undefined);
+    h.setRun(
+      'closing',
+      lifecycleSnapshot({
+        version: 2,
+        transitionIntent: {
+          status: 'cancelled',
+          requestedAt: 1_500,
+          closeHold: { heldAt: 1_500, invocations: [] },
+        },
+      }),
+    );
+    h.setWorkflowNow(2_000);
+    const waiting = ['absent', 'due', 'failed'];
+    // Starting at each waiting row makes the random start cover all of them.
+    const start = vi.spyOn(crypto, 'randomUUID');
+    try {
+      const reported = new Set<string>();
+      for (const runId of waiting) {
+        start.mockReturnValueOnce(
+          ids[runId] as ReturnType<typeof crypto.randomUUID>,
+        );
+        const { awaitingHost } = await journal.settleExpiredInvocations({
+          limit: 2,
+        });
+        expect(awaitingHost).toHaveLength(2);
+        expect(awaitingHost[0]).toMatchObject({
+          invocationId: ids[runId],
+          workflowId: h.workflowId,
+          runId,
+          permitGeneration: 1,
+          dispatchEpoch: 1,
+          externallyHeld: false,
+        });
+        for (const entry of awaitingHost) reported.add(entry.runId);
+      }
+      expect([...reported].sort()).toEqual(waiting);
+    } finally {
+      start.mockRestore();
+    }
+    const all = await journal.settleExpiredInvocations({ limit: 10 });
+    expect(all.awaitingHost.map(({ runId }) => runId).sort()).toEqual(waiting);
+  });
+
+  it('reports an invocation whose run an older writer cancelled', async () => {
+    const h = await controlFixture();
+    const journal = h.journal({ hostHeldClose: true });
+    const id = await h.start(journal, 'run-a');
+    await h.dispatch(journal, id);
+    h.setRun(
+      'run-a',
+      lifecycleSnapshot(
+        {
+          terminal: {
+            status: 'cancelled',
+            transitionedAt: 1_500,
+            cleanupCompletedAt: 1_600,
+          },
+        },
+        'cancelled',
+      ),
+    );
+    expect(() => expireAsOlderWriter(h.sqlite, id)).toThrow(
+      'remote step invocation awaits host settlement',
+    );
+    expect(
+      (await journal.settleExpiredInvocations({ limit: 1 })).awaitingHost,
+    ).toMatchObject([{ invocationId: id, runId: 'run-a' }]);
+  });
+
+  /** The settling write of a journal that does not read the side tables. */
+  function expireAsOlderWriter(
+    sqlite: ReturnType<typeof openSqlite>,
+    invocationId: string,
+  ) {
+    sqlite
+      .prepare(`UPDATE ${REMOTE_STEP_TABLE}
+        SET status = 'failed', settlement_outcome = 'deadline-expired', settled_at = ?1,
+            write_revision = write_revision + 1, write_generation = write_generation + 1
+        WHERE invocation_id = ?2 AND status IN ('pending', 'dispatched')
+          AND result_json IS NULL AND operation_state IS NULL
+        RETURNING *`)
+      .all(20_000, invocationId);
+  }
+
+  it('aborts an older writer that would settle a held invocation', async () => {
+    const h = await controlFixture();
+    const journal = h.journal();
+    const id = await h.start(journal, 'run-a');
+    await journal.issuePermit(id, 500);
+    await journal.holdInvocation({
+      invocationId: id,
+      permitGeneration: 1,
+      holdDigest: DIGEST,
+    });
+    expect(() => expireAsOlderWriter(h.sqlite, id)).toThrow(
+      'remote step invocation is held',
+    );
+    expect(await journal.getWorkflow(id)).toMatchObject({
+      status: 'dispatched',
+    });
+  });
+
+  it('keeps host-held close on a database that has the custody trigger', async () => {
+    const h = await controlFixture();
+    await h.journal({ hostHeldClose: true }).initialize();
+    const journal = h.journal();
+    expect(journal.hostHeldClose).toBe(false);
+    const id = await h.start(journal, 'run-a');
+    expect(journal.hostHeldClose).toBe(true);
+    const rawPermit = await h.dispatch(journal, id);
+    h.setRun(
+      'run-a',
+      lifecycleSnapshot({
+        transitionIntent: { status: 'cancelled', requestedAt: 1_500 },
+      }),
+    );
+    await expect(
+      h.journal().recordResult(id, rawPermit, '1', '{}'),
+    ).rejects.toMatchObject(refusal('REMOTE_STEP_RUN_CLOSING'));
+
+    h.sqlite.exec(`DROP TRIGGER ${REMOTE_STEP_CUSTODY_TRIGGER}`);
+    await journal.initialize();
+    expect(journal.hostHeldClose).toBe(false);
+  });
+
+  it('settles an expired invocation behind more held ones than a sweep reads', async () => {
+    const h = await controlFixture();
+    const journal = h.journal();
+    // A sweep with limit 1 reads at most ten candidates.
+    for (let index = 0; index < 11; index += 1) {
+      const id = await h.start(journal, `held-${index}`, { deadlineAt: 2_000 });
+      await journal.issuePermit(id, 500);
+      await journal.holdInvocation({
+        invocationId: id,
+        permitGeneration: 1,
+        holdDigest: DIGEST,
+      });
+    }
+    const later = await h.start(journal, 'later', { deadlineAt: 2_001 });
+    h.setWorkflowNow(2_001);
+    expect(await journal.settleExpiredInvocations({ limit: 1 })).toMatchObject({
+      settled: 1,
+    });
+    expect(await journal.getWorkflow(later)).toMatchObject({
+      status: 'failed',
     });
   });
 });

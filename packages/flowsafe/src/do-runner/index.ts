@@ -273,6 +273,26 @@ export {
   type RemoteStepCloseNotifier,
   type WorkflowRemoteStepHost,
 } from './remote-step-close-notice.js';
+export {
+  type HeldCloseInvocation,
+  MAX_REMOTE_STEP_DISPATCH_EPOCHS,
+  REMOTE_STEP_CONTROL_REFUSALS,
+  REMOTE_STEP_CUSTODY_TRIGGER,
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HOLD_TABLE,
+  type RemoteClosePendingNotice,
+  type RemoteClosePendingNotifier,
+  type RemoteCloseSettlement,
+  type RemoteCloseSettlementResult,
+  type RemoteStepCloseBlocker,
+  type RemoteStepCloseReader,
+  type RemoteStepControlRefusalCode,
+  type RemoteStepDispatchEpoch,
+  type RemoteStepHold,
+  type RemoteStepHoldOutcome,
+  type RemoteStepSettlingOutcome,
+  type RunClosePending,
+} from './remote-step-control.js';
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,

@@ -76,6 +76,10 @@ import {
   REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
 } from './remote-step-close-notice.js';
 import {
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HOLD_TABLE,
+} from './remote-step-control.js';
+import {
   REMOTE_STEP_NOTIFICATION_CURSOR_TABLE,
   REMOTE_STEP_SCHEMA_TABLE,
   REMOTE_STEP_TABLE,
@@ -145,6 +149,7 @@ export const INVENTORY_CATEGORIES = [
   'runs',
   'child-runs',
   'remote-steps',
+  'remote-step-holds',
   'pending-remote-step-close-notices',
   'approvals-waiting',
   'schedule-deferred-dispatches',
@@ -347,6 +352,18 @@ export const FLOWSAFE_TABLES: readonly FlowsafeTableEntry[] = [
       category: 'remote-steps',
       informational: ['expired-remote-steps'],
     },
+  },
+  {
+    table: REMOTE_STEP_EPOCH_TABLE,
+    purpose: 'remote invocation dispatches the host stopped',
+    accounting: {
+      excluded: 'the invocation journal holds the work of these dispatches',
+    },
+  },
+  {
+    table: REMOTE_STEP_HOLD_TABLE,
+    purpose: 'host holds and close settlements of remote invocations',
+    accounting: { category: 'remote-step-holds' },
   },
   {
     table: REMOTE_STEP_CLOSE_NOTICE_TABLE,
@@ -592,6 +609,12 @@ export const INVENTORY_CATEGORY_DESCRIPTORS: readonly InventoryCategoryDescripto
       table: REMOTE_STEP_TABLE,
       holds:
         'a remote invocation without a recorded result or an external dispatch not confirmed stopped',
+    },
+    {
+      category: 'remote-step-holds',
+      class: 'work',
+      table: REMOTE_STEP_HOLD_TABLE,
+      holds: 'a host hold on a remote invocation that has no resolution',
     },
     {
       category: 'pending-remote-step-close-notices',
@@ -1173,11 +1196,30 @@ export class DeploymentInventory {
         AND CASE WHEN json_valid(s.snapshot)
           THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS NOT TRUE ELSE 1 END)`
       : '';
+    const { results: controlTables } = await this.#db
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (?, ?)",
+      )
+      .bind(REMOTE_STEP_HOLD_TABLE, REMOTE_STEP_EPOCH_TABLE)
+      .all<{ name: unknown }>();
+    const controls = new Set(controlTables.map((row) => row.name));
+    const notHeld = controls.has(REMOTE_STEP_HOLD_TABLE)
+      ? `AND NOT EXISTS (
+      SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} AS h
+      WHERE h.invocation_id = ${REMOTE_STEP_TABLE}.invocation_id
+        AND h.reason = 'external' AND h.outcome IS NULL)`
+      : '';
+    // A reissued permit clears the consumption of the fenced dispatch before it.
+    const neverDispatched = controls.has(REMOTE_STEP_EPOCH_TABLE)
+      ? `AND NOT EXISTS (
+      SELECT 1 FROM ${REMOTE_STEP_EPOCH_TABLE} AS e
+      WHERE e.invocation_id = ${REMOTE_STEP_TABLE}.invocation_id)`
+      : '';
     const expired = `(${hasOperations ? 'operation_state IS NULL AND ' : ''}(
       (status = 'failed' AND settlement_outcome IN ('deadline-expired', 'terminal-not-success'))
       OR (status IN ('pending', 'dispatched') AND result_json IS NULL AND deadline_at <= ?
         AND permit_consumed_at IS NULL
-        AND table_prefix = ? ${noLiveRun}))) IS TRUE`;
+        AND table_prefix = ? ${noLiveRun} ${notHeld} ${neverDispatched}))) IS TRUE`;
     const binds = [
       now,
       this.#prefix,
@@ -1325,6 +1367,13 @@ export class DeploymentInventory {
           ],
           where:
             "status NOT IN ('failed', 'settled') OR settlement_outcome IN ('advanced-without-proof', 'deadline-expired') OR (status = 'settled' AND (settlement_outcome IS NOT 'applied' OR result_json IS NULL OR result_digest IS NULL OR executor_quiescent_at IS NULL)) OR (permit_consumed_at IS NOT NULL AND executor_quiescent_at IS NULL)",
+          binds: [],
+        };
+      case 'remote-step-holds':
+        return {
+          key: ['invocation_id', 'permit_generation'],
+          detail: ['held_at'],
+          where: "reason = 'external' AND outcome IS NULL",
           binds: [],
         };
       case 'pending-remote-step-close-notices':
