@@ -51,7 +51,15 @@ import type {
   RemoteStepCloseNotifier,
   WorkflowRemoteStepHost,
 } from './remote-step-close-notice.js';
-import type { WorkflowRemoteStepContinuationReader } from './remote-step-journal.js';
+import type {
+  RemoteClosePendingNotifier,
+  RemoteCloseSettlement,
+  RemoteStepCloseReader,
+} from './remote-step-control.js';
+import {
+  WORKFLOW_REMOTE_STEP_MARKER,
+  type WorkflowRemoteStepContinuationReader,
+} from './remote-step-journal.js';
 import {
   lifecycleFromRequestContext,
   RUN_LIFECYCLE_CONTEXT_KEY,
@@ -1781,6 +1789,221 @@ describe('child run cascades', () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  describe('with a remote step in custody under held close', () => {
+    const invocationId = 'invocation-1';
+
+    beforeEach(() => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function custodyFixture(held: 'parent' | 'child') {
+      const remoteStep: StepBody = async ({ suspend }) =>
+        suspend({
+          type: 'suspension',
+          remoteStep: { marker: WORKFLOW_REMOTE_STEP_MARKER, request: {} },
+        });
+      const cascadeStatuses: number[] = [];
+      const settlements: RemoteCloseSettlement[] = [];
+      const notifyClosePending = vi.fn<RemoteClosePendingNotifier>(
+        async () => undefined,
+      );
+      const reader = {
+        hostHeldClose: true,
+        readCloseBlockers: async (workflowId: string) =>
+          workflowId === held
+            ? [
+                {
+                  invocationId,
+                  permitGeneration: 1,
+                  dispatchEpoch: 1,
+                  deadlineAt: Date.now() + 3_600_000,
+                  stepPath: ['work'],
+                  externallyHeld: false,
+                },
+              ]
+            : [],
+        readHold: async () => undefined,
+        recordCloseSettlement: async (settlement: RemoteCloseSettlement) => {
+          settlements.push(settlement);
+        },
+        readCloseSettlement: async (id: string, generation: number) => {
+          for (const { digest, invocations } of settlements)
+            for (const named of invocations)
+              if (
+                named.invocationId === id &&
+                named.permitGeneration === generation
+              )
+                return { digest, outcome: named.outcome };
+          return undefined;
+        },
+      } satisfies RemoteStepCloseReader;
+      const h = fixture({
+        parent:
+          held === 'child'
+            ? joiningParent(['work'], 'all')
+            : async (args) => {
+                await childRuns().start(START_REQUEST);
+                return remoteStep(args);
+              },
+        child: held === 'child' ? remoteStep : suspendedChild,
+        remoteSteps: {
+          host: { notifyClosePending },
+          reader: reader as unknown as WorkflowRemoteStepContinuationReader,
+        },
+        forwardChildCascade: async (_runId, forward) => {
+          const response = await forward();
+          cascadeStatuses.push(response.status);
+          return response;
+        },
+      });
+      await h.startParent();
+      await h.flushQueued();
+      return {
+        ...h,
+        cascadeStatuses,
+        child: await childId(h, 'work'),
+        notifyClosePending,
+        settlements,
+      };
+    }
+
+    it('leaves the child open for its host to settle when the parent is terminated', async () => {
+      const h = await custodyFixture('child');
+
+      await expect(
+        h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+      ).resolves.toMatchObject({ status: 'cancelled' });
+
+      expect(h.cascadeStatuses).toEqual([204]);
+      const closePending = {
+        status: 'cancelled',
+        invocations: [{ invocationId, permitGeneration: 1, expired: false }],
+      };
+      await expect(h.topology.status('child', h.child)).resolves.toMatchObject({
+        status: 'suspended',
+        closePending,
+      });
+      await expect(h.ledger.getByRunId(h.child)).resolves.toMatchObject({
+        state: 'indeterminate',
+      });
+      expect(h.notifyClosePending).not.toHaveBeenCalled();
+
+      await wakeAtAlarm(h, 'child', h.child);
+
+      expect(h.notifyClosePending).toHaveBeenCalledTimes(1);
+      expect(h.notifyClosePending.mock.calls[0]?.[0]).toMatchObject({
+        ...closePending,
+        workflowId: 'child',
+        runId: h.child,
+      });
+    });
+
+    it('wakes the child to commit a recorded settlement when the parent retries its cascade', async () => {
+      const h = await custodyFixture('child');
+      const digest = 'a'.repeat(64);
+      await h.topology.terminate('parent', ROOT_RUN_ID, OWNER);
+      // Two unanswered notices back the child's own next attempt off past the
+      // wake that the parent's retry requests.
+      await wakeAtAlarm(h, 'child', h.child);
+      await wakeAtAlarm(h, 'child', h.child);
+      h.settlements.push({
+        digest,
+        invocations: [{ invocationId, permitGeneration: 1, outcome: 'cancel' }],
+      });
+
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+
+      expect(h.cascadeStatuses).toEqual([204, 204]);
+      await expect(h.topology.status('child', h.child)).resolves.toMatchObject({
+        status: 'suspended',
+        closePending: { status: 'cancelled' },
+      });
+
+      vi.setSystemTime(Date.now() + 1_000);
+      await h.wake('child', h.child);
+
+      await expect(h.topology.status('child', h.child)).resolves.toMatchObject({
+        status: 'cancelled',
+        closeSettlementDigest: digest,
+      });
+      await expect(h.ledger.getByRunId(h.child)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'cancelled',
+      });
+      expect(h.notifyClosePending).toHaveBeenCalledTimes(2);
+
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+
+      expect(h.cascadeStatuses).toEqual([204, 204]);
+      await expect(
+        h.storageFor('parent', ROOT_RUN_ID)?.get('flowsafe:child-cascade:v1'),
+      ).resolves.toBeUndefined();
+      await expect(
+        h.topology.status('parent', ROOT_RUN_ID),
+      ).resolves.toMatchObject({ status: 'cancelled' });
+    });
+
+    it('commits a held parent with its recorded settlement after a stop between the child cascade and the terminal write', async () => {
+      const h = await custodyFixture('parent');
+      const digest = 'a'.repeat(64);
+      await expect(
+        h.topology.terminate('parent', ROOT_RUN_ID, OWNER),
+      ).resolves.toMatchObject({
+        status: 'suspended',
+        closePending: { status: 'cancelled' },
+      });
+      expect(h.cascadeStatuses).toEqual([]);
+      h.settlements.push({
+        digest,
+        invocations: [{ invocationId, permitGeneration: 1, outcome: 'cancel' }],
+      });
+      await h.db
+        .prepare(
+          `CREATE TRIGGER refuse_parent_terminal
+         BEFORE UPDATE ON mastra_workflow_snapshot
+         WHEN NEW.workflow_name = 'parent'
+           AND json_extract(NEW.snapshot, '$.status') = 'cancelled'
+         BEGIN SELECT RAISE(ABORT, 'terminal write unavailable'); END`,
+        )
+        .run();
+      await wakeAtAlarm(h, 'parent', ROOT_RUN_ID);
+      await h.db.prepare('DROP TRIGGER refuse_parent_terminal').run();
+      expect(h.cascadeStatuses).toEqual([204]);
+      await expect(h.ledger.getByRunId(h.child)).resolves.toMatchObject({
+        state: 'terminal',
+        terminalStatus: 'cancelled',
+      });
+      await expect(
+        h.topology.status('parent', ROOT_RUN_ID),
+      ).resolves.toMatchObject({
+        status: 'suspended',
+        closePending: { status: 'cancelled' },
+      });
+
+      h.evictParent();
+      // The run-close record is not due for a minute, so this wake reaches the
+      // cascade retry alone.
+      vi.setSystemTime(Date.now() + 1_000);
+      await h.wake('parent', ROOT_RUN_ID);
+
+      await expect(
+        h.topology.status('parent', ROOT_RUN_ID),
+      ).resolves.toMatchObject({
+        status: 'cancelled',
+        closeSettlementDigest: digest,
+      });
+      expect(h.cascadeStatuses).toEqual([204]);
+      expect(h.notifyClosePending).not.toHaveBeenCalled();
+      await expect(
+        h.storageFor('parent', ROOT_RUN_ID)?.get('flowsafe:child-cascade:v1'),
+      ).resolves.toBeUndefined();
+    });
   });
 });
 
