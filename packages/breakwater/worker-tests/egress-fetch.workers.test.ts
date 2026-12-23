@@ -126,7 +126,9 @@ describe('guarded fetch IP literals inside workerd', () => {
     ['[::ffff:127.0.0.1]', '[::ffff:7f00:1]'],
   ];
 
-  it.each(ipForms)('refuses %s on the first request and on a hop', async (form, host) => {
+  it.each(
+    ipForms,
+  )('refuses %s on the first request and on a hop', async (form, host) => {
     const fetch = vi.fn(
       async () =>
         new Response(null, {

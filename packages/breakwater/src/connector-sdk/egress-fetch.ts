@@ -737,7 +737,8 @@ export function egressFetch(
             readNumberInRange(
               `egressFetch: allowedPorts entry ${index}`,
               port,
-              (value) => Number.isInteger(value) && value >= 1 && value <= 65535,
+              (value) =>
+                Number.isInteger(value) && value >= 1 && value <= 65535,
               'an integer from 1 to 65535',
             ),
           ),

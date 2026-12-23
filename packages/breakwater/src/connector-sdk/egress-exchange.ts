@@ -160,7 +160,9 @@ function knownLength(body: unknown): number | undefined {
   return undefined;
 }
 
-type FixedLengthStreamConstructor = new (length: number) => {
+type FixedLengthStreamConstructor = new (
+  length: number,
+) => {
   readonly readable: object;
   readonly writable: object;
 };
