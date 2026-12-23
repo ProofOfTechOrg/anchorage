@@ -259,7 +259,7 @@ Settle a close with `POST /_flowsafe/workflow-remote-step/settle-close`. Name ev
 
 A hold changes these outcomes: an unresolved hold blocks the settlement, and a hold you already resolved with one of these outcomes requires that same outcome.
 
-The sweep result's `awaitingHost` lists the invocations that no close will settle, for example in a run that failed while its executor was still running. Call `holdInvocation` and then `resolveHold` for each one:
+The sweep result's `awaitingHost` lists the invocations that no close will settle, for example in a run that failed while its executor was still running. It leaves out a run whose cancellation or expiry was accepted, because `closePending` names those invocations. If a close starts after you received an entry and lists it, settle the close with the outcome you gave its hold. Call `holdInvocation` and then `resolveHold` for each one:
 
 ```typescript
 const tick = createRemoteStepExpirySweep({

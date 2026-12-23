@@ -724,6 +724,71 @@ describe('close settlement', () => {
   });
 });
 
+describe('expiry sweep and a cancel of the same run', () => {
+  it('leaves the invocation of an interrupted cancel to its close', async () => {
+    const h = await heldCloseHarness();
+    const run = await h.start('run-1');
+    vi.setSystemTime(START + INVOCATION_MS - 1);
+    h.race.before = async () => {
+      throw new Error('object stopped');
+    };
+    expect((await run.terminate()).status).toBe(500);
+    const interrupted = (await run.lifecycle())?.transitionIntent;
+    expect(interrupted).toMatchObject({ status: 'cancelled' });
+    expect(interrupted?.closeHold).toBeUndefined();
+
+    vi.setSystemTime(START + INVOCATION_MS);
+    const { awaitingHost } = await h.journal.settleExpiredInvocations({
+      limit: 5,
+    });
+    // The host settles what the sweep reports while the run stores its close.
+    for (const { invocationId, permitGeneration } of awaitingHost)
+      await h.journal.holdInvocation({
+        invocationId,
+        permitGeneration,
+        holdDigest: OTHER_DIGEST,
+      });
+    expect(await run.terminate()).toMatchObject({
+      status: 202,
+      body: { closePending: { invocations: [{ expired: false }] } },
+    });
+    for (const { invocationId, permitGeneration } of awaitingHost)
+      await h.journal.resolveHold({
+        invocationId,
+        permitGeneration,
+        outcome: 'expire-no-effect',
+        digest: OTHER_DIGEST,
+      });
+
+    expect(await h.settle(run, { outcome: 'cancel' })).toMatchObject({
+      status: 200,
+      body: { kind: 'committed', status: 'cancelled' },
+    });
+  });
+
+  it('ends a later cancel at once when the host settled the reported invocation', async () => {
+    const h = await heldCloseHarness();
+    const run = await h.start('run-1');
+    vi.setSystemTime(START + INVOCATION_MS);
+    const { awaitingHost } = await h.journal.settleExpiredInvocations({
+      limit: 5,
+    });
+    expect(awaitingHost).toMatchObject([{ invocationId: run.invocationId }]);
+    const generation = { invocationId: run.invocationId, permitGeneration: 1 };
+    await h.journal.holdInvocation({ ...generation, holdDigest: DIGEST });
+    await h.journal.resolveHold({
+      ...generation,
+      outcome: 'expire-settled-effect',
+      digest: DIGEST,
+    });
+
+    expect(await run.terminate()).toMatchObject({
+      status: 200,
+      body: { status: 'cancelled' },
+    });
+  });
+});
+
 describe('close settlement authorization', () => {
   it('changes nothing without the host credential', async () => {
     const h = await heldCloseHarness();

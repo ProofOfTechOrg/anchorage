@@ -4363,6 +4363,8 @@ describe('remote step journal dispatch admission', () => {
     const ids: Record<string, string> = {};
     for (const runId of [
       'due',
+      'cancel-stored',
+      'expiry-stored',
       'closing',
       'held',
       'failed',
@@ -4370,7 +4372,9 @@ describe('remote step journal dispatch admission', () => {
       'live',
     ]) {
       const id = await h.start(journal, runId, {
-        deadlineAt: ['due', 'closing', 'held'].includes(runId) ? 2_000 : 10_000,
+        deadlineAt: ['failed', 'absent', 'live'].includes(runId)
+          ? 10_000
+          : 2_000,
       });
       await h.dispatch(journal, id);
       ids[runId] = id;
@@ -4382,6 +4386,16 @@ describe('remote step journal dispatch admission', () => {
     });
     h.setRun('failed', { status: 'failed' });
     h.setRun('absent', undefined);
+    for (const [runId, status] of [
+      ['cancel-stored', 'cancelled'],
+      ['expiry-stored', 'timed_out'],
+    ] as const)
+      h.setRun(
+        runId,
+        lifecycleSnapshot({
+          transitionIntent: { status, requestedAt: 1_500 },
+        }),
+      );
     h.setRun(
       'closing',
       lifecycleSnapshot({

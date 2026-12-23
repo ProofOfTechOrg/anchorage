@@ -628,9 +628,11 @@ Close runs through the run object’s routes. `RunnerRuntime.terminate()` and `t
 
 #### Settle invocations reported in `awaitingHost`
 
-Under `hostHeldClose`, the expiry sweep leaves invocations of covered workflows in custody alone and returns the ones only the host can settle in `awaitingHost`. An invocation appears there when its deadline has passed, or when its run has ended or its snapshot is gone. This covers runs that end as `failed` or `success`, which are never held open. Invocations that are held, or that belong to a pending close, are left out.
+Under `hostHeldClose`, the expiry sweep leaves invocations of covered workflows in custody alone and returns the ones only the host can settle in `awaitingHost`. An invocation appears there when its deadline has passed, or when its run has ended or its snapshot is gone. This covers runs that end as `failed` or `success`, which are never held open. Invocations that are held are left out. So are those of a run with an accepted cancellation or expiry, even if the list of its pending close is not stored yet: the run object finishes that close and names them in `closePending`.
 
 For each entry, stop the executor or confirm that it stopped, then call `holdInvocation` and `resolveHold` with a settling outcome. If its hold was resolved with `finalize` earlier, call `resolveHold` alone. An entry is returned by later sweeps until it is settled.
+
+A cancellation or expiry can still be accepted after a sweep has returned the entry. If you had already resolved the hold with a settling outcome, the run ends without waiting for that invocation. If the hold was still open, `closePending` lists the invocation. Resolve the hold, then send `settle-close` with the outcome you recorded on the hold, even if `expired` is `false`; any other outcome answers `RUN_CLOSE_SETTLEMENT_MISMATCH`.
 
 Each sweep returns at most `limit` entries, starting at a random invocation, so later sweeps reach the rest. Read the list from the result of `createRemoteStepExpirySweep` or `settleExpiredInvocations`; the `remote-step-expiry` log also contains it. A sweep throws its first settlement failure and then returns no result. Pass `onAwaitingHost` to either function to receive a list that is not empty before that failure is thrown, so that one invocation that never settles cannot hide the others. The sweep waits for the callback, and throws the callback’s error if no settlement failed. Without `hostHeldClose` the list is empty.
 

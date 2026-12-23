@@ -82,7 +82,7 @@ These options and methods let a host dispatch a workflow remote step again, hold
 | `RunSummary.closePending`, `RunSummary.closeSettlementDigest` | The pending close of a run, and the digest of the settlement that ended it |
 | `RemoteCloseSettlement`, `RemoteCloseSettlementResult` | What the host sends to settle a close, and the answer |
 | `RemoteStepHoldOutcome`, `RemoteStepSettlingOutcome` | The outcomes of a hold, and the ones that settle an invocation |
-| `RemoteStepExpirySweepResult.awaitingHost` | Invocations outside a pending close that only the host can settle |
+| `RemoteStepExpirySweepResult.awaitingHost` | Invocations that only the host can settle, in runs without an accepted cancellation or expiry |
 | `onAwaitingHost` on `createRemoteStepExpirySweep` and `settleExpiredInvocations`, `RemoteStepAwaitingHostListener` | A callback that receives that list even when the sweep throws a settlement failure |
 | `REMOTE_STEP_CONTROL_REFUSALS`, `RemoteStepControlRefusalCode` | The refusal codes and the HTTP status of each |
 | `REMOTE_STEP_CUSTODY_TRIGGER`, `REMOTE_STEP_HELD_WORKFLOW_TABLE` | The names of the trigger and the table to drop when you [turn host-held close off](do-runner-design.md#turn-host-held-close-off) |

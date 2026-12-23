@@ -613,7 +613,9 @@ export interface RemoteStepExpirySweepResult {
   refused: number;
   /**
    * Expired or closed-run invocations that only the host can settle: at most
-   * `limit`, starting at a random invocation. Empty without `hostHeldClose`.
+   * `limit`, starting at a random invocation. A run with an accepted
+   * cancellation or expiry is left out until it ends, because its close names
+   * its invocations. Empty without `hostHeldClose`.
    */
   awaitingHost: (RemoteStepCloseBlocker & {
     workflowId: string;
@@ -2999,6 +3001,9 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     // Invocation ids are random, so a random start reports every row in time
     // without a stored cursor.
     const start = crypto.randomUUID();
+    // A hold resolved for an expiry would limit the outcomes of a close that
+    // was accepted before the invocation expired, so any stored intent leaves
+    // the invocation to that close, also before its `closeHold` is stored.
     const page = async (range: '>=' | '<', size: number) => {
       const { results } = await this.#db
         .prepare(`SELECT ${closeBlockerColumnsSql('i')} FROM ${REMOTE_STEP_TABLE} AS i
@@ -3012,7 +3017,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
               SELECT 1 FROM ${snapshotTable}
               WHERE workflow_name = i.workflow_id AND run_id = i.run_id
                 AND CASE WHEN json_valid(snapshot)
-                  THEN json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.transitionIntent.closeHold') IS NOT NULL
+                  THEN json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.transitionIntent') IS NOT NULL
                   ELSE 0 END)
             AND i.invocation_id ${range} ?
           ORDER BY i.invocation_id LIMIT ?`)
