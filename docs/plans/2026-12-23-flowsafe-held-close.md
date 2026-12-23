@@ -224,9 +224,10 @@ Stored statuses do not change. New facts are in two side tables.
 
 Without held close, I14 also covers a consumed invocation, as today.
 
-While an invocation is held only I6 is allowed, because a late result is what a
-`finalize` waits for. A result retained during a hold is resumed only after
-I10.
+While an invocation is held only I4, I6 and the hold's own resolution (I10,
+I11) are allowed. I4 records a fence and does not change the invocation row. I6
+is allowed because a late result is what a `finalize` waits for. A result
+retained during a hold is resumed only after I10.
 
 Stored `settlement_outcome`: `cancel` becomes `terminal-not-success`; both
 `expire-*` outcomes become `deadline-expired`. The exact outcome stays in the
@@ -323,7 +324,11 @@ time of the hold; a replay of the replaced `finalize` then answers
 ### Journal database
 
 `RemoteStepJournal.initialize()` ends with an additive step on every path that
-returns at `current-v5`. It runs `CREATE ... IF NOT EXISTS`, then compares each
+returns at `current-v5`. The journal also runs that step on first use, once per
+instance, before a statement that names a side table: a host may call
+`initialize()` only when it provisions, and Flowsafe never calls it for the
+host. If the invocation table is absent, the step does nothing.
+It runs `CREATE ... IF NOT EXISTS`, then compares each
 object's stored SQL with the expected text and answers
 `503 remote step schema is unreadable` on a difference. SQLite stores the text
 without `IF NOT EXISTS`; use the `.replace('CREATE TABLE ', 'CREATE TABLE IF NOT
@@ -372,7 +377,7 @@ WHEN NOT (OLD.status = 'dispatched' AND NEW.status = 'result-retained')
     WHERE h.invocation_id = OLD.invocation_id AND h.reason = 'external' AND h.outcome IS NULL)
 BEGIN SELECT RAISE(ABORT, 'remote step invocation is held'); END
 
--- created only by a journal built with hostHeldClose
+-- created only by a journal built with hostHeldClose, also on first use
 CREATE TRIGGER flowsafe_remote_step_custody BEFORE UPDATE OF status ON flowsafe_remote_step_invocations
 WHEN OLD.target_kind = 'workflow' AND OLD.status = 'dispatched' AND OLD.result_json IS NULL
   AND NEW.status = 'failed'
@@ -384,15 +389,20 @@ WHEN OLD.target_kind = 'workflow' AND OLD.status = 'dispatched' AND OLD.result_j
 BEGIN SELECT RAISE(ABORT, 'remote step invocation awaits host settlement'); END
 ```
 
-`initialize()` reads whether the custody trigger exists. A journal built
+The additive step reads whether the custody trigger exists. A journal built
 without `hostHeldClose` on a database that has the trigger behaves as if the
-option were set, and `get hostHeldClose()` returns that effective value.
+option were set, and `get hostHeldClose()` returns that effective value. Before
+the step has run, it returns the constructor option.
 Otherwise a Worker built without the option could record a result on a
-close-pending run.
+close-pending run. One gap remains: a journal instance built without the option
+that ran the step before another Worker created the trigger can still record
+such a result, until it is initialized again or replaced.
 
 Turning held close off takes a manual
-`DROP TRIGGER flowsafe_remote_step_custody` once nothing is in custody.
-Document that command.
+`DROP TRIGGER flowsafe_remote_step_custody` once nothing is in custody and
+every writer is deployed without the option. Running instances keep the value
+they read, so replace them afterwards. An instance still built with the option
+creates the trigger again. Document that procedure.
 
 New code also puts the matching conditions in its own `WHERE` clauses, so
 normal operation returns coded refusals and never reaches a trigger.
@@ -537,6 +547,11 @@ export type RemoteClosePendingNotifier = (
 export interface RemoteStepCloseReader {
   readonly hostHeldClose: boolean;
   readCloseBlockers(workflowId: string, runId: string): Promise<RemoteStepCloseBlocker[]>;
+  /** The external hold on one generation, open or resolved. */
+  readHold(
+    invocationId: string,
+    permitGeneration: number,
+  ): Promise<RemoteStepHold | undefined>;
   recordCloseSettlement(settlement: RemoteCloseSettlement): Promise<void>;
   readCloseSettlement(
     invocationId: string,
@@ -544,6 +559,12 @@ export interface RemoteStepCloseReader {
   ): Promise<{ outcome: RemoteStepSettlingOutcome; digest: string } | undefined>;
 }
 ```
+
+The run object passes the hold that `readHold` returns to
+`closeSettlementRefusal`, because the settlement table depends on whether the
+hold is unresolved, finalized or already settled, and a blocker's
+`externallyHeld` shows only the first. The journal's public `readHold`
+implements it.
 
 In `do-runner/remote-step-close-notice.ts`, `WorkflowRemoteStepHost` gains
 `notifyClosePending?: RemoteClosePendingNotifier` and `RemoteStepCloseNotice`
@@ -586,7 +607,8 @@ Every digest must match `SHA256_HEX`.
 or `waiting` when a running leg was aborted. `RunLifecycleTransitionResult`
 gains `closePending?: RunClosePending`. The run object's terminate and deadline
 answer 202 with that summary; `doSummary` accepts it because it tests
-`response.ok`.
+`response.ok`. The run router's public terminate route also answers 202 when the
+summary has `closePending`.
 
 Private route additions under `/_flowsafe/workflow-remote-step/`, behind the
 existing `authorizePrivateWorkflowDispatch`:
@@ -598,8 +620,22 @@ existing `authorizePrivateWorkflowDispatch`:
 | `epochs` | `invocationId` |
 | `hold` | `invocationId, permitGeneration, holdDigest` |
 | `resolve-hold` | `invocationId, permitGeneration, outcome, digest` |
-| `read-hold` | `invocationId, permitGeneration` |
+| `read-hold` | `invocationId, permitGeneration`; answers `{ hold }`, `null` when there is none, because JSON has no undefined |
 | `settle-close` | `invocationId, digest, invocations`; `invocationId` must be one of `invocations` and selects the stored principal |
+
+The route forwards the `settle-close` body unchanged to
+`POST /runs/:workflowId/:runId/remote-step-close` on the run object, which
+checks every entry of the list.
+
+`fence`, `epochs`, `hold`, `resolve-hold` and `read-hold` also work when the
+run has no owner, because an executor can outlive its run and `awaitingHost`
+reports invocations of ended runs. The host credential and the invocation's
+stored principal then authorize the request. If the run has an owner, it must
+be that principal, with read access for `epochs` and `read-hold` and write
+access for the others. `ticket`, `consume` and `result` still require
+ownership. `settle-close` is forwarded without an owner too: the run object
+checks the start receipt's principal, and only it can tell a replay from
+`RUN_CLOSE_NOT_PENDING`.
 
 New refusals carry `reason: { code }`. Existing messages and statuses do not
 change. `RemoteStepRefusal` gains an optional `reason` argument.
@@ -1279,8 +1315,10 @@ A close-pending run stays in `runs`, and its invocations in `remote-steps`.
 - With no option set: every response, refusal message, status and stored value
   of 0.39.0, including a cancel after the run deadline ending `cancelled`. The
   exceptions are the two defects fixed by B/A-1 to B/A-3, the two empty tables,
-  the hold trigger, the empty `awaitingHost`, and one blocker read per due
-  suspension deadline on a host with a workflow remote-step reader.
+  the hold trigger, the empty `awaitingHost`, and one addition on a host that
+  defines `workflowRemoteSteps`: an ordinary resume or a due suspension deadline
+  first reads the stored run, and for a run suspended on a workflow remote step
+  it also needs that hook to succeed.
 - Agent remote steps and notification operations.
 - `RemoteStepPermit`, whose exact keys the private route parses, and one-time
   delivery of the raw permit.
@@ -1348,11 +1386,11 @@ Files are under `packages/flowsafe/src/`. "Clock" means a controlled clock.
 | 13 | Sweep progress | same file → more than `limit` held expired rows do not hide later rows |
 | 14 | Inventory | `do-runner/inventory.test.ts` → a held row past its deadline is `work`; epoch 1 fenced and epoch 2 unconsumed on a `failed` run is `work`; a database without the new tables reads; `do-runner/mastra-schema-guard.test.ts` includes both tables |
 | 15 | Tie at the run deadline | `do-runner/durable-object.test.ts`, clock → cancel 1 ms before, at and 1 ms after |
-| 16 | Permit consumption racing terminate | same file → refused and the run closes, or close-pending; never a terminal run with a consumed unsettled invocation |
-| 17 | Every path reaches close-pending with an armed record | same file → terminate, deadline, parent cascade, interrupted leg |
+| 16 | Permit consumption racing terminate | `host-kit/remote-step-held-close.test.ts`, which joins the run object and the real journal → refused and the run closes, or close-pending; never a terminal run with a consumed unsettled invocation |
+| 17 | Every path reaches close-pending with an armed record | `do-runner/durable-object.test.ts` → terminate, deadline, parent cascade, interrupted leg |
 | 18 | Stops | same file → throw after each durable write of the lost-response table, then alarm only, then retried request only: one terminal state, one digest |
-| 19 | Settlement | same file → every cell of the settlement table, each accepted one ending in a terminal run, including `finalize` without a result and an invocation that expired before the cancel; wrong set; wrong generation; different digest before and after commit; replay after ownership release |
-| 20 | A running parallel leg at the cancel | same file → status `waiting`, `closePending` present, still in `runs`, not matched by the terminal predicate retention uses; a late leg write is refused |
+| 19 | Settlement | `host-kit/remote-step-held-close.test.ts`, with the real journal → every cell of the settlement table, each accepted one ending in a terminal run, including `finalize` without a result and an invocation that expired before the cancel; wrong set; wrong generation; different digest before and after commit; replay after ownership release |
+| 20 | A running parallel leg at the cancel | `do-runner/durable-object.test.ts` → status `waiting`, `closePending` present, still in `runs`, not matched by the terminal predicate retention uses; a late leg write is refused |
 | 21 | Suspension deadlines | same file, clock → a step in custody is not resumed and spends no attempt; a parallel due step resumes in the same wake; the object does not wake every second; the host gets a step notice; after hold and resolve the step resumes |
 | 22 | Notice delivery | same file → the handler settles the close before it resolves; a handler that hangs is aborted at 25 s and terminate has already answered |
 | 23 | Activation | same file → `notifyClosed` alone: terminate works without `hostHeldClose`; `notifyClosePending` without it: 503 and nothing stored; no hook and a throwing reader: terminate unaffected |
@@ -1450,9 +1488,11 @@ Branch `feat/flowsafe-close-notice`. Not specified here. Done when it is on
 - Files: `agent-host/workflow-remote-step-route.ts`,
   `agent-host/thread-topology.ts`, `agent-host/index.ts`,
   `host-kit/do-run-topology.ts`, `host-kit/do-response.ts`, their tests,
-  `host-kit/flowsafe-worker.test.ts`,
+  `host-kit/index.ts`, `host-kit/flowsafe-worker.test.ts`,
+  `host-kit/remote-step-held-close.test.ts`,
+  `host-kit/run-router.ts` (202 for a pending close) and its test,
   `do-runner/index.ts` (names declared in CP-CLOSE's files),
-  `wiring-census.test.ts`, `packages/flowsafe/spike/worker.ts`,
+  `packages/flowsafe/spike/worker.ts`,
   `packages/flowsafe/scripts/spike-verify.mjs`,
   `packages/flowsafe/scripts/agent-host-pack-test.mjs`,
   `docs/do-runner-design.md`, `docs/api-reference.md`,
@@ -1494,8 +1534,14 @@ Branch `feat/flowsafe-close-notice`. Not specified here. Done when it is on
   through `settle-close`. The expiry sweep returns `awaitingHost`, and the
   drain inventory adds the `remote-step-holds` work category. Code that
   switches over `InventoryCategory` must handle it. Hosts that set none of
-  these options keep their behavior. Before turning `hostHeldClose` on, move
-  every writer of the database to this version."
+  these options keep their behavior, with one addition. On a host that defines
+  `workflowRemoteSteps`, an ordinary resume or a due suspension deadline now
+  first reads the stored run, and for a run suspended on a workflow remote step
+  it also needs that hook to succeed. Before turning `hostHeldClose` on, move
+  every writer of the database to this version and restart it. A journal
+  instance built without the option that read the schema before another Worker
+  turned it on can still record a result on a closing run until it is
+  initialized again or replaced."
 - PR: `feat(flowsafe): dispatch epochs, external holds and host-held run close`.
 - Acceptance: every step of `verify-core` passes on the feature branch's pull
   request, including the packed Flowsafe surface, docs checks, API docs and
