@@ -2034,6 +2034,34 @@ describe('createRunRouter — POST terminate', () => {
     });
   });
 
+  it('answers 202 while the host has to settle the close', async () => {
+    const summary = {
+      runId: 'acme_r1',
+      status: 'suspended' as const,
+      closePending: {
+        status: 'cancelled' as const,
+        requestedAt: 1_000,
+        invocations: [
+          {
+            invocationId: 'invocation-1',
+            permitGeneration: 1,
+            dispatchEpoch: 1,
+            deadlineAt: 9_000,
+            expired: false,
+          },
+        ],
+      },
+    };
+    const { handle } = makeHarness({ terminate: async () => summary });
+
+    const response = await handle(
+      req('/runs/open-flow/acme_r1/terminate', { method: 'POST' }),
+    );
+
+    expect(response?.status).toBe(202);
+    expect(await response?.json()).toEqual(summary);
+  });
+
   it('dispatches live terminate for the reserved owner', async () => {
     const runId = 'reserved-run';
     const terminate = vi.fn(async () => ({

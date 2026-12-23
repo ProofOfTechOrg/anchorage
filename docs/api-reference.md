@@ -59,11 +59,37 @@ The migration and idempotency surfaces are grouped by subpath:
 
 | Import path | Operational exports |
 | --- | --- |
-| `@proofoftech/flowsafe/do-runner` | `ExecutionFenceStore`, `ExecutionFenceWiring`, `ExecutionFenceState`, `ExecutionFenceReading`, `ExecutionFenceTransition`, `executionFenceFor`, `readExecutionFence`, `admitsRunStart`, `admitsExistingRun`, `admitsWorkAuthoring`, `admitsDrainableExecution`, `ExecutionFencedError`, `ExecutionFenceUnreadableError`, `FenceTransitionConflictError`, `StartIdempotencyStore`, `StartIdempotencyWiring`, `startIdempotencyFor`, `beginIdempotentStart`, the start-reservation error classes and guards, `DeploymentInventory`, `INVENTORY_CATEGORIES`, `INVENTORY_DRAIN_PROOF`, `INVENTORY_UNENUMERABLE`, `FLOWSAFE_TABLES`, `WorkflowRemoteStepHost`, `RemoteStepCloseNotifier`, `RemoteStepCloseNotice`, `RemoteStepClosedInvocation`, `REMOTE_STEP_CLOSE_NOTICE_TABLE`, and `REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS` |
+| `@proofoftech/flowsafe/do-runner` | `ExecutionFenceStore`, `ExecutionFenceWiring`, `ExecutionFenceState`, `ExecutionFenceReading`, `ExecutionFenceTransition`, `executionFenceFor`, `readExecutionFence`, `admitsRunStart`, `admitsExistingRun`, `admitsWorkAuthoring`, `admitsDrainableExecution`, `ExecutionFencedError`, `ExecutionFenceUnreadableError`, `FenceTransitionConflictError`, `StartIdempotencyStore`, `StartIdempotencyWiring`, `startIdempotencyFor`, `beginIdempotentStart`, the start-reservation error classes and guards, `DeploymentInventory`, `INVENTORY_CATEGORIES`, `INVENTORY_DRAIN_PROOF`, `INVENTORY_UNENUMERABLE`, `FLOWSAFE_TABLES`, `WorkflowRemoteStepHost`, `RemoteStepCloseNotifier`, `RemoteStepCloseNotice`, `RemoteStepClosedInvocation`, `REMOTE_STEP_CLOSE_NOTICE_TABLE`, `REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS`, and the [host control of remote steps](#host-control-of-remote-steps) names |
 | `@proofoftech/flowsafe/host-kit` | `RunRouterOptions`, `RunRouterStartIdempotency`, `createRunRouter`, `FlowsafeWorkerEnv`, and `createFlowsafeWorker`; the composed Worker owns the execution-fence and inventory admin routes |
-| `@proofoftech/flowsafe/agent-host` | `AgentThreadStartInput`, `AgentThreadTopologyOptions`, `AgentThreadTopology`, and `createAgentThreadTopology` |
+| `@proofoftech/flowsafe/agent-host` | `AgentThreadStartInput`, `AgentThreadTopologyOptions`, `AgentThreadTopology`, `WorkflowRemoteStepControls`, and `createAgentThreadTopology` |
 | `@proofoftech/flowsafe/background-tasks` | `BackgroundTaskHost`, `BackgroundTaskReads`, and `EXECUTION_FENCE_SUSPEND_KEY` |
 | `@proofoftech/flowsafe/deployment-identity-protocol` | `EXECUTION_FENCE_TABLE`, `EXECUTION_FENCE_ROW_ID`, `EXECUTION_FENCE_STATES`, `INITIAL_EXECUTION_FENCE_STATES`, `EXECUTION_FENCE_DDL`, `InitialExecutionFenceState`, `assertInitialExecutionFenceState`, and `provisionDeploymentIdentityProtocol` |
+
+### Host control of remote steps
+
+These options and methods let a host dispatch a workflow remote step again, hold it, and settle it before its run closes. The names are exported from `@proofoftech/flowsafe/do-runner`. [Control a workflow remote step from the host](do-runner-design.md#control-a-workflow-remote-step-from-the-host) explains when to use them.
+
+| Name | Use it for |
+| --- | --- |
+| `RemoteStepJournal` option `maxDispatchEpochs` | The number of dispatches one invocation can have: `1` (default), `2` or `3` |
+| `RemoteStepJournal` option `hostHeldClose` | Leaves invocations whose executor may still act for the host to settle; default `false` |
+| `issuePermit(invocationId, lifetimeMs, { dispatchEpoch })` | A permit for the current dispatch epoch, or for the next one after a fence |
+| `fenceDispatchEpoch`, `readDispatchEpochs` | Fencing a consumed dispatch, and reading the current and fenced epochs |
+| `holdInvocation`, `resolveHold`, `readHold` | Placing, resolving and reading a hold on one permit generation |
+| `WorkflowRemoteStepHost.notifyClosePending` | The callback that reports a close or a step that waits for the host |
+| `RemoteClosePendingNotice`, `RemoteClosePendingNotifier` | The types of that callback |
+| `RunSummary.closePending`, `RunSummary.closeSettlementDigest` | The pending close of a run, and the digest of the settlement that ended it |
+| `RemoteCloseSettlement`, `RemoteCloseSettlementResult` | What the host sends to settle a close, and the answer |
+| `RemoteStepHoldOutcome`, `RemoteStepSettlingOutcome` | The outcomes of a hold, and the ones that settle an invocation |
+| `RemoteStepExpirySweepResult.awaitingHost` | Invocations outside a pending close that only the host can settle |
+| `REMOTE_STEP_CONTROL_REFUSALS`, `RemoteStepControlRefusalCode` | The refusal codes and the HTTP status of each |
+| `REMOTE_STEP_CUSTODY_TRIGGER` | The name of the trigger to drop when you [turn host-held close off](do-runner-design.md#turn-host-held-close-off) |
+
+`createDoRunTopology` from `@proofoftech/flowsafe/host-kit` sends a settlement to the run object with `settleWorkflowRemoteStepClose`. Host-kit also exports the callback, settlement and `RunClosePending` types. `createAgentThreadTopology` implements `WorkflowRemoteStepControls`, which the private route from `createWorkflowRemoteStepPreRoute` uses for the other operations.
+
+The run object reads the journal through `RemoteStepCloseReader`. `RemoteStepJournal` implements it, so you need the type only if `workflowRemoteSteps` returns your own reader. That reader must include `readHold`, because the legal outcomes of a settlement depend on the hold.
+
+`InventoryCategory` includes `remote-step-holds`. Code that switches over the categories must handle it.
 
 ## Browser and server boundaries
 

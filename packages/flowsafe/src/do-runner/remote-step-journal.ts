@@ -4260,6 +4260,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       (await sha256Hex(stored.request_json)) !== invocation.requestDigest
     )
       throw new RemoteStepRefusal(409, 'remote step suspension changed');
+    await this.#ensureControl();
     const now = this.#now();
     if ((state.summary.deadlineAt ?? invocation.deadlineAt) <= now)
       throw new RemoteStepRefusal(409, 'remote step deadline elapsed');

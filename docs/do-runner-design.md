@@ -130,6 +130,8 @@ Terminate:
 
 If the object stops between steps 3 and 7, its alarm finishes the close with the stored status. The first attempt is due 60 seconds after the request. Failed attempts back off from 60 seconds to 15 minutes and have no limit. An attempt refused by the execution fence retries after 60 seconds. A record whose run has no stored intent is dropped at the first attempt due 15 minutes or more after the latest request. The deadline route and a parent's cascade store the same record, so a deadline sweep also recovers a cancellation stored without one. A host without Durable Object alarms stores no record; there, a terminate retry completes the close.
 
+A host can keep a run from ending while a remote executor may still act on it. Terminate then answers `202` between steps 3 and 4, and the run ends when the host settles the close. See [settle a closing run from the host](#settle-a-closing-run-from-the-host).
+
 On `FencedWorkflowsStorageD1` storage the object writes the two records without overwriting a leg's progress. The intent of step 3 goes through the capability's `patchRunLifecycle`, which changes only the run's lifecycle and timestamp and lands only while the run's status and run lifecycle are exactly the ones the object read, the run is not settled and its lifecycle records no disputed economic operation. A leg's step progress therefore does not make it miss, and a leg in the object that writes at every step still takes the cancellation. When the patch does not land, the object tries `replaceSnapshot`, a compare-and-set against the exact run row it read, which also covers a snapshot that an earlier version stored and SQLite cannot parse as JSON. The cascade intent of step 4 and the terminal record of step 5 use `replaceSnapshot`. A run-deadline timeout uses the same write sequence. A write that misses makes the object read the run again and decide from that row, so a run that finished before the intent landed keeps its result and the request answers `409`. A run that finishes after the intent landed is recorded as cancelled, or as timed out on the deadline route, wherever its leg runs: a leg's write that does not carry the intent keeps it. Until step 4 commits the cascade intent, a write the intent was not checked against removes it instead: one whose lifecycle records a disputed economic operation, after which a terminate answers `409` with `DISPUTED_SETTLEMENT` as it does when the dispute is stored first, and a run-deadline timeout either finds its check stale and returns the run's summary or, when the write restored the revision its check names, answers that same `409`, and one of the same revision that moved the deadline a run-deadline intent was recorded for, after which the sweep decides on the new deadline. The intent does not stop a leg on another instance, so such a run may have run every step, with its effects, the terminal record clears its `result`, and cleanup still settles an executing agent-schedule receipt as discarded. A leg run by an earlier flowsafe version, during a deploy or a rollback, still removes the intent, or leaves it beside a disputed economic operation or a moved deadline; at a lower revision than the stored lifecycle it drops its own resume's dispute and extended deadline, so the run can be recorded `cancelled` or `timed_out` with its `result` cleared and no dispute stored. A terminate or a run-deadline timeout run by an earlier version can still record its intent over a lifecycle it did not read. After repeated misses in a row, which over a snapshot SQLite can parse only a leg on another instance writing continuously causes, the request answers `503` because the run's row kept changing. The intent stays recorded: the leg keeps running, an approval resume of the run answers `409`, and a retry of the request completes the transition. Over a snapshot that an earlier version stored and SQLite cannot parse, the intent itself is written with `replaceSnapshot`, so a leg writing continuously, in the object or on another instance, makes every attempt miss: the request answers `503` with no intent recorded, the leg keeps running, and a retry lands once the leg stops writing. Storage whose capability has `replaceSnapshot` but not `patchRunLifecycle` writes the intent with `replaceSnapshot` as well, so a leg in the object that writes continuously can also keep it from landing: the request answers `503` and the leg keeps running. For runs without children, storage without the capability writes the intent and terminal record unconditionally.
 
 A run that ends before cancellation applies keeps its result and the request returns `409` with `reason.code` set to `RUN_TERMINAL_CONFLICT`. After ownership release, the public router delegates replay authorization to the run object. A recorded replay principal receives the same terminal summary. A replay returns `404` immediately while the start leg is executing.
@@ -206,7 +208,7 @@ A refused request returns `503` with `reason.code: 'EXECUTION_FENCED'` and the c
 
 #### Draining a 0.31.0 runner
 
-Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps`, `pending-remote-step-close-notices`, `undelivered-remote-step-close-notices` or `abandoned-start-reservations` categories.
+Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps`, `remote-step-holds`, `pending-remote-step-close-notices`, `undelivered-remote-step-close-notices` or `abandoned-start-reservations` categories.
 
 For a 0.31.0 inventory, import `classifyLegacyDrainRow` from `@proofoftech/flowsafe/host-kit/maintenance-capability`. In each sweep, collect the run IDs from the second element of the `key` in every page of `runs`. Include every deployment whose storage prefix shares the database. Pass `{ runIds, coversEveryPrefix: true }` as `liveRuns` only when that sweep covers them all. Pass the observed version, category, entry, and current time in milliseconds to the classifier. Keep every `blocking` row in the drain proof.
 
@@ -475,6 +477,177 @@ No notice is delivered while the execution fence refuses settlement. The Durable
 
 An invocation with an unresolved notification operation is not settled by either path and produces no notice.
 
+### Control a workflow remote step from the host
+
+A host that runs its own executors can replace a dispatch whose executor it has lost, hold one invocation, and keep a cancelled or expired run open until it has settled the remote work. All three are for workflow invocations; an agent invocation answers `404`.
+
+A host that sets none of these options needs no extra step when it upgrades. The journal schema version does not change. A journal creates `flowsafe_remote_step_epochs`, `flowsafe_remote_step_holds` and the trigger that protects held invocations when it initializes, or on first use if the host initializes only at provisioning. On a host that overrides `workflowRemoteSteps`, an ordinary resume and a due suspension deadline first read the stored run. If that run is suspended on a workflow remote step, they also need the hook to succeed.
+
+In this section, an invocation is **in custody** when an executor consumed a permit for it, in any dispatch epoch, and it has neither a recorded result nor a settlement.
+
+The private route `/_flowsafe/workflow-remote-step/` accepts these operations as `POST` requests with exactly the listed fields:
+
+| Operation | Body | Answer |
+| --- | --- | --- |
+| `ticket` | `invocationId`, `lifetimeMs`, optional `dispatchEpoch` | The dispatch ticket |
+| `fence` | `invocationId`, `dispatchEpoch`, `permitGeneration`, `fenceDigest` | `kind` (`fenced` or `replay`) and the fenced epoch |
+| `epochs` | `invocationId` | `{ current, permitGeneration, fenced }` |
+| `hold` | `invocationId`, `permitGeneration`, `holdDigest` | `{ kind, hold }`, where `kind` is `held` or `replay` |
+| `resolve-hold` | `invocationId`, `permitGeneration`, `outcome`, `digest` | `{ kind, hold }`, where `kind` is `resolved` or `replay` |
+| `read-hold` | `invocationId`, `permitGeneration` | `{ hold }`, `null` when that generation has no hold |
+| `settle-close` | `invocationId`, `digest`, `invocations` | `{ kind, status, settlementDigest }`, where `kind` is `committed` or `replay` |
+
+Every digest is a SHA-256 value in 64 lowercase hexadecimal characters. It names the host’s own evidence: Flowsafe stores and compares it and does not verify what it stands for. A body can have 64 KB, and a `settle-close` body 1 MB.
+
+`fence`, `epochs`, `hold`, `resolve-hold` and `read-hold` still work after the run has ended and released its ownership, because an executor can outlive its run. The private administrative credential and the invocation’s stored principal then authorize the request. `ticket`, `consume` and `result` require the run’s ownership. A `settle-close` request can be repeated after the release by the principal that started the run.
+
+#### Dispatch an invocation again
+
+Set `maxDispatchEpochs` to `2` or `3` on `RemoteStepJournal` to allow more than one dispatch of an invocation. The default is `1`. A dispatch epoch counts dispatches and is separate from the deployment’s mutation epoch. A permit that expires unconsumed is reissued in the same epoch with a higher `permitGeneration`.
+
+1. Call `fenceDispatchEpoch` with the current epoch and generation once the executor is lost. The permit must have been consumed and no result recorded.
+2. Call `issuePermit(invocationId, lifetimeMs, { dispatchEpoch })` with the next epoch. A call that omits `dispatchEpoch` asks for the current epoch and never starts another one.
+
+A fence does not stop the executor and does not refuse its result. A result from any consumed epoch is accepted until one result is recorded or the invocation settles; the first result wins. If the earlier epoch’s result arrives before the next permit is consumed, that permit can no longer be consumed. The executor must therefore deduplicate the effect by `invocationId` across epochs. `verifyWorkflowCompletion` receives the `dispatchEpoch` and `permitGeneration` of the presented permit.
+
+#### Hold one invocation
+
+`holdInvocation({ invocationId, permitGeneration, holdDigest })` stops dispatch, resume, expiry and close settlement of one invocation. It needs no option. The journal still records a result for a held invocation, and the host can still fence its dispatch epoch. A retained result is not resumed until the hold is resolved.
+
+`resolveHold` ends the hold with one outcome:
+
+- `finalize` releases the invocation, which waits for its result or resumes with the retained one.
+- `expire-no-effect` and `expire-settled-effect` settle it as `deadline-expired`.
+- `cancel` settles it as `terminal-not-success`.
+
+The stored hold keeps the exact outcome and digest. The outcomes a host can use depend on the run. In this table, a closing run has an accepted cancellation or expiry and has not ended. Its invocation is expired if `deadlineAt` is at or before the time the cancellation was accepted.
+
+| Run state | `finalize` | `expire-no-effect`, `expire-settled-effect` | `cancel` |
+| --- | --- | --- | --- |
+| Open, before the invocation’s deadline | Accepted | Accepted | Accepted |
+| Open, at or after the invocation’s deadline | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
+| Closing as `cancelled`, invocation not expired | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | Accepted |
+| Closing as `cancelled`, invocation expired | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
+| Closing as `timed_out` | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | `REMOTE_STEP_CANCEL_EXPIRED` |
+| Ended | `REMOTE_STEP_FINALIZE_UNAVAILABLE` | Accepted | Accepted if the invocation’s deadline is later than the recorded end of a `cancelled` run. Refused for a `timed_out` run. For any other ended run, or a run whose snapshot is gone, the deadline is compared with the current time. |
+
+One generation can have one hold. After `finalize`, the same hold accepts one settling outcome if the invocation is still in custody and `finalize` would be refused. Before that point, it answers `REMOTE_STEP_HOLD_CONFLICT`.
+
+Resolving a hold does not wake the run’s Durable Object. A step whose suspension deadline came due during the hold resumes when the object next checks it, up to 15 minutes later.
+
+#### Settle a closing run from the host
+
+With host-held close, a run does not become `cancelled` or `timed_out` while one of its invocations is in custody or held. The host settles the listed invocations, and the run then ends with the digest of that settlement. There is no time limit: only the host can release the run.
+
+Two settings turn it on, and both are required:
+
+| `hostHeldClose: true` on the journal | `notifyClosePending` on `workflowRemoteStepHost` | Result |
+| --- | --- | --- |
+| Yes | Yes | The run waits for the host |
+| Yes | No | The run closes at once. Its invocations in custody stay open and appear in [`awaitingHost`](#settle-invocations-reported-in-awaitinghost). |
+| No | Yes | Terminate and deadline requests answer `503` and store nothing |
+| No | No | The run closes at once and its invocations are settled with it |
+
+`notifyClosed` alone does not turn it on. `hostHeldClose` requires `verifyWorkflowCompletion`. The run object needs Durable Object alarms and the storage that `createD1Storage()` composes.
+
+`hostHeldClose` applies to the whole database, because it creates the trigger `flowsafe_remote_step_custody` on the shared invocation table. Every deployment that shares the database must be able to settle its own invocations. Turn it on in this order:
+
+1. Deploy a version that supports it to every Worker that writes the database, and replace every running instance. Set neither option.
+2. Set both options in one deployment. Give `hostHeldClose` to every `RemoteStepJournal`, including the one the expiry sweep uses.
+3. Replace every running instance again. A journal built without the option that read the schema before the trigger existed can still record a result on a closing run until it is initialized again or replaced.
+4. Settle the invocations that were in custody when you turned it on. Those in a run that closes later are part of its settlement; the expiry sweep reports the others.
+
+A close then proceeds in this order:
+
+1. The Durable Object arms its alarm and stores the cancellation or expiry. From here no permit can be consumed, and a new result answers `REMOTE_STEP_RUN_CLOSING`. A repeat of a recorded result still replays.
+2. It reads the run’s invocations. If none is in custody or held, the run ends as usual. A retained result does not hold the run open unless the host holds that invocation.
+3. Otherwise it stores the list and answers `202` with a summary that has `closePending`. The run stays `suspended`, or `waiting` if a running leg was aborted, and remains under `runs` in the drain inventory. Its children are cancelled when it ends, not before.
+4. The alarm calls `notifyClosePending(notice, signal)` about one second later and repeats the call until the host settles the close. The delay between calls starts at one minute and grows to 15.
+5. The host stops its executors and sends `settle-close`. The run ends, its children are cancelled and cleanup runs. The summary then has `closeSettlementDigest`, and so does a `notifyClosed` notice for the run.
+
+The composed Worker’s public terminate route returns the summary of step 3 with status `202` as well. Repeating terminate returns the same pending close.
+
+The callback runs outside the object’s operation lock, so it can settle the close before it resolves. The call is abandoned after 25 seconds. Delivery is at least once: make the callback idempotent on `runId`, `revision` and, when present, `stepDeadlineAt`.
+
+A notice with `stepDeadlineAt` is not about a close. That step’s suspension deadline is due while its invocation is in custody or held, and Flowsafe does not resume the step. Hold the invocation if it is not held, then resolve it. An ordinary resume of such a step answers `REMOTE_STEP_HELD`.
+
+A cancellation accepted at or after the run’s deadline ends the run as `timed_out` when the host holds closes. Without host-held close it ends as `cancelled`. A cancellation accepted earlier stays `cancelled`, even if the host settles it after the deadline.
+
+A parent that cancels a child does not wait for the child’s settlement. It records that child as `indeterminate`, retries as it does for other children, and ends.
+
+Send `settle-close` with the exact invocations and generations of `closePending.invocations`. `invocationId` is any one of them; the route uses it to find the stored principal:
+
+```json
+{
+  "invocationId": "your_invocation_id",
+  "digest": "your_settlement_sha256_hex",
+  "invocations": [
+    {
+      "invocationId": "your_invocation_id",
+      "permitGeneration": 1,
+      "outcome": "expire-no-effect"
+    }
+  ]
+}
+```
+
+Each listed invocation has an `expired` flag. It is `true` in a `timed_out` close, and in a `cancelled` close if the invocation’s own deadline was at or before the time the cancellation was accepted. The flag and the invocation’s hold decide which outcomes are legal:
+
+| Hold on the listed generation | `expired` is `false` | `expired` is `true` |
+| --- | --- | --- |
+| None, or resolved with `finalize` | `cancel`, `expire-no-effect` or `expire-settled-effect` | `expire-no-effect` or `expire-settled-effect` |
+| Unresolved | None: `REMOTE_STEP_HELD` until you resolve the hold | None: `REMOTE_STEP_HELD` until you resolve the hold |
+| Resolved with a settling outcome | That same outcome | That same outcome |
+
+If a response is lost, repeat the request:
+
+| Lost after | Result of a repeat |
+| --- | --- |
+| Fence, hold or resolution | `replay` for the same digest and outcome. Another digest or outcome is refused. |
+| `ticket` for the next epoch | The live unconsumed permit, or a new generation of the same epoch if it expired |
+| `consume` | `already-consumed`. The raw permit cannot be recovered: fence the epoch and ask for the next one, or hold the invocation. |
+| Cancellation stored, before the invocations are read | The pending close or the ended run. The alarm also continues the close. |
+| Settlement recorded, before the run ends | The same digest ends the run. The alarm does the same about one minute after the request. Another digest answers `RUN_CLOSE_SETTLEMENT_CONFLICT`. |
+| Run ended | `replay` for the same digest. Another digest answers `RUN_CLOSE_SETTLEMENT_CONFLICT`. |
+
+Close runs through the run object’s routes. `RunnerRuntime.terminate()` and `timeOut()` called directly respect a pending close but never create one.
+
+#### Settle invocations reported in `awaitingHost`
+
+Under `hostHeldClose`, the expiry sweep leaves invocations in custody alone and returns the ones only the host can settle in `awaitingHost`. An invocation appears there when its deadline has passed, or when its run has ended or its snapshot is gone. This covers runs that end as `failed` or `success`, which are never held open. Invocations that are held, or that belong to a pending close, are left out.
+
+For each entry, stop the executor or confirm that it stopped, then call `holdInvocation` and `resolveHold` with a settling outcome. If its hold was resolved with `finalize` earlier, call `resolveHold` alone. An entry is returned by later sweeps until it is settled.
+
+Each sweep returns at most `limit` entries, starting at a random invocation, so later sweeps reach the rest. A sweep that throws returns no list. Read the list from the result of `createRemoteStepExpirySweep` or `settleExpiredInvocations`; the `remote-step-expiry` log also contains it. Without `hostHeldClose` the list is empty.
+
+#### Turn host-held close off
+
+1. Stop dispatching remote steps. Settle every pending close and every invocation in custody, and wait until `remote-steps` and `remote-step-holds` have no rows in the drain inventory.
+2. Deploy every Worker that writes the database without `hostHeldClose` and without `notifyClosePending`. While the trigger exists, a journal that reads the schema behaves as if `hostHeldClose` were set.
+3. Drop the trigger:
+
+   ```sql
+   DROP TRIGGER flowsafe_remote_step_custody;
+   ```
+
+4. Replace every running instance, because a journal keeps the setting it read. Then dispatch remote steps again.
+
+A journal still built with `hostHeldClose` creates the trigger again on first use. If you drop the trigger while an invocation is in custody, the expiry sweep settles that invocation as `deadline-expired` without the host.
+
+#### Roll back with stored holds or pending closes
+
+Flowsafe 0.39.0 reads a database that has the new tables and triggers. Settle pending closes before you roll back, because that version cannot finish them:
+
+| Stored data | Behavior of 0.39.0 |
+| --- | --- |
+| Epoch fenced, next permit not issued | It refuses a new permit and accepts the fenced epoch’s result |
+| Next epoch’s permit issued or consumed | It refuses the fenced epoch’s result |
+| Held invocation | It can record a result. Every other update of that invocation fails, so its expiry sweep reports a failure. |
+| Invocation in custody, with the trigger | Its expiry and closed-run settlement fail for that invocation. A terminate still ends the run at once. After the upgrade is restored, `awaitingHost` reports the invocation. |
+| Cancellation stored, list of invocations not yet stored | It ends the run without the host. The window is one D1 read and one write. After the upgrade is restored, `awaitingHost` reports the invocation. |
+| Pending close | Status, terminate and deadline requests for that run answer `500`. The run continues when the upgrade is restored. |
+| Result submitted to a pending close | It records the result. After the upgrade is restored, settle the invocation as listed. |
+
 ### Snapshot provenance
 
 Flowsafe stores trusted run provenance under reserved request-context keys in the same authoritative snapshot as the workflow state. Provenance records the initiating actor, a per-leg attempt token, and a monotonic ordinal per run and step:
@@ -661,7 +834,11 @@ Behavior worth knowing before relying on it:
 `RunSummary` is the public projection:
 
 ```typescript
-import type { ExecutionPrincipalKind, RunStatus } from '@proofoftech/flowsafe';
+import type {
+  ExecutionPrincipalKind,
+  RunClosePending,
+  RunStatus,
+} from '@proofoftech/flowsafe';
 
 interface RunSummary {
   runId: string;
@@ -685,6 +862,8 @@ interface RunSummary {
   pausedBy?: { kind: ExecutionPrincipalKind; id: string };
   pauseReason?: string;
   pauseGeneration?: number;
+  closePending?: RunClosePending;
+  closeSettlementDigest?: string;
   suspended?: string[][];
   suspendPayload?: unknown;
   suspendedAt?: Record<string, number>;
@@ -701,6 +880,8 @@ interface RunSummary {
 The runtime maps serialized errors from existing failed runs to `error`. Flowsafe-owned `cancelled` and `timed_out` summaries use `errorEnvelope` without changing that failed-run shape. A `failed` run that the run object settled after its leg stopped also carries `errorEnvelope` with code `INTERRUPTED`, and one whose leg's write was refused as state that cannot be stored carries code `RUN_STATE_NOT_STORABLE`; a step error's name never produces either. `resumedAt` is informational because Mastra does not stamp it for every resume shape. Grant binding uses `resumeCount`. `suspensionTimers` holds the dot-joined keys of suspended steps the run object treats as timers, which approval bridges file no approval for; only `DurableObjectRunner` fills it ([timer suspensions](#timer-suspensions)). `requestedByKind` is paired with `requestedBy`; it is absent only on legacy snapshots written before principal kinds were persisted.
 
 `pauseRequestedAt` records when the intent was accepted. `pausedBy` and `pauseReason` identify the request. `pausedAt` appears when the run pauses, and `pauseGeneration` identifies the current version of the pause.
+
+`closePending` appears while a cancelled or expired run waits for its host. It holds the status the run will end with, when the close was accepted, the run’s deadline if it has one, and the invocations to settle. `closeSettlementDigest` appears on the ended run. See [settle a closing run from the host](#settle-a-closing-run-from-the-host).
 
 Run WebSockets send a summary without `suspensionTimers` at start, resume, pause request, pause settlement, terminate, deadline expiry, and connection. Consumers can replace their cached summary.
 
@@ -737,9 +918,11 @@ A valid conditional miss returns `409` with `reason.code: 'FENCE_CAS_CONFLICT'`,
 
 `GET /admin/inventory` returns an index or one keyset-paginated category selected with `?category&cursor&limit`. The index identifies each category as `work`, `standing`, or `informational`. A drain requires work to finish. Standing configuration remains available for reconciliation, and informational records remain available for inspection.
 
-`expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open, unconsumed invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation with a consumed permit or a live run remains `remote-steps` work until settlement. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
+`expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open, unconsumed invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation with a consumed permit or a live run remains `remote-steps` work until settlement, as does one that is held or has a fenced dispatch epoch. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
 
 When expiry settles an invocation for a suspended workflow with no run deadline, the maintenance log records `remote-step-expired-run-suspended`. The workflow still appears under `runs`. Terminate it to clear that remaining work.
+
+`remote-step-holds` lists the holds that `holdInvocation` placed and nothing has resolved. Resolve each one to clear it. A run that waits for its host to settle a close stays under `runs`, and its invocations stay under `remote-steps`.
 
 `pending-remote-step-close-notices` lists settlements that the host has not acknowledged and that are still retried. A callback that keeps failing can hold a drain open for up to 24 hours. After that the rows appear under `undelivered-remote-step-close-notices`, which does not block a drain; reconcile them with the host’s record.
 
@@ -806,6 +989,24 @@ The runner preserves stable statuses and structured refusal reasons across Durab
 | `RunNotSuspendedError` | `409` | `RUN_NOT_SUSPENDED` | A resume found the run not suspended, for example ended |
 | `RunTerminalConflictError` | `409` | `RUN_TERMINAL_CONFLICT` | The run's lifecycle state conflicts with the requested operation |
 | `SuspensionChangedError` | `409` | `SUSPENSION_CHANGED` | A resume named a suspension its step has since left |
+
+[Host control of remote steps](#control-a-workflow-remote-step-from-the-host) adds these codes. `REMOTE_STEP_CONTROL_REFUSALS` maps each one to its HTTP status:
+
+| `reason.code` | Meaning |
+| --- | --- |
+| `REMOTE_STEP_EPOCH_CAP` | The requested dispatch epoch is above `maxDispatchEpochs` |
+| `REMOTE_STEP_EPOCH_UNFENCED` | The next epoch was requested before the current one was fenced |
+| `REMOTE_STEP_EPOCH_CHANGED` | The dispatch epoch or permit generation is not the current one |
+| `REMOTE_STEP_FENCE_CONFLICT` | The epoch was fenced with another digest |
+| `REMOTE_STEP_HELD` | The invocation is held, or is in custody and only the host can settle it |
+| `REMOTE_STEP_HOLD_CONFLICT` | The generation has another hold, another resolution or a close settlement |
+| `REMOTE_STEP_HOLD_NOT_FOUND` | The generation has no hold to resolve |
+| `REMOTE_STEP_FINALIZE_UNAVAILABLE` | No result can arrive any more: the deadline passed, or the run is closing or ended |
+| `REMOTE_STEP_CANCEL_EXPIRED` | The invocation’s own deadline came before the cancellation, or its run timed out |
+| `REMOTE_STEP_RUN_CLOSING` | A result arrived after the close was accepted |
+| `RUN_CLOSE_NOT_PENDING` | The run is not waiting for a settlement and has none on record |
+| `RUN_CLOSE_SETTLEMENT_MISMATCH` | The settlement names other invocations or generations, or an outcome that is not legal |
+| `RUN_CLOSE_SETTLEMENT_CONFLICT` | Another settlement is already recorded |
 
 `UnknownWorkflowError` and `UnknownRunError` (`404`), `RunAlreadyExistsError` and `RunSettledConflictError` (`409`), and `InvalidRunRequestError` (`400`) carry no reason code. Each carries the status the run object answers it with as `status`, so code that reads `status` from one thrown in process, such as the approval service's `DecideResult.resume.error` report for a host wired with `resumeViaRuntime(runtime)`, reads the same status. Internal execution or storage failures carry neither and answer `500`.
 

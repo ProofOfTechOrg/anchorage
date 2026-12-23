@@ -107,6 +107,71 @@ describe('workflow epoch transport', () => {
       ),
     ).rejects.toMatchObject({ status: 503 });
   });
+
+  const DIGEST = 'a'.repeat(64);
+  const answering = (body: unknown, status = 200) =>
+    createDoRunTopology(
+      {
+        idFromName: (name: string) => name,
+        get: () => ({ fetch: async () => Response.json(body, { status }) }),
+      },
+      DEPLOYMENT_IDENTITY_SECRET,
+    );
+  const operator = { kind: 'human', id: 'owner', role: 'operator' } as const;
+
+  it.each([
+    { kind: 'applied', status: 'cancelled', settlementDigest: DIGEST },
+    { kind: 'committed', status: 'success', settlementDigest: DIGEST },
+    {
+      kind: 'committed',
+      status: 'cancelled',
+      settlementDigest: 'b'.repeat(64),
+    },
+    null,
+  ])('refuses the unreadable close settlement answer %j', async (answer) => {
+    await expect(
+      answering(answer).settleWorkflowRemoteStepClose(
+        'workflow',
+        'run',
+        'invocation',
+        {
+          digest: DIGEST,
+          invocations: [
+            {
+              invocationId: 'invocation',
+              permitGeneration: 1,
+              outcome: 'cancel',
+            },
+          ],
+        },
+        operator,
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('reads the 202 answer of a held terminate as a run with a pending close', async () => {
+    const closePending = {
+      status: 'cancelled',
+      requestedAt: 1_000,
+      invocations: [
+        {
+          invocationId: 'invocation',
+          permitGeneration: 1,
+          dispatchEpoch: 1,
+          deadlineAt: 9_000,
+          expired: false,
+        },
+      ],
+    };
+
+    expect(
+      await answering(
+        { runId: 'run', status: 'suspended', closePending },
+        202,
+      ).terminate('workflow', 'run', operator),
+    ).toEqual({ runId: 'run', status: 'suspended', closePending });
+  });
+
   it.each([
     undefined,
     0,

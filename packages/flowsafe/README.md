@@ -225,6 +225,55 @@ const tick = createRemoteStepExpirySweep({ journal, host: remoteStepHost });
 
 Delivery is at least once for 24 hours, so make the callback idempotent on `invocationId` and `writeGeneration`. A call to `settleExpiredInvocation` or `settleExpiredInvocations` of your own stores a notice only with `closeNotices: true`. See [the delivery order and its delays](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#notify-the-host-when-an-invocation-closes).
 
+### Settle remote steps before a run closes
+
+By default, a cancelled or expired run ends at once, even if a remote executor may still be acting on one of its workflow steps. A host can keep the run open until it has stopped the executor and recorded what happened. If you don't need this, set nothing: the upgrade needs no extra step.
+
+To turn it on:
+
+1. Move every Worker that writes the database to a version that supports it, and replace every running instance. The setting applies to the whole database.
+2. In one deployment, set `hostHeldClose: true` on every `RemoteStepJournal` and return `notifyClosePending` from `workflowRemoteStepHost`. If only the callback is set, terminate and deadline requests answer `503`.
+3. Replace every running instance again, so that no journal keeps the earlier setting.
+4. Settle the invocations whose executors were already running. The expiry sweep reports those that no pending close lists.
+
+```typescript
+const remoteStepHost: WorkflowRemoteStepHost = {
+  async notifyClosePending(notice, signal) {
+    await stopExecutorsAndSettle(notice, { signal });
+  },
+};
+```
+
+A cancelled or expired run with such an invocation then stays open. Terminate answers `202`, and the run summary has `closePending` with the invocations to settle. Flowsafe repeats the callback until you settle the close, with no time limit. Make it idempotent on `runId`, `revision` and `stepDeadlineAt`. A notice with `stepDeadlineAt` is about one step whose suspension deadline is due, not about a close: hold that invocation and resolve the hold.
+
+Settle a close with `POST /_flowsafe/workflow-remote-step/settle-close`. Name every listed invocation with its `permitGeneration` and one outcome:
+
+| `expired` in `closePending` | Outcomes you can send |
+| --- | --- |
+| `false` | `cancel`, `expire-no-effect` or `expire-settled-effect` |
+| `true` | `expire-no-effect` or `expire-settled-effect` |
+
+A hold changes these outcomes: an unresolved hold blocks the settlement, and a hold you already resolved with one of these outcomes requires that same outcome.
+
+The sweep result's `awaitingHost` lists the invocations that no close will settle, for example in a run that failed while its executor was still running. Call `holdInvocation` and then `resolveHold` for each one:
+
+```typescript
+const tick = createRemoteStepExpirySweep({ journal, host: remoteStepHost });
+const { awaitingHost } = await tick();
+for (const invocation of awaitingHost)
+  await stopExecutorAndResolveHold(invocation);
+```
+
+You can also use `holdInvocation` and `resolveHold` without `hostHeldClose` to freeze one invocation. To replace a dispatch whose executor you lost, set `maxDispatchEpochs`, fence the epoch with `fenceDispatchEpoch`, and issue a permit for the next one. The executor must deduplicate its effect by `invocationId`, because a result from the fenced dispatch still counts.
+
+To turn host-held close off, settle everything that waits for the host, deploy every Worker without both settings, and run this statement on the database. Then replace every running instance:
+
+```sql
+DROP TRIGGER flowsafe_remote_step_custody;
+```
+
+See [host control of remote steps](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#control-a-workflow-remote-step-from-the-host) for the request bodies, every legal outcome, lost responses and rollback.
+
 ### Time out one suspension
 
 A suspended step can carry its own deadline. It arms one by adding the reserved `SUSPENSION_DEADLINE_PAYLOAD_KEY` to the payload it passes to Mastra's `suspend()`. When the deadline elapses before the awaited signal arrives, the run's own Durable Object resumes that step with a payload the step can tell apart from a real signal. `createStep` below is the import-swapped factory `init()` returns:

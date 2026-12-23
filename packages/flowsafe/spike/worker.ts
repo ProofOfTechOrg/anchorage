@@ -153,6 +153,7 @@ import {
   type ThreadScope,
   verifyDurableObjectDeploymentIdentity,
   verifyDurableObjectDeploymentRequest,
+  type WorkflowRemoteStepHost,
 } from '../src/do-runner/index.js';
 import {
   REMOTE_STEP_MARKER,
@@ -225,6 +226,8 @@ interface Env {
   MAINTENANCE: DurableObjectNamespace;
   MAINTENANCE_ADMIN_SECRET: string;
   SPIKE_REMOTE_STEP_PROOF?: string;
+  /** `down` fails every close-pending notice; `up` settles the close it names. */
+  SPIKE_HELD_CLOSE?: 'down' | 'up';
   SPIKE_LLM_MODEL_ID?: string;
   SPIKE_LLM_API_KEY?: string;
   SPIKE_LLM_BASE_URL?: string;
@@ -1213,9 +1216,52 @@ export class DemoRunner extends DurableObjectRunner<Env> {
       allowedToolIds: ['remote_lookup'],
       verifyCompletion: async () => undefined,
       verifyWorkflowCompletion: async () => undefined,
+      maxDispatchEpochs: 2,
+      hostHeldClose: env.SPIKE_HELD_CLOSE !== undefined,
     });
     await journal.initialize();
     return journal;
+  }
+
+  protected workflowRemoteStepHost(
+    env: Env,
+  ): WorkflowRemoteStepHost | undefined {
+    if (env.SPIKE_HELD_CLOSE === undefined) return undefined;
+    return {
+      notifyClosePending: async ({ invocations }, signal) => {
+        if (env.SPIKE_HELD_CLOSE !== 'up')
+          throw new Error('fixture host is down');
+        const response = await privateRemoteWorker.fetch(
+          new Request(
+            `https://spike.internal${WORKFLOW_REMOTE_STEP_ROUTE}/settle-close`,
+            {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${env.MAINTENANCE_ADMIN_SECRET}`,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                invocationId: invocations[0]?.invocationId,
+                digest: 'c'.repeat(64),
+                invocations: invocations.map(
+                  ({ invocationId, permitGeneration, expired }) => ({
+                    invocationId,
+                    permitGeneration,
+                    outcome: expired ? 'expire-no-effect' : 'cancel',
+                  }),
+                ),
+              }),
+              signal,
+            },
+          ),
+          env,
+          { waitUntil: () => undefined },
+        );
+        if (!response.ok)
+          throw new Error(`close settlement answered ${response.status}`);
+        await countExecution(env.DB, 'held-close-settled');
+      },
+    };
   }
 
   protected runOwnership(env: Env) {
@@ -3376,6 +3422,8 @@ const privateRemoteConfig: FlowsafeWorkerConfig<Env> = {
       allowedToolIds: ['remote_lookup'],
       verifyCompletion: async () => undefined,
       verifyWorkflowCompletion: async () => undefined,
+      maxDispatchEpochs: 2,
+      hostHeldClose: env.SPIKE_HELD_CLOSE !== undefined,
     });
     await journal.initialize();
     const dispatch = createAgentThreadTopology(
