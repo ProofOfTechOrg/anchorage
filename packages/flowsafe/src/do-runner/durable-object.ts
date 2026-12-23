@@ -356,9 +356,12 @@ const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
 interface RemoteStepCloseDelivery {
   workflowId: string;
   runId: string;
+  /** Start of the retry window. A fence refusal restarts it. */
   startedAt: number;
   nextAttemptAt: number;
   attempts: number;
+  /** Consecutive fence refusals, which back off without spending `attempts`. */
+  fenceRefusals: number;
 }
 
 interface ParentNotice {
@@ -2756,7 +2759,20 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     runId: string,
   ): Promise<void> {
     const storage = this.state?.storage;
-    if (!storage || !this.#remoteStepCloseNotifier()) return;
+    if (!storage) return;
+    try {
+      if (!this.#remoteStepCloseNotifier()) return;
+    } catch (error) {
+      // Terminal cleanup awaits this method. The alarm calls the hook again.
+      console.error(
+        JSON.stringify({
+          type: 'remote-step-close-host-error',
+          workflowId,
+          runId,
+          error: errorMessageOf(error),
+        }),
+      );
+    }
     if ((await storage.get(REMOTE_STEP_CLOSE_KEY)) !== undefined) return;
     const now = Date.now();
     const nextAttemptAt = now + SUSPENSION_DEADLINE_ARM_FLOOR_MS;
@@ -2768,6 +2784,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       startedAt: now,
       nextAttemptAt,
       attempts: 0,
+      fenceRefusals: 0,
     });
   }
 
@@ -2813,7 +2830,13 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       });
       const notice = await reader.readCloseNotice(workflowId, runId);
       if (!notice) {
-        await storage.delete(REMOTE_STEP_CLOSE_KEY);
+        if (
+          await reader.readCloseNotice(workflowId, runId, {
+            includeExpired: true,
+          })
+        )
+          await abandon();
+        else await storage.delete(REMOTE_STEP_CLOSE_KEY);
         return;
       }
       expiresAt =
@@ -2829,10 +2852,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       );
       await waitForSignal(notifyClosed(notice, signal), signal);
       await reader.acknowledgeCloseNotice(notice);
-      if (await reader.readCloseNotice(workflowId, runId))
+      if (
+        await reader.readCloseNotice(workflowId, runId, {
+          includeExpired: true,
+        })
+      )
         await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
           ...delivery,
           attempts: 0,
+          fenceRefusals: 0,
           nextAttemptAt: Date.now() + SUSPENSION_DEADLINE_ARM_FLOOR_MS,
         });
       else await storage.delete(REMOTE_STEP_CLOSE_KEY);
@@ -2842,9 +2870,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         error instanceof RemoteStepSettlementFencedError ||
         isExecutionFenceRefusal(error)
       ) {
+        const fenceRefusals = delivery.fenceRefusals + 1;
         await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
           ...delivery,
-          nextAttemptAt: now + RUN_OWNER_RECOVERY_DELAY_MS,
+          startedAt: now,
+          fenceRefusals,
+          nextAttemptAt: childRunRetryAt(
+            now,
+            fenceRefusals,
+            Number.POSITIVE_INFINITY,
+          ),
         });
         return;
       }
@@ -2856,6 +2891,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
         ...delivery,
         attempts,
+        fenceRefusals: 0,
         nextAttemptAt: childRunRetryAt(now, attempts, expiresAt),
       });
       console.error('remote step close notice failed', error);

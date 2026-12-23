@@ -444,17 +444,19 @@ A host that keeps its own record of remote work can receive each settlement. Ove
 
 Closing a run proceeds in this order:
 
-1. The Durable Object arms its alarm and stores a delivery record.
-2. The terminal state commits, then cleanup completes. A child wait that fails has no cleanup step.
+1. The terminal state commits.
+2. The Durable Object arms its alarm and stores a delivery record, then cleanup completes. A child wait that fails has no cleanup step, so its record is stored before the terminal state commits.
 3. The journal settles the run’s open invocations and stores one notice row for each, in one D1 transaction.
 4. The alarm repeats step 3, which covers a settlement that never ran, then calls `notifyClosed`.
 5. When the callback resolves, the acknowledgement deletes the rows.
 
-The terminate or deadline request never waits for the callback. Losing any response repeats a later step without losing the notice:
+The terminate or deadline request never waits for the callback. If the object stops or a response is lost, recovery depends on the last step that committed:
 
 | Lost after | Result |
 | --- | --- |
-| Terminal commit or cleanup | The alarm settles the invocations and delivers the notice. |
+| Terminal commit, before the delivery record is stored | Nothing retries until the terminate or deadline request is repeated. The repeat completes cleanup, stores the record and settles the invocations. |
+| Delivery record, before cleanup commits | The alarm keeps the record and retries for up to 24 hours. It settles the invocations and delivers the notice once cleanup commits, which can take a repeat of the request. |
+| Cleanup | The alarm settles the invocations and delivers the notice. |
 | Settlement transaction | The rows are stored, so the alarm delivers them with the original prior status. |
 | Callback accepted by the host | The alarm delivers the same notice again. |
 | Acknowledgement | If the rows were deleted, nothing is delivered again. Otherwise the alarm delivers the same notice again. |
@@ -465,7 +467,9 @@ The expiry sweep also stores a notice with each settlement it commits, then deli
 
 `runStatus` is the run’s status at settlement. It is nonterminal when an invocation passed its own deadline in a run that is still open, and absent when the run’s snapshot is gone. `permitConsumed` states whether an executor may have run the effect.
 
-Retries stop 24 hours after the settlement. The row then stays in D1 and moves from `pending-remote-step-close-notices` to `undelivered-remote-step-close-notices` in the drain inventory. A Durable Object that gives up logs `remote-step-close-notice-abandoned`. No notice is delivered while the execution fence refuses settlement, and that refusal does not extend the 24 hours for a row already stored.
+Retries stop 24 hours after the settlement. The row then stays in D1 and moves from `pending-remote-step-close-notices` to `undelivered-remote-step-close-notices` in the drain inventory. A Durable Object that gives up logs `remote-step-close-notice-abandoned`. Rows past that age are left out of later notices for the same run.
+
+No notice is delivered while the execution fence refuses settlement. The Durable Object keeps retrying for as long as the refusal lasts, with the same growing delay. The refusal does not extend the 24 hours for a row already stored.
 
 An invocation with an unresolved notification operation is not settled by either path and produces no notice.
 

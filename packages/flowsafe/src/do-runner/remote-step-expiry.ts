@@ -57,15 +57,17 @@ async function deliverCloseNotices(
   notifyClosed: RemoteStepCloseNotifier,
 ): Promise<{ delivered: number; failed: number }> {
   const counts = { delivered: 0, failed: 0 };
-  // One budget for the pass: a host that hangs costs the duty one timeout.
-  const signal = AbortSignal.timeout(REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS);
+  // Bounds when a call can start, so a hanging host cannot spend one timeout
+  // for each run.
+  const lastStartAt = Date.now() + REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS;
   const runs = await journal.readPendingCloseNoticeRuns(limit);
   for (const { workflowId, runId } of runs) {
-    if (signal.aborted) break;
+    if (Date.now() >= lastStartAt) break;
     try {
       const notice = await journal.readCloseNotice(workflowId, runId);
       if (!notice) continue;
       await journal.recordCloseNoticeAttempt(workflowId, runId);
+      const signal = AbortSignal.timeout(REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS);
       await waitForSignal(notifyClosed(notice, signal), signal);
       await journal.acknowledgeCloseNotice(notice);
       counts.delivered += 1;

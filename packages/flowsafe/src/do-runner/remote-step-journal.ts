@@ -37,6 +37,7 @@ import {
   admitsExistingRun,
   captureExecutionFenceAdmissionSchema,
   type ExecutionFenceDatabase,
+  type ExecutionFenceReading,
   type ExecutionFenceStore,
   executionFenceAdmissionSql,
   executionFenceAdmissionValues,
@@ -54,7 +55,6 @@ import {
   lifecycleFromRequestContext,
   RUN_LIFECYCLE_CONTEXT_KEY,
 } from './run-lifecycle.js';
-import { isTerminalRunStatus } from './run-terminal-state.js';
 import type { RunnerRuntime, RunSummary } from './runtime.js';
 import { MASTRA_WORKFLOW_META_KEY } from './suspension-deadline.js';
 import { validateTablePrefix } from './table-prefix.js';
@@ -176,6 +176,8 @@ const RETAINED_WORKFLOW_INVOCATION_SQL =
   "target_kind = 'workflow' AND status = 'result-retained' AND result_json IS NOT NULL";
 const TERMINAL_SNAPSHOT_SQL = `CASE WHEN json_valid(snapshot)
   THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS TRUE ELSE 0 END`;
+const SNAPSHOT_STATUS_SQL =
+  "CASE WHEN json_valid(snapshot) THEN json_extract(snapshot, '$.status') END";
 
 const SNAPSHOT_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
 const SNAPSHOT_DEADLINE_PATH = `${SNAPSHOT_LIFECYCLE_PATH}.deadlineAt`;
@@ -2029,6 +2031,18 @@ export class RemoteStepJournal {
     return { predicate, values, observed: observed.reading };
   }
 
+  /** Throws when the fence moved after `observed`, so its gate matched no row. */
+  async #assertSettlementFenceUnchanged(
+    observed: ExecutionFenceReading,
+  ): Promise<void> {
+    const fence = await this.#fence.readForAdmission();
+    if (
+      !admitsDrainableExecution(fence.reading) ||
+      fence.reading.transitionRevision !== observed.transitionRevision
+    )
+      throw new RemoteStepSettlementFencedError();
+  }
+
   /** Commits the statements in one D1 transaction. */
   async #transaction(
     statements: ReturnType<ExecutionFenceDatabase['prepare']>[],
@@ -2052,7 +2066,11 @@ export class RemoteStepJournal {
     this.#closeNoticeTableReady = true;
   }
 
-  /** `closeNotices` stores a notice with each settlement it commits. */
+  /**
+   * `closeNotices` stores a notice with each settlement it commits, and throws
+   * when invocations can remain open because the run's cleanup is incomplete or
+   * the fence moved.
+   */
   async settleClosedRunInvocations(
     workflowId: string,
     runId: string,
@@ -2073,13 +2091,23 @@ export class RemoteStepJournal {
     let runStatus: RunSummary['status'] | undefined;
     if (closeNotices) {
       await this.#ensureCloseNoticeTable();
-      const summary = await this.#runtime.authoritativeStatus(
-        workflowId,
-        runId,
-      );
-      if (!summary || !isTerminalRunStatus(summary.status))
+      // The runtime cannot read a run whose workflow is no longer registered.
+      const { results: snapshots } = await this.#db
+        .prepare(`SELECT ${SNAPSHOT_STATUS_SQL} AS status, ${TERMINAL_SNAPSHOT_SQL} AS terminal
+          FROM "${this.#tablePrefix}mastra_workflow_snapshot"
+          WHERE workflow_name = ? AND run_id = ? LIMIT 1`)
+        .bind(...RUN_TERMINAL_STATUSES, workflowId, runId)
+        .all<{ status: RunSummary['status'] | null; terminal: number }>();
+      const status = snapshots[0]?.status ?? undefined;
+      if (snapshots[0]?.terminal !== 1) {
+        if (status === 'cancelled' || status === 'timed_out')
+          throw new RemoteStepRefusal(
+            503,
+            'remote step run cleanup is incomplete',
+          );
         return { settled: 0 };
-      runStatus = summary.status;
+      }
+      runStatus = status;
     }
     const outcome = `CASE WHEN result_json IS NULL AND deadline_at <= ?1
               THEN 'deadline-expired' ELSE 'terminal-not-success' END`;
@@ -2122,6 +2150,8 @@ export class RemoteStepJournal {
       const committed = await this.#transaction([...inserts, ...updates]);
       for (const { results } of committed.slice(inserts.length))
         settled += results.length;
+      if (settled === 0)
+        await this.#assertSettlementFenceUnchanged(gate.observed);
     } else {
       for (const update of updates)
         settled += (await update.all()).results.length;
@@ -2179,11 +2209,13 @@ export class RemoteStepJournal {
 
   /**
    * One page of unacknowledged settlements, newest first. Refused while the
-   * fence would refuse the acknowledgement.
+   * fence would refuse the acknowledgement. `includeExpired` adds settlements
+   * past the retry window, which must not be sent.
    */
   async readCloseNotice(
     workflowId: string,
     runId: string,
+    { includeExpired = false }: { includeExpired?: boolean } = {},
   ): Promise<RemoteStepCloseNotice | undefined> {
     const fence = await this.#fence.readForAdmission();
     if (!admitsDrainableExecution(fence.reading))
@@ -2193,12 +2225,14 @@ export class RemoteStepJournal {
           permit_generation, permit_consumed, settlement_outcome, settled_at, run_status
         FROM ${REMOTE_STEP_CLOSE_NOTICE_TABLE}
         WHERE deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
+          AND settled_at > ?
         ORDER BY settled_at DESC, invocation_id, write_generation LIMIT ?`)
       .bind(
         this.#deploymentId,
         this.#tablePrefix,
         workflowId,
         runId,
+        includeExpired ? -1 : this.#now() - REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
         MAX_REMOTE_STEP_CLOSE_NOTICE_INVOCATIONS,
       )
       .all<CloseNoticeRow>()
@@ -2299,10 +2333,14 @@ export class RemoteStepJournal {
 
     const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
     const { results: snapshots } = await this.#db
-      .prepare(`SELECT snapshot, ${TERMINAL_SNAPSHOT_SQL} AS terminal FROM ${snapshotTable}
-        WHERE workflow_name = ? AND run_id = ? LIMIT 2`)
+      .prepare(`SELECT snapshot, ${SNAPSHOT_STATUS_SQL} AS status, ${TERMINAL_SNAPSHOT_SQL} AS terminal
+        FROM ${snapshotTable} WHERE workflow_name = ? AND run_id = ? LIMIT 2`)
       .bind(...RUN_TERMINAL_STATUSES, invocation.workflowId, invocation.runId)
-      .all<{ snapshot: string; terminal: number }>();
+      .all<{
+        snapshot: string;
+        status: RunSummary['status'] | null;
+        terminal: number;
+      }>();
     if (snapshots.length > 1)
       throw new RemoteStepRefusal(503, 'remote step snapshot is unreadable');
     const liveSnapshot = snapshots.find(({ terminal }) => terminal !== 1);
@@ -2332,13 +2370,9 @@ export class RemoteStepJournal {
         stored.target_kind === 'workflow' &&
         summary.deadlineAt === undefined &&
         summary.status === 'suspended';
-    } else if (closeNotices && snapshots.length > 0) {
-      runStatus = (
-        await this.#runtime.authoritativeStatus(
-          invocation.workflowId,
-          invocation.runId,
-        )
-      )?.status;
+    } else {
+      // The runtime cannot read a run whose workflow is no longer registered.
+      runStatus = snapshots[0]?.status ?? undefined;
     }
 
     const bindings = [
@@ -2416,12 +2450,7 @@ export class RemoteStepJournal {
       if (!settlingRetainedResult && after.result_json !== null)
         throw new RemoteStepRefusal(409, RESULT_RETAINED);
     }
-    const fence = await this.#fence.readForAdmission();
-    if (
-      !admitsDrainableExecution(fence.reading) ||
-      fence.reading.transitionRevision !== gate.observed.transitionRevision
-    )
-      throw new RemoteStepSettlementFencedError();
+    await this.#assertSettlementFenceUnchanged(gate.observed);
     throw new RemoteStepRefusal(409, 'remote step settlement changed');
   }
 
