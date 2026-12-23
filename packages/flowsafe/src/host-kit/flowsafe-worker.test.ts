@@ -20,6 +20,7 @@ import {
   AUDIT_PROXY_INSTANCE_NAME,
   FlowsafeFleetAuditProxy,
 } from '../audit-export/index.js';
+import { DoStatusError } from '../do-runner/do-status-error.js';
 import {
   DeploymentIdentityError,
   deploymentIdentityHeaders,
@@ -33,7 +34,6 @@ import {
   type RunSummary,
   startIdempotencyFor,
 } from '../do-runner/index.js';
-import { DoStatusError } from '../do-runner/do-status-error.js';
 import {
   decodeRunRequester,
   RUN_REQUESTER_HEADER,

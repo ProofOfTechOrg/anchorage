@@ -705,7 +705,7 @@ export function createAgentThreadTopology<Id>(
       context,
       invocationId,
       lifetimeMs,
-      ...options
+      ...permitOptions
     ) => {
       const { reader } = await workflowDispatchInvocation(
         context,
@@ -715,7 +715,7 @@ export function createAgentThreadTopology<Id>(
       const permit = await reader.issuePermit(
         invocationId,
         lifetimeMs,
-        ...options,
+        ...permitOptions,
       );
       const { invocation } = await workflowDispatchInvocation(
         context,
