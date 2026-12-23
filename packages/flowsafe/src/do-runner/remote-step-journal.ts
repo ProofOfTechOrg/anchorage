@@ -20,7 +20,7 @@ import {
   RUN_TERMINAL_STATUSES,
 } from './d1-storage.js';
 import { credentialsMatch } from './deployment-identity.js';
-import { DoStatusError } from './do-status-error.js';
+import { type DoRefusalReason, DoStatusError } from './do-status-error.js';
 import {
   assertMutationEpoch,
   type RemoteStepAddress,
@@ -51,6 +51,29 @@ import {
   type RemoteStepClosedInvocation,
   type RemoteStepCloseNotice,
 } from './remote-step-close-notice.js';
+import {
+  EVERY_WORKFLOW,
+  MAX_REMOTE_STEP_DISPATCH_EPOCHS,
+  REMOTE_STEP_CONTROL_REFUSALS,
+  REMOTE_STEP_CUSTODY_TRIGGER,
+  REMOTE_STEP_CUSTODY_TRIGGER_SQL,
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_EPOCH_TABLE_SQL,
+  REMOTE_STEP_HELD_TRIGGER,
+  REMOTE_STEP_HELD_TRIGGER_SQL,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE_SQL,
+  REMOTE_STEP_HOLD_TABLE,
+  REMOTE_STEP_HOLD_TABLE_SQL,
+  type RemoteCloseSettlement,
+  type RemoteStepCloseBlocker,
+  type RemoteStepCloseReader,
+  type RemoteStepControlRefusalCode,
+  type RemoteStepDispatchEpoch,
+  type RemoteStepHold,
+  type RemoteStepHoldOutcome,
+  type RemoteStepSettlingOutcome,
+} from './remote-step-control.js';
 import {
   lifecycleFromRequestContext,
   RUN_LIFECYCLE_CONTEXT_KEY,
@@ -169,6 +192,8 @@ const RAW_PERMIT = /^[A-Za-z0-9_-]{43}$/;
 const RESULT_RETAINED = 'remote step result is retained';
 const INVOCATION_SETTLED = 'remote step invocation is settled';
 const RUN_CAN_USE_RESULT = 'remote step run can still use a result';
+const INVOCATION_HELD = 'remote step invocation is held';
+const PERMIT_NOT_CONSUMED = 'remote step permit was not consumed';
 
 const RESULTLESS_OPEN_INVOCATION_SQL =
   "status IN ('pending', 'dispatched') AND result_json IS NULL";
@@ -316,7 +341,7 @@ function closeNoticeInsertSql(
       SELECT invocation_id, write_generation + 1 AS write_generation,
         deployment_id, table_prefix, workflow_id, run_id, target_kind,
         status AS prior_status, permit_generation,
-        permit_consumed_at IS NOT NULL AS permit_consumed,
+        (permit_consumed_at IS NOT NULL OR ${fencedEpochSql(REMOTE_STEP_TABLE)}) AS permit_consumed,
         ${outcome} AS settlement_outcome, ?1 AS settled_at
       FROM ${REMOTE_STEP_TABLE}
       WHERE ${where})
@@ -340,7 +365,176 @@ type CloseNoticeRow = {
   settlement_outcome: RemoteStepClosedInvocation['settlementOutcome'];
   settled_at: number;
   run_status: RunSummary['status'] | null;
+  close_digest: string | null;
 };
+
+type EpochRow = {
+  permit_generation: number;
+  dispatch_epoch: number;
+  permit_digest: string;
+  permit_consumed_at: number;
+  fence_digest: string;
+  fenced_at: number;
+};
+
+type HoldRow = {
+  invocation_id: string;
+  permit_generation: number;
+  hold_digest: string;
+  held_at: number;
+  outcome: RemoteStepHoldOutcome | null;
+  resolution_digest: string | null;
+  resolved_at: number | null;
+  result_recorded: number;
+};
+
+type CloseBlockerRow = {
+  invocation_id: string;
+  workflow_id: string;
+  run_id: string;
+  permit_generation: number;
+  dispatch_epoch: number;
+  deadline_at: number;
+  step_path: string;
+  externally_held: number;
+};
+
+const SETTLING_OUTCOMES: ReadonlySet<string> =
+  new Set<RemoteStepSettlingOutcome>([
+    'expire-no-effect',
+    'expire-settled-effect',
+    'cancel',
+  ]);
+
+// Each fragment takes the name or alias of the invocation table and binds no
+// value, so the placeholder numbers of the statement around it stay the same.
+function fencedEpochSql(row: string): string {
+  return `EXISTS (SELECT 1 FROM ${REMOTE_STEP_EPOCH_TABLE} e
+    WHERE e.invocation_id = ${row}.invocation_id)`;
+}
+
+function dispatchEpochSql(row: string): string {
+  return `(SELECT COUNT(*) + 1 FROM ${REMOTE_STEP_EPOCH_TABLE} e
+    WHERE e.invocation_id = ${row}.invocation_id
+      AND e.permit_generation < ${row}.permit_generation)`;
+}
+
+function heldSql(row: string): string {
+  return `EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+    WHERE h.invocation_id = ${row}.invocation_id AND h.reason = 'external' AND h.outcome IS NULL)`;
+}
+
+function custodySql(row: string): string {
+  return `(${row}.target_kind = 'workflow' AND ${row}.status = 'dispatched'
+    AND ${row}.result_json IS NULL
+    AND (${row}.permit_consumed_at IS NOT NULL OR ${fencedEpochSql(row)}))`;
+}
+
+/** The scope table exists only on a database that has the custody trigger. */
+function heldWorkflowSql(row: string): string {
+  return `EXISTS (SELECT 1 FROM ${REMOTE_STEP_HELD_WORKFLOW_TABLE} w
+    WHERE w.workflow_id IN ('${EVERY_WORKFLOW}', ${row}.workflow_id))`;
+}
+
+function awaitsHostSql(row: string): string {
+  return `(${custodySql(row)} AND ${heldWorkflowSql(row)} AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+    WHERE h.invocation_id = ${row}.invocation_id AND h.permit_generation = ${row}.permit_generation
+      AND h.outcome IN ('expire-no-effect', 'expire-settled-effect', 'cancel')))`;
+}
+
+/** The columns of `HoldRow`, read from the hold table under its own name. */
+const HOLD_COLUMNS_SQL = `*, (SELECT i.result_json IS NOT NULL FROM ${REMOTE_STEP_TABLE} i
+    WHERE i.invocation_id = ${REMOTE_STEP_HOLD_TABLE}.invocation_id) AS result_recorded`;
+
+/** The settlement outcome a recorded close gives `row`, or `otherwise`. */
+function closeOutcomeSql(row: string, otherwise: string): string {
+  return `COALESCE(
+    (SELECT CASE h.outcome WHEN 'cancel' THEN 'terminal-not-success' ELSE 'deadline-expired' END
+      FROM ${REMOTE_STEP_HOLD_TABLE} h
+      WHERE h.invocation_id = ${row}.invocation_id
+        AND h.permit_generation = ${row}.permit_generation
+        AND h.reason = 'close'),
+    ${otherwise})`;
+}
+
+function closeBlockerColumnsSql(row: string): string {
+  return `${row}.invocation_id, ${row}.workflow_id, ${row}.run_id, ${row}.permit_generation,
+    ${row}.deadline_at, ${row}.step_path,
+    ${dispatchEpochSql(row)} AS dispatch_epoch, ${heldSql(row)} AS externally_held`;
+}
+
+function closeBlocker(row: CloseBlockerRow): RemoteStepCloseBlocker {
+  let stepPath: unknown;
+  try {
+    stepPath = JSON.parse(row.step_path);
+  } catch {
+    throw new RemoteStepRefusal(503, 'remote step journal is unreadable');
+  }
+  if (!validStepPath(stepPath))
+    throw new RemoteStepRefusal(503, 'remote step journal is unreadable');
+  return {
+    invocationId: row.invocation_id,
+    permitGeneration: row.permit_generation,
+    dispatchEpoch: row.dispatch_epoch,
+    deadlineAt: row.deadline_at,
+    stepPath,
+    externallyHeld: row.externally_held === 1,
+  };
+}
+
+function dispatchEpoch(row: EpochRow): RemoteStepDispatchEpoch {
+  return {
+    dispatchEpoch: row.dispatch_epoch,
+    permitGeneration: row.permit_generation,
+    fenceDigest: row.fence_digest,
+    fencedAt: row.fenced_at,
+  };
+}
+
+function currentDispatchEpoch(
+  permitGeneration: number,
+  epochs: readonly EpochRow[],
+): number {
+  return (
+    1 +
+    epochs.filter((epoch) => epoch.permit_generation < permitGeneration).length
+  );
+}
+
+function externalHold(row: HoldRow): RemoteStepHold {
+  return {
+    invocationId: row.invocation_id,
+    permitGeneration: row.permit_generation,
+    holdDigest: row.hold_digest,
+    heldAt: row.held_at,
+    ...(row.outcome === null ||
+    row.resolution_digest === null ||
+    row.resolved_at === null
+      ? {}
+      : {
+          resolution: {
+            outcome: row.outcome,
+            digest: row.resolution_digest,
+            resolvedAt: row.resolved_at,
+          },
+        }),
+    ...(row.result_recorded === 1 ? { resultRecorded: true } : {}),
+  };
+}
+
+function assertControlInput(
+  permitGeneration: number,
+  digest: string,
+  ...rest: boolean[]
+): void {
+  if (
+    !positiveTime(permitGeneration) ||
+    typeof digest !== 'string' ||
+    !SHA256_HEX.test(digest) ||
+    rest.includes(false)
+  )
+    throw new RemoteStepRefusal(400, 'remote step control is malformed');
+}
 
 function boundedJsonBytes(value: string): void {
   if (
@@ -379,6 +573,11 @@ const SNAPSHOT_EXECUTION_OPEN_SQL = `json_valid(snapshot)
   AND json_type(snapshot, '$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}".transitionIntent') IS NULL
   AND json_type(snapshot, '$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}".terminal') IS NULL`;
 
+function numberedTerminalSnapshotSql(firstBinding: number): string {
+  let binding = firstBinding;
+  return TERMINAL_SNAPSHOT_SQL.replace(/\?/g, () => `?${binding++}`);
+}
+
 export interface WorkflowRemoteStepAddress {
   targetKind: 'workflow';
   deploymentId: string;
@@ -412,9 +611,23 @@ export interface RemoteStepExpirySweepResult {
   skippedLiveRun: number;
   suspendedRuns: number;
   refused: number;
+  /**
+   * Expired or closed-run invocations that only the host can settle: at most
+   * `limit`, starting at a random invocation. A run with an accepted
+   * cancellation or expiry is left out until it ends, because its close names
+   * its invocations. Empty without `hostHeldClose`.
+   */
+  awaitingHost: (RemoteStepCloseBlocker & {
+    workflowId: string;
+    runId: string;
+  })[];
   /** Present when the sweep has a close callback. Counts callback calls. */
   closeNotices?: { delivered: number; failed: number };
 }
+
+export type RemoteStepAwaitingHostListener = (
+  awaitingHost: RemoteStepExpirySweepResult['awaitingHost'],
+) => void | Promise<void>;
 
 export interface RecordedRemoteStepResult {
   invocationId: string;
@@ -478,12 +691,23 @@ export interface RemoteStepNotificationOperation {
 
 class RemoteStepRefusal extends DoStatusError {
   readonly status: number;
+  declare readonly reason?: DoRefusalReason;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, reason?: DoRefusalReason) {
     super(message);
     this.name = 'RemoteStepRefusal';
     this.status = status;
+    if (reason) this.reason = reason;
   }
+}
+
+function controlRefusal(
+  code: RemoteStepControlRefusalCode,
+  message: string,
+): RemoteStepRefusal {
+  return new RemoteStepRefusal(REMOTE_STEP_CONTROL_REFUSALS[code], message, {
+    code,
+  });
 }
 
 export class RemoteStepSettlementFencedError extends RemoteStepRefusal {
@@ -1003,7 +1227,23 @@ function selectedWorkflowSuspension(summary: RunSummary): {
   };
 }
 
-export class RemoteStepJournal {
+function heldWorkflowIds(
+  option: boolean | { workflowIds: readonly string[] } | undefined,
+): readonly string[] {
+  if (option === undefined || option === false) return [];
+  if (option === true) return [EVERY_WORKFLOW];
+  const ids: unknown = option?.workflowIds;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    !ids.every(isPathSafeId) ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error('host-held close workflow ids are malformed');
+  return [...ids];
+}
+
+export class RemoteStepJournal implements RemoteStepCloseReader {
   readonly #db: ExecutionFenceDatabase;
   readonly #fence: ExecutionFenceStore;
   readonly #runtime: Pick<
@@ -1026,7 +1266,42 @@ export class RemoteStepJournal {
     rawPermit: string;
     resultJson: string;
     evidenceJson: string;
+    /** The dispatch epoch and generation of the presented permit. */
+    dispatchEpoch: number;
+    permitGeneration: number;
   }) => Promise<void>;
+  readonly #maxDispatchEpochs: number;
+  readonly #heldWorkflowIds: readonly string[];
+  #hostHeldClose: boolean;
+  #controlReady = false;
+
+  /**
+   * @internal Whether consumed invocations of any workflow wait for the host.
+   * Once the journal has read its schema, it is also true on a database whose
+   * custody trigger another journal created.
+   */
+  get hostHeldClose(): boolean {
+    return this.#hostHeldClose;
+  }
+
+  /** @internal Whether consumed invocations of this workflow wait for the host. */
+  async holdsClose(workflowId: string): Promise<boolean> {
+    await this.#ensureControl();
+    if (
+      this.#heldWorkflowIds.some(
+        (id) => id === EVERY_WORKFLOW || id === workflowId,
+      )
+    )
+      return true;
+    // Without the journal table there is no scope table to read either.
+    if (!this.#controlReady || !this.#hostHeldClose) return false;
+    const { results } = await this.#db
+      .prepare(`SELECT 1 FROM ${REMOTE_STEP_HELD_WORKFLOW_TABLE}
+        WHERE workflow_id IN ('${EVERY_WORKFLOW}', ?) LIMIT 1`)
+      .bind(workflowId)
+      .all();
+    return results.length > 0;
+  }
 
   get deploymentId(): string {
     return this.#deploymentId;
@@ -1070,7 +1345,18 @@ export class RemoteStepJournal {
       rawPermit: string;
       resultJson: string;
       evidenceJson: string;
+      dispatchEpoch: number;
+      permitGeneration: number;
     }) => Promise<void>;
+    /** Dispatches one workflow invocation may have. Default 1. */
+    maxDispatchEpochs?: 1 | 2 | 3;
+    /**
+     * Leaves a consumed workflow invocation without a result for the host to
+     * settle, for every workflow or for the listed ones. The database keeps the
+     * union of the scopes its journals were built with. Default false. Requires
+     * `verifyWorkflowCompletion`.
+     */
+    hostHeldClose?: boolean | { workflowIds: readonly string[] };
     now?: () => number;
   }) {
     if (!input.fence.usesDatabase(input.db))
@@ -1087,6 +1373,14 @@ export class RemoteStepJournal {
       throw new Error('remote step tool ids are malformed');
     if (typeof input.verifyCompletion !== 'function')
       throw new Error('remote step completion verifier is required');
+    const maxDispatchEpochs = input.maxDispatchEpochs ?? 1;
+    if (
+      !positiveTime(maxDispatchEpochs) ||
+      maxDispatchEpochs > MAX_REMOTE_STEP_DISPATCH_EPOCHS
+    )
+      throw new Error('remote step dispatch epoch limit is malformed');
+    if (input.hostHeldClose && !input.verifyWorkflowCompletion)
+      throw new Error('host-held close requires verifyWorkflowCompletion');
     this.#db = input.db;
     this.#fence = input.fence;
     this.#runtime = input.runtime;
@@ -1095,6 +1389,9 @@ export class RemoteStepJournal {
     this.#allowedToolIds = new Set(input.allowedToolIds);
     this.#verifyCompletion = input.verifyCompletion;
     this.#verifyWorkflowCompletion = input.verifyWorkflowCompletion;
+    this.#maxDispatchEpochs = maxDispatchEpochs;
+    this.#heldWorkflowIds = heldWorkflowIds(input.hostHeldClose);
+    this.#hostHeldClose = this.#heldWorkflowIds.length > 0;
     this.#now = input.now ?? Date.now;
   }
 
@@ -1441,7 +1738,7 @@ export class RemoteStepJournal {
       throw new RemoteStepRefusal(503, 'remote step schema is unreadable');
     };
     const stage = await readSchema();
-    if (stage === 'current-v5') return;
+    if (stage === 'current-v5') return this.#initializeControl();
     if (
       stage === 'prior-v1' ||
       stage === 'prior-v2' ||
@@ -1577,7 +1874,7 @@ export class RemoteStepJournal {
       } catch (error) {
         if ((await readSchema()) !== 'current-v5') throw error;
       }
-      return;
+      return this.#initializeControl();
     }
     if (stage === 'unversioned-v5') {
       try {
@@ -1594,9 +1891,86 @@ export class RemoteStepJournal {
       } catch (error) {
         if ((await readSchema()) !== 'current-v5') throw error;
       }
-      return;
+      return this.#initializeControl();
     }
     throw new RemoteStepRefusal(503, 'remote step schema is unreadable');
+  }
+
+  /**
+   * Hosts may run `initialize` only when they provision, so an upgraded journal
+   * creates its side tables on first use.
+   */
+  async #ensureControl(): Promise<void> {
+    if (!this.#controlReady) await this.#initializeControl();
+  }
+
+  async #initializeControl(): Promise<void> {
+    const objects = [
+      ['TABLE', REMOTE_STEP_EPOCH_TABLE, REMOTE_STEP_EPOCH_TABLE_SQL],
+      ['TABLE', REMOTE_STEP_HOLD_TABLE, REMOTE_STEP_HOLD_TABLE_SQL],
+      [
+        'TABLE',
+        REMOTE_STEP_HELD_WORKFLOW_TABLE,
+        REMOTE_STEP_HELD_WORKFLOW_TABLE_SQL,
+      ],
+      ['TRIGGER', REMOTE_STEP_HELD_TRIGGER, REMOTE_STEP_HELD_TRIGGER_SQL],
+      ['TRIGGER', REMOTE_STEP_CUSTODY_TRIGGER, REMOTE_STEP_CUSTODY_TRIGGER_SQL],
+    ] as const;
+    const readStored = async () => {
+      const { results } = await this.#db
+        .prepare(
+          'SELECT name, sql FROM sqlite_schema WHERE name IN (?, ?, ?, ?, ?, ?)',
+        )
+        .bind(REMOTE_STEP_TABLE, ...objects.map(([, name]) => name))
+        .all<{ name: string; sql: string | null }>();
+      return new Map(results.map(({ name, sql }) => [name, sql]));
+    };
+    let stored = await readStored();
+    // The triggers need the journal table. Without it, the statement that
+    // follows reports the missing table.
+    if (!stored.has(REMOTE_STEP_TABLE)) return;
+    const holdsAny = this.#heldWorkflowIds.length > 0;
+    const missing = objects.filter(
+      ([, name]) =>
+        !stored.has(name) &&
+        (holdsAny ||
+          (name !== REMOTE_STEP_HELD_WORKFLOW_TABLE &&
+            name !== REMOTE_STEP_CUSTODY_TRIGGER)),
+    );
+    const createMissing = async (created: 'TABLE' | 'TRIGGER') => {
+      for (const [type, , sql] of missing)
+        if (type === created)
+          await this.#db
+            .prepare(
+              sql.replace(`CREATE ${type} `, `CREATE ${type} IF NOT EXISTS `),
+            )
+            .run();
+    };
+    await createMissing('TABLE');
+    // The scope precedes the trigger, because a journal that finds the trigger
+    // applies whatever scope is stored.
+    if (holdsAny)
+      await this.#db
+        .prepare(`INSERT OR IGNORE INTO ${REMOTE_STEP_HELD_WORKFLOW_TABLE} (workflow_id)
+          SELECT value FROM json_each(?)`)
+        .bind(JSON.stringify(this.#heldWorkflowIds))
+        .run();
+    await createMissing('TRIGGER');
+    if (missing.length > 0) stored = await readStored();
+    const heldClose = stored.has(REMOTE_STEP_CUSTODY_TRIGGER);
+    for (const [, name, sql] of objects) {
+      if (
+        !holdsAny &&
+        !heldClose &&
+        (name === REMOTE_STEP_HELD_WORKFLOW_TABLE ||
+          name === REMOTE_STEP_CUSTODY_TRIGGER)
+      )
+        continue;
+      if (stored.get(name) !== sql)
+        throw new RemoteStepRefusal(503, 'remote step schema is unreadable');
+    }
+    this.#hostHeldClose = heldClose;
+    this.#controlReady = true;
   }
 
   async #snapshot(
@@ -1802,6 +2176,7 @@ export class RemoteStepJournal {
     const requestDigest = await sha256Hex(suspension.requestJson);
     const stepPath = JSON.stringify(suspension.stepPath);
     const invocationId = crypto.randomUUID();
+    await this.#ensureControl();
     await this.#db
       .prepare(`INSERT INTO ${REMOTE_STEP_TABLE} (
         invocation_id, principal_json, start_token, deployment_id, table_prefix,
@@ -1832,36 +2207,47 @@ export class RemoteStepJournal {
         snapshot,
       )
       .run();
-    const row = rowResult(
-      await this.#db
-        .prepare(`UPDATE ${REMOTE_STEP_TABLE}
-          SET deadline_at = MIN(deadline_at, ?), write_revision = write_revision + 1, write_generation = write_generation + 1
-          WHERE target_kind = 'workflow' AND deployment_id = ?
+    const identitySql = `target_kind = 'workflow' AND deployment_id = ?
             AND table_prefix = ? AND workflow_id = ? AND run_id = ?
             AND step_path = ? AND suspended_at = ? AND resume_count = ?
             AND request_json = ? AND request_digest = ?
-            AND principal_json = ? AND start_token = ?
+            AND principal_json = ? AND start_token = ?`;
+    const identity = [
+      address.deploymentId,
+      address.tablePrefix,
+      address.workflowId,
+      address.runId,
+      stepPath,
+      suspension.suspendedAt,
+      suspension.resumeCount ?? -1,
+      suspension.requestJson,
+      requestDigest,
+      JSON.stringify(principal),
+      execution.execution.startToken,
+    ];
+    let row = rowResult(
+      await this.#db
+        .prepare(`UPDATE ${REMOTE_STEP_TABLE}
+          SET deadline_at = MIN(deadline_at, ?), write_revision = write_revision + 1, write_generation = write_generation + 1
+          WHERE ${identitySql} AND NOT ${heldSql(REMOTE_STEP_TABLE)}
             AND EXISTS (SELECT 1 FROM "${address.tablePrefix}mastra_workflow_snapshot"
               WHERE workflow_name = ? AND run_id = ? AND snapshot = ?
                 AND ${SNAPSHOT_EXECUTION_OPEN_SQL})
           RETURNING *`)
         .bind(
           deadlineAt,
-          address.deploymentId,
-          address.tablePrefix,
-          address.workflowId,
-          address.runId,
-          stepPath,
-          suspension.suspendedAt,
-          suspension.resumeCount ?? -1,
-          suspension.requestJson,
-          requestDigest,
-          JSON.stringify(principal),
-          execution.execution.startToken,
+          ...identity,
           address.workflowId,
           address.runId,
           snapshot,
         )
+        .all(),
+    );
+    row ??= rowResult(
+      await this.#db
+        .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE}
+          WHERE ${identitySql} AND ${heldSql(REMOTE_STEP_TABLE)}`)
+        .bind(...identity)
         .all(),
     );
     if (!row)
@@ -2055,9 +2441,16 @@ export class RemoteStepJournal {
     if (typeof db.batch !== 'function')
       throw new RemoteStepRefusal(
         503,
-        'remote step close notices require database.batch()',
+        'remote step storage requires database.batch()',
       );
     return db.batch(statements);
+  }
+
+  /** The part of a settlement's predicate that leaves host-controlled rows alone. */
+  #settleableSql(row: string): string {
+    return `NOT ${heldSql(row)}${
+      this.#hostHeldClose ? ` AND NOT ${awaitsHostSql(row)}` : ''
+    }`;
   }
 
   async #ensureCloseNoticeTable(): Promise<void> {
@@ -2076,6 +2469,7 @@ export class RemoteStepJournal {
     runId: string,
     { closeNotices = false }: { closeNotices?: boolean } = {},
   ): Promise<{ settled: number }> {
+    await this.#ensureControl();
     const now = this.#now();
     const bindings = [
       now,
@@ -2109,8 +2503,14 @@ export class RemoteStepJournal {
       }
       runStatus = status;
     }
-    const outcome = `CASE WHEN result_json IS NULL AND deadline_at <= ?1
-              THEN 'deadline-expired' ELSE 'terminal-not-success' END`;
+    // A host can settle a close after the deadline of an invocation that was
+    // cancelled in time, so its recorded outcome stands over the clock.
+    const outcome = `CASE WHEN result_json IS NOT NULL THEN 'terminal-not-success'
+              ELSE ${closeOutcomeSql(
+                REMOTE_STEP_TABLE,
+                `CASE WHEN deadline_at <= ?1
+                  THEN 'deadline-expired' ELSE 'terminal-not-success' END`,
+              )} END`;
     const values = [...bindings, ...gate.values];
     const inserts: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
     const updates: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
@@ -2122,6 +2522,7 @@ export class RemoteStepJournal {
       const where = `deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
           AND target_kind = '${targetKind}'
           AND (${invocationPredicate}) AND operation_state IS NULL
+          AND ${this.#settleableSql(REMOTE_STEP_TABLE)}
           AND EXISTS (
             SELECT 1 FROM "${this.#tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND (${TERMINAL_SNAPSHOT_SQL}))
@@ -2220,10 +2621,14 @@ export class RemoteStepJournal {
     const fence = await this.#fence.readForAdmission();
     if (!admitsDrainableExecution(fence.reading))
       throw new RemoteStepSettlementFencedError();
+    await this.#ensureControl();
     const { results } = await this.#db
       .prepare(`SELECT invocation_id, write_generation, target_kind, prior_status,
-          permit_generation, permit_consumed, settlement_outcome, settled_at, run_status
-        FROM ${REMOTE_STEP_CLOSE_NOTICE_TABLE}
+          permit_generation, permit_consumed, settlement_outcome, settled_at, run_status,
+          (SELECT h.resolution_digest FROM ${REMOTE_STEP_HOLD_TABLE} h
+            WHERE h.invocation_id = n.invocation_id AND h.permit_generation = n.permit_generation
+              AND h.reason = 'close') AS close_digest
+        FROM ${REMOTE_STEP_CLOSE_NOTICE_TABLE} AS n
         WHERE deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
           AND settled_at > ?
         ORDER BY settled_at DESC, invocation_id, write_generation LIMIT ?`)
@@ -2246,23 +2651,26 @@ export class RemoteStepJournal {
     // An open run can settle one invocation and close later, so one run can
     // hold settlements made under different statuses.
     const end = results.findIndex((row) => row.run_status !== first.run_status);
+    const page = results.slice(0, end === -1 ? undefined : end);
+    const closeSettlementDigest = page.find(
+      (row) => row.close_digest !== null,
+    )?.close_digest;
     return {
       phase: 'closed',
       workflowId,
       runId,
       ...(first.run_status === null ? {} : { runStatus: first.run_status }),
-      invocations: results
-        .slice(0, end === -1 ? undefined : end)
-        .map((row) => ({
-          invocationId: row.invocation_id,
-          writeGeneration: row.write_generation,
-          targetKind: row.target_kind,
-          priorStatus: row.prior_status,
-          permitGeneration: row.permit_generation,
-          permitConsumed: row.permit_consumed === 1,
-          settlementOutcome: row.settlement_outcome,
-          settledAt: row.settled_at,
-        })),
+      invocations: page.map((row) => ({
+        invocationId: row.invocation_id,
+        writeGeneration: row.write_generation,
+        targetKind: row.target_kind,
+        priorStatus: row.prior_status,
+        permitGeneration: row.permit_generation,
+        permitConsumed: row.permit_consumed === 1,
+        settlementOutcome: row.settlement_outcome,
+        settledAt: row.settled_at,
+      })),
+      ...(closeSettlementDigest ? { closeSettlementDigest } : {}),
     };
   }
 
@@ -2308,6 +2716,7 @@ export class RemoteStepJournal {
     settlingRetainedResult: boolean,
     closeNotices: boolean,
   ): Promise<RemoteStepExpirySettlement & { suspendedRun?: boolean }> {
+    await this.#ensureControl();
     const stored = await this.#getRow(invocationId);
     if (
       !stored ||
@@ -2330,6 +2739,16 @@ export class RemoteStepJournal {
     const now = this.#now();
     if (!settlingRetainedResult && stored.deadline_at > now)
       throw new RemoteStepRefusal(409, 'remote step deadline has not elapsed');
+    if (stored.target_kind === 'workflow') {
+      const control = await this.#hostControl(invocationId);
+      if (control.held)
+        throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
+      if (control.awaitsHost)
+        throw controlRefusal(
+          'REMOTE_STEP_HELD',
+          'remote step invocation awaits host settlement',
+        );
+    }
 
     const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
     const { results: snapshots } = await this.#db
@@ -2402,10 +2821,13 @@ export class RemoteStepJournal {
     const invocationPredicate = settlingRetainedResult
       ? RETAINED_WORKFLOW_INVOCATION_SQL
       : `${RESULTLESS_OPEN_INVOCATION_SQL} AND deadline_at <= ?1`;
+    // The sweep can reach an invocation between its recorded close settlement
+    // and the commit of the run.
     const outcome = settlingRetainedResult
-      ? 'terminal-not-success'
-      : 'deadline-expired';
+      ? `'terminal-not-success'`
+      : closeOutcomeSql(REMOTE_STEP_TABLE, `'deadline-expired'`);
     const where = `invocation_id = ? AND ${invocationPredicate} AND operation_state IS NULL
+          AND ${this.#settleableSql(REMOTE_STEP_TABLE)}
           AND deployment_id = ? AND table_prefix = ?
           AND start_token = ? AND principal_json = ? AND permit_generation = ? AND permit_epoch IS ?
           AND write_revision = ? AND write_generation = ?
@@ -2413,7 +2835,7 @@ export class RemoteStepJournal {
     const values = [...bindings, ...gate.values];
     const update = this.#db
       .prepare(`UPDATE ${REMOTE_STEP_TABLE}
-        SET status = 'failed', settlement_outcome = '${outcome}', settled_at = ?1,
+        SET status = 'failed', settlement_outcome = ${outcome}, settled_at = ?1,
             write_revision = write_revision + 1, write_generation = write_generation + 1
         WHERE ${where}
         RETURNING *`)
@@ -2424,11 +2846,7 @@ export class RemoteStepJournal {
       const committed = await this.#transaction([
         this.#db
           .prepare(
-            closeNoticeInsertSql(
-              where,
-              `'${outcome}'`,
-              `?${values.length + 1}`,
-            ),
+            closeNoticeInsertSql(where, outcome, `?${values.length + 1}`),
           )
           .bind(...values, runStatus ?? null),
         update,
@@ -2454,15 +2872,23 @@ export class RemoteStepJournal {
     throw new RemoteStepRefusal(409, 'remote step settlement changed');
   }
 
+  /**
+   * Throws the first settlement failure after it has tried the other rows.
+   * `onAwaitingHost` receives a list that is not empty before that throw, so an
+   * invocation that never settles cannot hide the ones the host must settle.
+   */
   async settleExpiredInvocations({
     limit,
     closeNotices = false,
+    onAwaitingHost,
   }: {
     limit: number;
     closeNotices?: boolean;
+    onAwaitingHost?: RemoteStepAwaitingHostListener;
   }): Promise<RemoteStepExpirySweepResult> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
       throw new RemoteStepRefusal(400, 'remote step expiry limit is malformed');
+    await this.#ensureControl();
     const now = this.#now();
     const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
     const result: RemoteStepExpirySweepResult = {
@@ -2471,6 +2897,7 @@ export class RemoteStepJournal {
       skippedLiveRun: 0,
       suspendedRuns: 0,
       refused: 0,
+      awaitingHost: [],
     };
     let after: { deadline_at: number; invocation_id: string } | undefined;
     let firstFailure: { error: unknown } | undefined;
@@ -2488,6 +2915,7 @@ export class RemoteStepJournal {
       const { results: candidates } = await this.#db
         .prepare(`SELECT deadline_at, invocation_id, status FROM ${REMOTE_STEP_TABLE} AS i
           WHERE deployment_id = ? AND table_prefix = ? AND operation_state IS NULL
+            AND ${this.#settleableSql('i')}
             AND (
               (${RESULTLESS_OPEN_INVOCATION_SQL} AND deadline_at <= ?
                 AND (target_kind IS NOT 'agent' OR NOT EXISTS (
@@ -2552,16 +2980,587 @@ export class RemoteStepJournal {
       if (candidates.length < limit) break;
       after = candidates.at(-1);
     }
+    if (this.#hostHeldClose) {
+      try {
+        result.awaitingHost = await this.#readAwaitingHost(limit, now);
+        if (result.awaitingHost.length > 0)
+          await onAwaitingHost?.(result.awaitingHost);
+      } catch (error) {
+        firstFailure ??= { error };
+      }
+    }
     if (firstFailure) throw firstFailure.error;
     return result;
   }
 
+  async #readAwaitingHost(
+    limit: number,
+    now: number,
+  ): Promise<RemoteStepExpirySweepResult['awaitingHost']> {
+    const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
+    // Invocation ids are random, so a random start reports every row in time
+    // without a stored cursor.
+    const start = crypto.randomUUID();
+    // A hold resolved for an expiry would limit the outcomes of a close that
+    // was accepted before the invocation expired, so any stored intent leaves
+    // the invocation to that close, also before its `closeHold` is stored.
+    const page = async (range: '>=' | '<', size: number) => {
+      const { results } = await this.#db
+        .prepare(`SELECT ${closeBlockerColumnsSql('i')} FROM ${REMOTE_STEP_TABLE} AS i
+          WHERE i.deployment_id = ? AND i.table_prefix = ?
+            AND ${awaitsHostSql('i')} AND NOT ${heldSql('i')}
+            AND (i.deadline_at <= ? OR NOT EXISTS (
+              SELECT 1 FROM ${snapshotTable}
+              WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                AND NOT (${TERMINAL_SNAPSHOT_SQL})))
+            AND NOT EXISTS (
+              SELECT 1 FROM ${snapshotTable}
+              WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                AND CASE WHEN json_valid(snapshot)
+                  THEN json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.transitionIntent') IS NOT NULL
+                  ELSE 0 END)
+            AND i.invocation_id ${range} ?
+          ORDER BY i.invocation_id LIMIT ?`)
+        .bind(
+          this.#deploymentId,
+          this.#tablePrefix,
+          now,
+          ...RUN_TERMINAL_STATUSES,
+          start,
+          size,
+        )
+        .all<CloseBlockerRow>()
+        .catch((error: unknown): { results: CloseBlockerRow[] } => {
+          if (missingTableReadsEmpty(error, REMOTE_STEP_TABLE))
+            return { results: [] };
+          throw error;
+        });
+      return results;
+    };
+    const rows = await page('>=', limit);
+    if (rows.length < limit)
+      rows.push(...(await page('<', limit - rows.length)));
+    return rows.map((row) => ({
+      ...closeBlocker(row),
+      workflowId: row.workflow_id,
+      runId: row.run_id,
+    }));
+  }
+
+  async #hostControl(
+    invocationId: string,
+  ): Promise<{ held: boolean; awaitsHost: boolean }> {
+    const { results } = await this.#db
+      .prepare(`SELECT ${heldSql('i')} AS held,
+          ${this.#hostHeldClose ? awaitsHostSql('i') : '0'} AS awaits_host
+        FROM ${REMOTE_STEP_TABLE} AS i WHERE i.invocation_id = ?`)
+      .bind(invocationId)
+      .all<{ held: number; awaits_host: number }>();
+    return {
+      held: results[0]?.held === 1,
+      awaitsHost: results[0]?.awaits_host === 1,
+    };
+  }
+
+  async #epochRows(invocationId: string): Promise<EpochRow[]> {
+    const { results } = await this.#db
+      .prepare(`SELECT permit_generation, dispatch_epoch, permit_digest,
+          permit_consumed_at, fence_digest, fenced_at
+        FROM ${REMOTE_STEP_EPOCH_TABLE} WHERE invocation_id = ?
+        ORDER BY permit_generation`)
+      .bind(invocationId)
+      .all<EpochRow>();
+    return results;
+  }
+
+  /** This deployment's stored workflow invocation. */
+  async #controlledRow(invocationId: string): Promise<JournalRow> {
+    await this.#ensureControl();
+    const row = await this.#getRow(invocationId);
+    if (
+      row?.target_kind !== 'workflow' ||
+      row.deployment_id !== this.#deploymentId ||
+      row.table_prefix !== this.#tablePrefix
+    )
+      throw new RemoteStepRefusal(404, 'invocation not found');
+    decodeWorkflow(row);
+    return row;
+  }
+
+  /** Records that the host stopped a consumed dispatch, which admits the next. */
+  async fenceDispatchEpoch({
+    invocationId,
+    dispatchEpoch: epoch,
+    permitGeneration,
+    fenceDigest,
+  }: {
+    invocationId: string;
+    dispatchEpoch: number;
+    permitGeneration: number;
+    fenceDigest: string;
+  }): Promise<{ kind: 'fenced' | 'replay' } & RemoteStepDispatchEpoch> {
+    assertControlInput(permitGeneration, fenceDigest, positiveTime(epoch));
+    await this.#controlledRow(invocationId);
+    const bindings = [
+      invocationId,
+      permitGeneration,
+      epoch,
+      fenceDigest,
+      this.#now(),
+    ];
+    const gate = await this.#settlementAdmission(bindings.length);
+    const { results } = await this.#db
+      .prepare(`INSERT INTO ${REMOTE_STEP_EPOCH_TABLE} (
+          invocation_id, permit_generation, dispatch_epoch, permit_digest,
+          permit_consumed_at, fence_digest, fenced_at)
+        SELECT i.invocation_id, i.permit_generation, ?3, i.permit_digest,
+          i.permit_consumed_at, ?4, ?5
+        FROM ${REMOTE_STEP_TABLE} AS i
+        WHERE i.invocation_id = ?1 AND i.target_kind = 'workflow'
+          AND i.permit_generation = ?2 AND i.status = 'dispatched'
+          AND i.permit_consumed_at IS NOT NULL AND i.permit_digest IS NOT NULL
+          AND i.result_json IS NULL AND ${dispatchEpochSql('i')} = ?3
+          AND ${gate.predicate}
+        ON CONFLICT DO NOTHING RETURNING *`)
+      .bind(...bindings, ...gate.values)
+      .all<EpochRow>();
+    if (results[0]) return { kind: 'fenced', ...dispatchEpoch(results[0]) };
+
+    const row = await this.#controlledRow(invocationId);
+    const epochs = await this.#epochRows(invocationId);
+    const fenced = epochs.find((entry) => entry.dispatch_epoch === epoch);
+    if (fenced?.permit_generation === permitGeneration) {
+      if (fenced.fence_digest !== fenceDigest)
+        throw controlRefusal(
+          'REMOTE_STEP_FENCE_CONFLICT',
+          'remote step dispatch epoch has another fence',
+        );
+      return { kind: 'replay', ...dispatchEpoch(fenced) };
+    }
+    await this.#assertSettlementFenceUnchanged(gate.observed);
+    if (
+      row.permit_generation !== permitGeneration ||
+      currentDispatchEpoch(row.permit_generation, epochs) !== epoch
+    )
+      throw controlRefusal(
+        'REMOTE_STEP_EPOCH_CHANGED',
+        'remote step dispatch epoch changed',
+      );
+    if (row.result_json !== null)
+      throw new RemoteStepRefusal(409, RESULT_RETAINED);
+    if (row.status === 'failed')
+      throw new RemoteStepRefusal(409, INVOCATION_SETTLED);
+    throw new RemoteStepRefusal(409, PERMIT_NOT_CONSUMED);
+  }
+
+  async readDispatchEpochs(invocationId: string): Promise<{
+    current: number;
+    permitGeneration: number;
+    fenced: RemoteStepDispatchEpoch[];
+  }> {
+    const row = await this.#controlledRow(invocationId);
+    const epochs = await this.#epochRows(invocationId);
+    return {
+      current: currentDispatchEpoch(row.permit_generation, epochs),
+      permitGeneration: row.permit_generation,
+      fenced: epochs.map(dispatchEpoch),
+    };
+  }
+
+  /** Stops dispatch, resume, expiry and close settlement until `resolveHold`. */
+  async holdInvocation({
+    invocationId,
+    permitGeneration,
+    holdDigest,
+  }: {
+    invocationId: string;
+    permitGeneration: number;
+    holdDigest: string;
+  }): Promise<{ kind: 'held' | 'replay'; hold: RemoteStepHold }> {
+    assertControlInput(permitGeneration, holdDigest);
+    await this.#controlledRow(invocationId);
+    const bindings = [invocationId, permitGeneration, holdDigest, this.#now()];
+    const gate = await this.#settlementAdmission(bindings.length);
+    const closeRow = `SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+            WHERE h.invocation_id = ?1 AND h.permit_generation = ?2 AND h.reason = 'close'`;
+    const { results } = await this.#db
+      .prepare(`INSERT INTO ${REMOTE_STEP_HOLD_TABLE} (
+          invocation_id, permit_generation, reason, hold_digest, held_at)
+        SELECT i.invocation_id, i.permit_generation, 'external', ?3, ?4
+        FROM ${REMOTE_STEP_TABLE} AS i
+        WHERE i.invocation_id = ?1 AND i.target_kind = 'workflow'
+          AND i.permit_generation = ?2
+          AND i.status IN ('dispatched', 'result-retained')
+          AND NOT EXISTS (${closeRow})
+          AND ${gate.predicate}
+        ON CONFLICT DO NOTHING RETURNING ${HOLD_COLUMNS_SQL}`)
+      .bind(...bindings, ...gate.values)
+      .all<HoldRow>();
+    if (results[0]) return { kind: 'held', hold: externalHold(results[0]) };
+
+    const hold = await this.readHold(invocationId, permitGeneration);
+    if (hold) {
+      if (hold.holdDigest !== holdDigest)
+        throw controlRefusal(
+          'REMOTE_STEP_HOLD_CONFLICT',
+          'remote step invocation has another hold',
+        );
+      return { kind: 'replay', hold };
+    }
+    await this.#assertSettlementFenceUnchanged(gate.observed);
+    const row = await this.#controlledRow(invocationId);
+    if (row.permit_generation !== permitGeneration)
+      throw controlRefusal(
+        'REMOTE_STEP_EPOCH_CHANGED',
+        'remote step permit generation changed',
+      );
+    if (await this.readCloseSettlement(invocationId, permitGeneration))
+      throw controlRefusal(
+        'REMOTE_STEP_HOLD_CONFLICT',
+        'remote step invocation has a close settlement',
+      );
+    throw new RemoteStepRefusal(
+      409,
+      row.status === 'resuming'
+        ? 'remote step resume is claimed'
+        : INVOCATION_SETTLED,
+    );
+  }
+
+  /** The external hold on one generation, open or resolved. */
+  async readHold(
+    invocationId: string,
+    permitGeneration: number,
+  ): Promise<RemoteStepHold | undefined> {
+    if (!isPathSafeId(invocationId) || !positiveTime(permitGeneration))
+      throw new RemoteStepRefusal(400, 'remote step control is malformed');
+    await this.#ensureControl();
+    const { results } = await this.#db
+      .prepare(`SELECT ${HOLD_COLUMNS_SQL} FROM ${REMOTE_STEP_HOLD_TABLE}
+        WHERE invocation_id = ? AND permit_generation = ? AND reason = 'external'`)
+      .bind(invocationId, permitGeneration)
+      .all<HoldRow>();
+    return results[0] && externalHold(results[0]);
+  }
+
+  /**
+   * `finalize` releases the invocation to wait for its result; any other
+   * outcome settles it. A finalized hold accepts one settling outcome once no
+   * result can arrive. A settling outcome is refused while the run can still
+   * use a recorded result; `finalize` then releases that result.
+   */
+  async resolveHold({
+    invocationId,
+    permitGeneration,
+    outcome,
+    digest,
+  }: {
+    invocationId: string;
+    permitGeneration: number;
+    outcome: RemoteStepHoldOutcome;
+    digest: string;
+  }): Promise<{ kind: 'resolved' | 'replay'; hold: RemoteStepHold }> {
+    const settles = outcome !== 'finalize';
+    assertControlInput(
+      permitGeneration,
+      digest,
+      !settles || SETTLING_OUTCOMES.has(outcome),
+    );
+    await this.#controlledRow(invocationId);
+    const now = this.#now();
+    const bindings = [
+      invocationId,
+      permitGeneration,
+      outcome,
+      digest,
+      now,
+      ...RUN_TERMINAL_STATUSES,
+    ];
+    const gate = await this.#settlementAdmission(bindings.length);
+    const runSnapshot = `FROM "${this.#tablePrefix}mastra_workflow_snapshot"
+      WHERE workflow_name = i.workflow_id AND run_id = i.run_id`;
+    const finalizable = `(i.deadline_at > ?5 AND EXISTS (SELECT 1 ${runSnapshot}
+      AND CASE WHEN json_valid(snapshot)
+        THEN ${SNAPSHOT_EXECUTION_OPEN_SQL} AND NOT (${numberedTerminalSnapshotSql(6)})
+        ELSE 0 END))`;
+    const closedInTime = (intent: string, time: string) =>
+      `(json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.${intent}.status') = 'cancelled'
+        AND i.deadline_at > json_extract(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.${intent}.${time}')) IS TRUE`;
+    const cancellable = `COALESCE((SELECT CASE
+        WHEN NOT json_valid(snapshot) THEN 0
+        WHEN json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.transitionIntent') IS NOT NULL
+          THEN ${closedInTime('transitionIntent', 'requestedAt')}
+        WHEN json_type(snapshot, '${SNAPSHOT_LIFECYCLE_PATH}.terminal') IS NOT NULL
+          THEN ${closedInTime('terminal', 'transitionedAt')}
+        ELSE i.deadline_at > ?5 END ${runSnapshot}), i.deadline_at > ?5)`;
+    const legal =
+      outcome === 'finalize'
+        ? finalizable
+        : outcome === 'cancel'
+          ? cancellable
+          : '1';
+    const usableResult = `(i.result_json IS NOT NULL AND ${finalizable})`;
+    const contradictsClose = `EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+      WHERE h.invocation_id = ?1 AND h.permit_generation = ?2
+        AND h.reason = 'close' AND h.outcome <> ?3)`;
+    const resolvable = settles
+      ? `((${REMOTE_STEP_HOLD_TABLE}.outcome IS NULL AND NOT ${usableResult}) OR (
+            ${REMOTE_STEP_HOLD_TABLE}.outcome = 'finalize'
+            AND ${custodySql('i')} AND NOT ${finalizable} AND NOT ${contradictsClose}))`
+      : `${REMOTE_STEP_HOLD_TABLE}.outcome IS NULL`;
+    const statements = [
+      this.#db
+        .prepare(`UPDATE ${REMOTE_STEP_HOLD_TABLE}
+          SET outcome = ?3, resolution_digest = ?4, resolved_at = ?5
+          WHERE invocation_id = ?1 AND permit_generation = ?2 AND reason = 'external'
+            AND EXISTS (SELECT 1 FROM ${REMOTE_STEP_TABLE} AS i
+              WHERE i.invocation_id = ?1 AND i.permit_generation = ?2
+                AND i.status IN ('dispatched', 'result-retained')
+                AND ${resolvable} AND ${legal})
+            AND ${gate.predicate}
+          RETURNING ${HOLD_COLUMNS_SQL}`)
+        .bind(...bindings, ...gate.values),
+    ];
+    // The hold trigger aborts this write unless the hold is already resolved.
+    if (settles)
+      statements.push(
+        this.#db
+          .prepare(`UPDATE ${REMOTE_STEP_TABLE}
+            SET status = 'failed', settlement_outcome = ?5, settled_at = ?6,
+                write_revision = write_revision + 1, write_generation = write_generation + 1
+            WHERE invocation_id = ?1 AND permit_generation = ?2
+              AND status IN ('dispatched', 'result-retained')
+              AND EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} h
+                WHERE h.invocation_id = ?1 AND h.permit_generation = ?2
+                  AND h.reason = 'external' AND h.outcome = ?3 AND h.resolution_digest = ?4)`)
+          .bind(
+            invocationId,
+            permitGeneration,
+            outcome,
+            digest,
+            outcome === 'cancel' ? 'terminal-not-success' : 'deadline-expired',
+            now,
+          ),
+      );
+    const [resolved] = await this.#transaction(statements);
+    const committed = resolved?.results[0] as HoldRow | undefined;
+    if (committed) return { kind: 'resolved', hold: externalHold(committed) };
+
+    const hold = await this.readHold(invocationId, permitGeneration);
+    if (!hold)
+      throw controlRefusal(
+        'REMOTE_STEP_HOLD_NOT_FOUND',
+        'remote step hold not found',
+      );
+    if (
+      hold.resolution?.outcome === outcome &&
+      hold.resolution.digest === digest
+    )
+      return { kind: 'replay', hold };
+    await this.#assertSettlementFenceUnchanged(gate.observed);
+    const { results: states } = await this.#db
+      .prepare(`SELECT ${custodySql('i')} AS custody, ${finalizable} AS finalizable,
+          ${cancellable} AS cancellable, ${usableResult} AS usable_result,
+          ${contradictsClose} AS contradicts_close
+        FROM ${REMOTE_STEP_TABLE} AS i
+        WHERE i.invocation_id = ?1 AND i.permit_generation = ?2`)
+      .bind(...bindings)
+      .all<{
+        custody: number;
+        finalizable: number;
+        cancellable: number;
+        usable_result: number;
+        contradicts_close: number;
+      }>();
+    const state = states[0];
+    if (
+      hold.resolution &&
+      (!settles ||
+        hold.resolution.outcome !== 'finalize' ||
+        state?.custody !== 1 ||
+        state.finalizable === 1 ||
+        state.contradicts_close === 1)
+    )
+      throw controlRefusal(
+        'REMOTE_STEP_HOLD_CONFLICT',
+        'remote step hold has another resolution',
+      );
+    if (settles && state?.usable_result === 1)
+      throw controlRefusal(
+        'REMOTE_STEP_RESULT_RETAINED',
+        'remote step invocation has a result its run can still use',
+      );
+    if (outcome === 'finalize' && state?.finalizable !== 1)
+      throw controlRefusal(
+        'REMOTE_STEP_FINALIZE_UNAVAILABLE',
+        'remote step invocation can no longer finalize',
+      );
+    if (outcome === 'cancel' && state?.cancellable !== 1)
+      throw controlRefusal(
+        'REMOTE_STEP_CANCEL_EXPIRED',
+        'remote step invocation expired before its cancellation',
+      );
+    throw new RemoteStepRefusal(409, 'remote step settlement changed');
+  }
+
+  /**
+   * @internal The run's invocations in custody or held, ordered by id. On a
+   * database with host-held close, custody counts only for its workflows.
+   */
+  async readCloseBlockers(
+    workflowId: string,
+    runId: string,
+  ): Promise<RemoteStepCloseBlocker[]> {
+    await this.#ensureControl();
+    const custody = this.#hostHeldClose
+      ? `(${custodySql('i')} AND ${heldWorkflowSql('i')})`
+      : custodySql('i');
+    const { results } = await this.#db
+      .prepare(`SELECT ${closeBlockerColumnsSql('i')} FROM ${REMOTE_STEP_TABLE} AS i
+        WHERE i.deployment_id = ? AND i.table_prefix = ?
+          AND i.workflow_id = ? AND i.run_id = ?
+          AND (${custody} OR ${heldSql('i')})
+        ORDER BY i.invocation_id`)
+      .bind(this.#deploymentId, this.#tablePrefix, workflowId, runId)
+      .all<CloseBlockerRow>()
+      .catch((error: unknown): { results: CloseBlockerRow[] } => {
+        if (missingTableReadsEmpty(error, REMOTE_STEP_TABLE))
+          return { results: [] };
+        throw error;
+      });
+    return results.map(closeBlocker);
+  }
+
+  /** @internal Stores every row of a close settlement, or none. */
+  async recordCloseSettlement({
+    digest,
+    invocations,
+  }: RemoteCloseSettlement): Promise<void> {
+    if (
+      typeof digest !== 'string' ||
+      !SHA256_HEX.test(digest) ||
+      invocations.length === 0 ||
+      invocations.some(
+        ({ invocationId, permitGeneration, outcome }) =>
+          !isPathSafeId(invocationId) ||
+          !positiveTime(permitGeneration) ||
+          !SETTLING_OUTCOMES.has(outcome),
+      ) ||
+      new Set(invocations.map(({ invocationId }) => invocationId)).size !==
+        invocations.length
+    )
+      throw new RemoteStepRefusal(400, 'remote step control is malformed');
+    await this.#ensureControl();
+    const listed = JSON.stringify(
+      invocations.map(({ invocationId, permitGeneration, outcome }) => [
+        invocationId,
+        permitGeneration,
+        outcome,
+      ]),
+    );
+    const bindings = [
+      listed,
+      digest,
+      this.#now(),
+      this.#deploymentId,
+      this.#tablePrefix,
+    ];
+    const gate = await this.#settlementAdmission(bindings.length);
+    const heldListed = `EXISTS (SELECT 1 FROM json_each(?1) AS l
+          JOIN ${REMOTE_STEP_HOLD_TABLE} AS h ON h.invocation_id = json_extract(l.value, '$[0]')
+          WHERE h.reason = 'external' AND h.outcome IS NULL)`;
+    await this.#db
+      .prepare(`INSERT INTO ${REMOTE_STEP_HOLD_TABLE} (
+          invocation_id, permit_generation, reason, hold_digest, held_at,
+          outcome, resolution_digest, resolved_at)
+        SELECT json_extract(s.value, '$[0]'), json_extract(s.value, '$[1]'), 'close', ?2, ?3,
+          json_extract(s.value, '$[2]'), ?2, ?3
+        FROM json_each(?1) AS s
+        WHERE NOT ${heldListed}
+          AND NOT EXISTS (SELECT 1 FROM json_each(?1) AS l
+            JOIN ${REMOTE_STEP_HOLD_TABLE} AS h ON h.invocation_id = json_extract(l.value, '$[0]')
+              AND h.permit_generation = json_extract(l.value, '$[1]')
+            WHERE h.reason = 'close')
+          AND (SELECT COUNT(*) FROM json_each(?1) AS l
+            JOIN ${REMOTE_STEP_TABLE} AS i ON i.invocation_id = json_extract(l.value, '$[0]')
+              AND i.permit_generation = json_extract(l.value, '$[1]')
+            WHERE i.target_kind = 'workflow' AND i.deployment_id = ?4 AND i.table_prefix = ?5
+              AND NOT EXISTS (SELECT 1 FROM ${REMOTE_STEP_HOLD_TABLE} AS h
+                WHERE h.invocation_id = i.invocation_id AND h.permit_generation = i.permit_generation
+                  AND h.reason = 'external'
+                  AND h.outcome NOT IN ('finalize', json_extract(l.value, '$[2]')))
+          ) = json_array_length(?1)
+          AND ${gate.predicate}
+        ON CONFLICT DO NOTHING`)
+      .bind(...bindings, ...gate.values)
+      .run();
+
+    const stored = await Promise.all(
+      invocations.map(({ invocationId, permitGeneration }) =>
+        this.readCloseSettlement(invocationId, permitGeneration),
+      ),
+    );
+    if (
+      stored.every(
+        (row, index) =>
+          row?.digest === digest && row.outcome === invocations[index]?.outcome,
+      )
+    )
+      return;
+    if (stored.some((row) => row !== undefined))
+      throw controlRefusal(
+        'RUN_CLOSE_SETTLEMENT_CONFLICT',
+        'remote step close has another settlement',
+      );
+    await this.#assertSettlementFenceUnchanged(gate.observed);
+    const { results: held } = await this.#db
+      .prepare(`SELECT ${heldListed} AS held`)
+      .bind(listed)
+      .all<{ held: number }>();
+    if (held[0]?.held === 1)
+      throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
+    throw controlRefusal(
+      'RUN_CLOSE_SETTLEMENT_MISMATCH',
+      'remote step close settlement does not match its invocations',
+    );
+  }
+
+  /** @internal The invocation's part of a recorded close settlement. */
+  async readCloseSettlement(
+    invocationId: string,
+    permitGeneration: number,
+  ): Promise<
+    { outcome: RemoteStepSettlingOutcome; digest: string } | undefined
+  > {
+    await this.#ensureControl();
+    const { results } = await this.#db
+      .prepare(`SELECT outcome, resolution_digest AS digest FROM ${REMOTE_STEP_HOLD_TABLE}
+        WHERE invocation_id = ? AND permit_generation = ? AND reason = 'close'`)
+      .bind(invocationId, permitGeneration)
+      .all<{ outcome: RemoteStepSettlingOutcome; digest: string }>();
+    const row = results[0];
+    return row && { outcome: row.outcome, digest: row.digest };
+  }
+
+  /**
+   * `dispatchEpoch` names the dispatch the permit is for: the current epoch,
+   * or the next one once the current one is fenced. Default: the current one.
+   */
   async issuePermit(
     invocationId: string,
     lifetimeMs: number,
+    options: { dispatchEpoch?: number } = {},
   ): Promise<RemoteStepPermit> {
+    const requestedEpoch = options.dispatchEpoch;
+    if (requestedEpoch !== undefined && !positiveTime(requestedEpoch))
+      throw new RemoteStepRefusal(400, 'remote step control is malformed');
+    await this.#ensureControl();
     const invocation = await this.#getAny(invocationId);
-    if (!invocation) throw new RemoteStepRefusal(404, 'invocation not found');
+    if (
+      !invocation ||
+      (requestedEpoch !== undefined && !('targetKind' in invocation))
+    )
+      throw new RemoteStepRefusal(404, 'invocation not found');
     if ('targetKind' in invocation && !this.#verifyWorkflowCompletion)
       throw new RemoteStepRefusal(
         503,
@@ -2586,6 +3585,35 @@ export class RemoteStepJournal {
     )
       throw new RemoteStepRefusal(409, 'remote step suspension changed');
     const gate = await this.#admission(invocation, 13);
+    let advances = false;
+    if ('targetKind' in invocation) {
+      const epochs = await this.#epochRows(invocationId);
+      if ((await this.#hostControl(invocationId)).held)
+        throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
+      const current = currentDispatchEpoch(invocation.permitGeneration, epochs);
+      const requested = requestedEpoch ?? current;
+      advances = requested === current + 1;
+      if (requested !== current && !advances)
+        throw controlRefusal(
+          'REMOTE_STEP_EPOCH_CHANGED',
+          'remote step dispatch epoch changed',
+        );
+      if (requested > this.#maxDispatchEpochs && advances)
+        throw controlRefusal(
+          'REMOTE_STEP_EPOCH_CAP',
+          'remote step dispatch epoch limit is reached',
+        );
+      if (
+        advances &&
+        !epochs.some(
+          (fenced) => fenced.permit_generation === invocation.permitGeneration,
+        )
+      )
+        throw controlRefusal(
+          'REMOTE_STEP_EPOCH_UNFENCED',
+          'remote step dispatch epoch is not fenced',
+        );
+    }
     if (
       invocation.status === 'dispatched' &&
       invocation.permitConsumedAt === undefined &&
@@ -2603,13 +3631,19 @@ export class RemoteStepJournal {
       };
     if (
       invocation.status === 'failed' ||
-      invocation.permitConsumedAt !== undefined
+      (invocation.permitConsumedAt !== undefined && !advances)
     )
       throw new RemoteStepRefusal(409, 'remote step dispatch is active');
     const epoch = gate.observed.mutationEpoch;
     const revision = gate.observed.transitionRevision;
     if (epoch === undefined || revision === undefined)
       throw new RemoteStepRefusal(503, 'remote step fence is unversioned');
+    const priorPermitSql = advances
+      ? `permit_consumed_at IS NOT NULL AND result_json IS NULL AND EXISTS (
+            SELECT 1 FROM ${REMOTE_STEP_EPOCH_TABLE} e
+            WHERE e.invocation_id = ${REMOTE_STEP_TABLE}.invocation_id
+              AND e.permit_generation = ${REMOTE_STEP_TABLE}.permit_generation)`
+      : 'permit_consumed_at IS NULL';
     const result = await this.#db
       .prepare(`UPDATE ${REMOTE_STEP_TABLE} SET
         status = 'dispatched', permit_generation = permit_generation + 1,
@@ -2618,7 +3652,7 @@ export class RemoteStepJournal {
         permit_digest = NULL, write_revision = write_revision + 1, write_generation = write_generation + 1
         WHERE invocation_id = ? AND permit_generation = ? AND deadline_at > ?
           AND status IN ('pending', 'dispatched')
-          AND permit_consumed_at IS NULL AND request_json = ?
+          AND ${priorPermitSql} AND NOT ${heldSql(REMOTE_STEP_TABLE)} AND request_json = ?
           AND target_kind = ? AND suspension_marker = ?
           AND request_digest IS ?
           AND EXISTS (SELECT 1 FROM "${address.tablePrefix}mastra_workflow_snapshot"
@@ -2660,6 +3694,7 @@ export class RemoteStepJournal {
   ): Promise<
     { kind: 'accepted'; rawPermit: string } | { kind: 'already-consumed' }
   > {
+    await this.#ensureControl();
     const invocation = await this.#getAny(permit.invocationId);
     if (!invocation) throw new RemoteStepRefusal(404, 'invocation not found');
     if ('targetKind' in invocation && !this.#verifyWorkflowCompletion)
@@ -2700,6 +3735,7 @@ export class RemoteStepJournal {
           AND permit_epoch = ? AND permit_revision = ?
           AND permit_expires_at = ? AND permit_expires_at > ?
           AND deadline_at > ? AND permit_consumed_at IS NULL
+          AND NOT ${heldSql(REMOTE_STEP_TABLE)}
           AND status = 'dispatched' AND request_json = ?
           AND target_kind = ? AND suspension_marker = ?
           AND request_digest IS ?
@@ -2738,6 +3774,8 @@ export class RemoteStepJournal {
       after.permitConsumedAt !== undefined
     )
       return { kind: 'already-consumed' };
+    if (after && (await this.#hostControl(after.invocationId)).held)
+      throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
     throw new RemoteStepRefusal(409, 'remote step permit is unavailable');
   }
 
@@ -2746,10 +3784,13 @@ export class RemoteStepJournal {
     rawPermit: string,
     resultJson: string,
     evidenceJson: string,
-  ): Promise<
-    | { kind: 'recorded'; resultJson: string; resultDigest: string }
-    | { kind: 'replay'; resultJson: string; resultDigest: string }
-  > {
+  ): Promise<{
+    kind: 'recorded' | 'replay';
+    resultJson: string;
+    resultDigest: string;
+    /** The epoch of the presented permit. Workflow invocations only. */
+    dispatchEpoch?: number;
+  }> {
     if (!isPathSafeId(invocationId) || !RAW_PERMIT.test(rawPermit))
       throw new RemoteStepRefusal(
         400,
@@ -2757,6 +3798,7 @@ export class RemoteStepJournal {
       );
     boundedJsonBytes(resultJson);
     boundedJsonBytes(evidenceJson);
+    await this.#ensureControl();
     const stored = rowResult(
       await this.#db
         .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE} WHERE invocation_id = ?`)
@@ -2766,16 +3808,49 @@ export class RemoteStepJournal {
     if (!stored) throw new RemoteStepRefusal(404, 'invocation not found');
     const invocation = decodeAny(stored);
     assertResultCanBeRecorded(stored);
-    const permitDigest = stored.permit_digest;
-    if (
-      typeof permitDigest !== 'string' ||
-      !SHA256_HEX.test(permitDigest) ||
-      invocation.permitConsumedAt === undefined
-    )
-      throw new RemoteStepRefusal(409, 'remote step permit was not consumed');
+    const epochs =
+      stored.target_kind === 'workflow'
+        ? await this.#epochRows(invocationId)
+        : [];
+    // An earlier epoch's result leaves that epoch's digest on a row of a later
+    // generation, so the epoch rows come last and decide a digest found in both.
+    const consumedPermits = [
+      ...(typeof stored.permit_digest === 'string' &&
+      SHA256_HEX.test(stored.permit_digest) &&
+      stored.permit_consumed_at !== null
+        ? [
+            {
+              digest: stored.permit_digest,
+              consumedAt: stored.permit_consumed_at,
+              permitGeneration: stored.permit_generation,
+              dispatchEpoch: currentDispatchEpoch(
+                stored.permit_generation,
+                epochs,
+              ),
+            },
+          ]
+        : []),
+      ...epochs.map((epoch) => ({
+        digest: epoch.permit_digest,
+        consumedAt: epoch.permit_consumed_at,
+        permitGeneration: epoch.permit_generation,
+        dispatchEpoch: epoch.dispatch_epoch,
+      })),
+    ];
+    if (consumedPermits.length === 0)
+      throw new RemoteStepRefusal(409, PERMIT_NOT_CONSUMED);
     const presentedDigest = await sha256Hex(rawPermit);
-    if (!(await credentialsMatch(presentedDigest, permitDigest)))
+    let permit: (typeof consumedPermits)[number] | undefined;
+    for (const candidate of consumedPermits)
+      if (await credentialsMatch(presentedDigest, candidate.digest))
+        permit = candidate;
+    if (!permit)
       throw new RemoteStepRefusal(403, 'remote step permit is invalid');
+    const { consumedAt, permitGeneration } = permit;
+    const presentedEpoch =
+      stored.target_kind === 'workflow'
+        ? { dispatchEpoch: permit.dispatchEpoch }
+        : {};
     const resultDigest = await sha256Hex(resultJson);
     const quiescenceDigest = await sha256Hex(evidenceJson);
     const replay = (row: JournalRow) => {
@@ -2786,7 +3861,12 @@ export class RemoteStepJournal {
         !positiveTime(row.executor_quiescent_at)
       )
         throw new RemoteStepRefusal(409, 'remote step result conflicts');
-      return { kind: 'replay' as const, resultJson, resultDigest };
+      return {
+        kind: 'replay' as const,
+        resultJson,
+        resultDigest,
+        ...presentedEpoch,
+      };
     };
     if (stored.result_json !== null) return replay(stored);
     assertWorkflowResultDeadline(stored, this.#now());
@@ -2801,6 +3881,8 @@ export class RemoteStepJournal {
         rawPermit,
         resultJson,
         evidenceJson,
+        dispatchEpoch: permit.dispatchEpoch,
+        permitGeneration,
       });
     } else {
       await this.#verifyCompletion({
@@ -2810,29 +3892,44 @@ export class RemoteStepJournal {
         evidenceJson,
       });
     }
+    const requiresOpenRun =
+      stored.target_kind === 'workflow' &&
+      (await this.holdsClose(stored.workflow_id));
     const now = this.#now();
+    const openRunSql = `EXISTS (SELECT 1 FROM "${invocation.tablePrefix}mastra_workflow_snapshot"
+            WHERE workflow_name = ? AND run_id = ? AND ${SNAPSHOT_EXECUTION_OPEN_SQL})`;
+    const run = [invocation.workflowId, invocation.runId];
     const result = await this.#db
       .prepare(`UPDATE ${REMOTE_STEP_TABLE}
         SET result_json = ?, result_digest = ?, quiescence_digest = ?,
             executor_quiescent_at = ?, status = 'result-retained',
+            permit_digest = COALESCE(permit_digest, ?),
+            permit_consumed_at = COALESCE(permit_consumed_at, ?),
             write_revision = write_revision + 1, write_generation = write_generation + 1
-        WHERE invocation_id = ? AND permit_digest = ?
-          AND permit_consumed_at IS NOT NULL AND result_json IS NULL
-          AND status = 'dispatched'
+        WHERE invocation_id = ? AND result_json IS NULL AND status = 'dispatched'
+          AND ((permit_digest = ? AND permit_consumed_at IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM ${REMOTE_STEP_EPOCH_TABLE} e
+              WHERE e.invocation_id = ${REMOTE_STEP_TABLE}.invocation_id
+                AND e.permit_digest = ?))
           AND (target_kind <> 'workflow' OR deadline_at > ?)
+          ${requiresOpenRun ? `AND ${openRunSql}` : ''}
         RETURNING *`)
       .bind(
         resultJson,
         resultDigest,
         quiescenceDigest,
         now,
+        presentedDigest,
+        consumedAt,
         invocationId,
-        permitDigest,
+        presentedDigest,
+        presentedDigest,
         now,
+        ...(requiresOpenRun ? run : []),
       )
       .all();
     if (rowResult(result))
-      return { kind: 'recorded', resultJson, resultDigest };
+      return { kind: 'recorded', resultJson, resultDigest, ...presentedEpoch };
     const after = rowResult(
       await this.#db
         .prepare(`SELECT * FROM ${REMOTE_STEP_TABLE} WHERE invocation_id = ?`)
@@ -2843,6 +3940,17 @@ export class RemoteStepJournal {
       throw new RemoteStepRefusal(503, 'remote step result is unreadable');
     assertResultCanBeRecorded(after);
     assertWorkflowResultDeadline(after, now);
+    if (requiresOpenRun && after.result_json === null) {
+      const { results: runs } = await this.#db
+        .prepare(`SELECT ${openRunSql} AS open`)
+        .bind(...run)
+        .all<{ open: number }>();
+      if (runs[0]?.open !== 1)
+        throw controlRefusal(
+          'REMOTE_STEP_RUN_CLOSING',
+          'remote step run is closing',
+        );
+    }
     return replay(after);
   }
 
@@ -3286,6 +4394,7 @@ export class RemoteStepJournal {
       (await sha256Hex(stored.request_json)) !== invocation.requestDigest
     )
       throw new RemoteStepRefusal(409, 'remote step suspension changed');
+    await this.#ensureControl();
     const now = this.#now();
     if ((state.summary.deadlineAt ?? invocation.deadlineAt) <= now)
       throw new RemoteStepRefusal(409, 'remote step deadline elapsed');
@@ -3327,15 +4436,18 @@ export class RemoteStepJournal {
           AND suspended_at = ? AND resume_count = ? AND request_json = ? AND request_digest = ?
           AND result_digest = ? AND permit_generation = ? AND permit_epoch IS ?
           AND write_revision = ? AND write_generation = ? AND deadline_at > ?
-          AND status = 'result-retained'
+          AND status = 'result-retained' AND NOT ${heldSql(REMOTE_STEP_TABLE)}
           AND EXISTS (SELECT 1 FROM "${invocation.tablePrefix}mastra_workflow_snapshot"
             WHERE workflow_name = ? AND run_id = ? AND snapshot = ?
               AND ${SNAPSHOT_EXECUTION_OPEN_SQL})
           AND ${gate.predicate} RETURNING invocation_id`)
       .bind(...base, ...gate.values)
       .all();
-    if (!rowResult(result))
+    if (!rowResult(result)) {
+      if ((await this.#hostControl(invocationId)).held)
+        throw controlRefusal('REMOTE_STEP_HELD', INVOCATION_HELD);
       throw new RemoteStepRefusal(409, 'remote step resume is claimed');
+    }
     return owner;
   }
 

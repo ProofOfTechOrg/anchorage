@@ -622,6 +622,7 @@ async function patchLifecycleRow(
           AND ${lifecycleSql('snapshot', 'revision')} IS ?7
           AND ${STORED_UNSETTLED_SQL}
           AND ${lifecycleSql('snapshot', 'transitionIntent.childCascadeStarted')} IS NULL
+          AND ${lifecycleSql('snapshot', 'transitionIntent.closeHold')} IS NULL
           AND NOT ${disputedSql('snapshot')}
           AND (?8 IS NULL OR (snapshot -> ${lifecyclePath()}) IS json(?8))
         END
@@ -749,6 +750,7 @@ function settledRowGuardSql(stored: string, incoming: string): string {
   return `CASE
     WHEN NOT json_valid(${stored}) THEN 0
     WHEN ${lifecycleSql(stored, 'transitionIntent.childCascadeStarted')} IS NOT NULL THEN 0
+    WHEN ${lifecycleSql(stored, 'transitionIntent.closeHold')} IS NOT NULL THEN 0
     WHEN NOT json_valid(${incoming}) THEN ${unsettledSql(stored)}
     ELSE ${sameStartSql(stored, incoming)}
       AND ((${unsettledSql(stored)})
@@ -920,7 +922,8 @@ async function persistPausedSnapshot(
  */
 function storedLiveSql(stored: string): string {
   return `CASE WHEN json_valid(${stored}) THEN (${unsettledSql(stored)})
-    AND ${lifecycleSql(stored, 'transitionIntent.childCascadeStarted')} IS NULL END`;
+    AND ${lifecycleSql(stored, 'transitionIntent.childCascadeStarted')} IS NULL
+    AND ${lifecycleSql(stored, 'transitionIntent.closeHold')} IS NULL END`;
 }
 
 const STORED_LIVE_SQL = storedLiveSql('snapshot');

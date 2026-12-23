@@ -11,6 +11,7 @@ import {
 import {
   isExecutionPrincipalId,
   isExecutionPrincipalKind,
+  isOwnedBy,
   samePrincipal,
 } from '../approval-api/principal.js';
 import {
@@ -145,7 +146,46 @@ export type WorkflowRemoteStepDispatchReader = Pick<
   | 'issuePermit'
   | 'consumePermit'
   | 'recordResult'
->;
+> &
+  Partial<
+    Pick<
+      RemoteStepJournal,
+      | 'fenceDispatchEpoch'
+      | 'readDispatchEpochs'
+      | 'holdInvocation'
+      | 'resolveHold'
+      | 'readHold'
+    >
+  >;
+
+/**
+ * Dispatch epochs and external holds of one workflow invocation. They stay
+ * available after the run ended and its ownership was released, because an
+ * invocation its executor may still act on outlives the run.
+ */
+export interface WorkflowRemoteStepControls {
+  fenceWorkflowRemoteStepEpoch(
+    context: ActorContext,
+    input: Parameters<RemoteStepJournal['fenceDispatchEpoch']>[0],
+  ): ReturnType<RemoteStepJournal['fenceDispatchEpoch']>;
+  readWorkflowRemoteStepEpochs(
+    context: ActorContext,
+    invocationId: string,
+  ): ReturnType<RemoteStepJournal['readDispatchEpochs']>;
+  holdWorkflowRemoteStep(
+    context: ActorContext,
+    input: Parameters<RemoteStepJournal['holdInvocation']>[0],
+  ): ReturnType<RemoteStepJournal['holdInvocation']>;
+  resolveWorkflowRemoteStepHold(
+    context: ActorContext,
+    input: Parameters<RemoteStepJournal['resolveHold']>[0],
+  ): ReturnType<RemoteStepJournal['resolveHold']>;
+  readWorkflowRemoteStepHold(
+    context: ActorContext,
+    invocationId: string,
+    permitGeneration: number,
+  ): ReturnType<RemoteStepJournal['readHold']>;
+}
 
 export interface WorkflowRemoteStepDispatchTicket {
   invocationId: string;
@@ -302,6 +342,7 @@ export interface AgentThreadDispatchTopology extends AgentThreadBoundTopology {
     context: ActorContext,
     invocationId: string,
     lifetimeMs: number,
+    options?: { dispatchEpoch?: number },
   ): Promise<WorkflowRemoteStepDispatchTicket>;
   consumeWorkflowRemoteStepDispatch(
     context: ActorContext,
@@ -360,7 +401,7 @@ export function createAgentThreadTopology<Id>(
   namespace: ThreadNamespaceLike<Id>,
   deploymentIdentitySecret: string,
   options: AgentThreadTopologyOptions,
-): AgentThreadDispatchTopology {
+): AgentThreadDispatchTopology & WorkflowRemoteStepControls {
   const threads: ThreadTopology = createThreadTopology(
     namespace,
     deploymentIdentitySecret,
@@ -405,10 +446,9 @@ export function createAgentThreadTopology<Id>(
     );
     return { reader, invocation };
   };
-  const workflowDispatchInvocation = async (
+  const storedWorkflowInvocation = async (
     context: ActorContext,
     invocationId: string,
-    access: 'read' | 'write',
     loadedInvocation?: WorkflowRemoteStepInvocation,
   ) => {
     const reader = options.workflowRemoteStepDispatch;
@@ -425,14 +465,46 @@ export function createAgentThreadTopology<Id>(
       !samePrincipal(invocation.principal, context.principal)
     )
       throw new RunRouteError(404, 'invocation not found');
+    return { reader, invocation };
+  };
+  const workflowDispatchInvocation = async (
+    context: ActorContext,
+    invocationId: string,
+    access: 'read' | 'write',
+    loadedInvocation?: WorkflowRemoteStepInvocation,
+  ) => {
+    const stored = await storedWorkflowInvocation(
+      context,
+      invocationId,
+      loadedInvocation,
+    );
     await requireResourceAccess(
       context,
       'run',
-      invocation.runId,
+      stored.invocation.runId,
       access,
       'run',
     );
-    return { reader, invocation };
+    return stored;
+  };
+  /** After cleanup released the run, its invocation's principal is the authority left. */
+  const workflowControlReader = async (
+    context: ActorContext,
+    invocationId: string,
+    access: 'read' | 'write',
+  ) => {
+    const { reader, invocation } = await storedWorkflowInvocation(
+      context,
+      invocationId,
+    );
+    const { runId, principal } = invocation;
+    const owner = await context.resourceOwnerFor('run', runId);
+    if (owner !== undefined) {
+      if (!isOwnedBy(owner, principal))
+        throw new RunRouteError(404, 'run not found');
+      await requireResourceAccess(context, 'run', runId, access, 'run');
+    }
+    return reader;
   };
   const fetchStatus = async (
     context: ActorContext,
@@ -633,13 +705,18 @@ export function createAgentThreadTopology<Id>(
       context,
       invocationId,
       lifetimeMs,
+      ...permitOptions
     ) => {
       const { reader } = await workflowDispatchInvocation(
         context,
         invocationId,
         'write',
       );
-      const permit = await reader.issuePermit(invocationId, lifetimeMs);
+      const permit = await reader.issuePermit(
+        invocationId,
+        lifetimeMs,
+        ...permitOptions,
+      );
       const { invocation } = await workflowDispatchInvocation(
         context,
         invocationId,
@@ -695,6 +772,52 @@ export function createAgentThreadTopology<Id>(
         resultJson,
         evidenceJson,
       );
+    },
+    fenceWorkflowRemoteStepEpoch: async (context, input) => {
+      const reader = await workflowControlReader(
+        context,
+        input.invocationId,
+        'write',
+      );
+      if (!reader.fenceDispatchEpoch)
+        throw new RunRouteError(503, 'remote steps are unavailable');
+      return reader.fenceDispatchEpoch(input);
+    },
+    readWorkflowRemoteStepEpochs: async (context, invocationId) => {
+      const reader = await workflowControlReader(context, invocationId, 'read');
+      if (!reader.readDispatchEpochs)
+        throw new RunRouteError(503, 'remote steps are unavailable');
+      return reader.readDispatchEpochs(invocationId);
+    },
+    holdWorkflowRemoteStep: async (context, input) => {
+      const reader = await workflowControlReader(
+        context,
+        input.invocationId,
+        'write',
+      );
+      if (!reader.holdInvocation)
+        throw new RunRouteError(503, 'remote steps are unavailable');
+      return reader.holdInvocation(input);
+    },
+    resolveWorkflowRemoteStepHold: async (context, input) => {
+      const reader = await workflowControlReader(
+        context,
+        input.invocationId,
+        'write',
+      );
+      if (!reader.resolveHold)
+        throw new RunRouteError(503, 'remote steps are unavailable');
+      return reader.resolveHold(input);
+    },
+    readWorkflowRemoteStepHold: async (
+      context,
+      invocationId,
+      permitGeneration,
+    ) => {
+      const reader = await workflowControlReader(context, invocationId, 'read');
+      if (!reader.readHold)
+        throw new RunRouteError(503, 'remote steps are unavailable');
+      return reader.readHold(invocationId, permitGeneration);
     },
     issueRemoteStepDispatch: async (context, invocationId, lifetimeMs) => {
       await dispatchInvocation(context, invocationId);

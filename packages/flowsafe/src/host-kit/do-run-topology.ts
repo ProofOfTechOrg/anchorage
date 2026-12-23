@@ -37,6 +37,10 @@ import type {
   EarlyQuestionAnswer,
   QuestionRecord,
 } from '../do-runner/questions.js';
+import type {
+  RemoteCloseSettlement,
+  RemoteCloseSettlementResult,
+} from '../do-runner/remote-step-control.js';
 import type { WorkflowRemoteStepResumeResult } from '../do-runner/remote-step-journal.js';
 import {
   encodeRunRequester,
@@ -47,6 +51,7 @@ import { captureReservation } from '../do-runner/start-reservation-contract.js';
 import {
   type DoResponseLike,
   doPersistedStart,
+  doRemoteStepCloseSettlement,
   doStartLiveness,
   doStartPrincipal,
   doSummary,
@@ -160,12 +165,25 @@ export interface DoRunRemoteStepTopology extends DoRunLifecycleTopology {
     principal: ExecutionPrincipal,
     mutationEpoch?: number,
   ): Promise<WorkflowRemoteStepResumeResult>;
+  /**
+   * Settle a held close. `invocationId` is one of the settlement's
+   * invocations and selects the stored principal.
+   */
+  settleWorkflowRemoteStepClose?(
+    workflowId: string,
+    runId: string,
+    invocationId: string,
+    settlement: RemoteCloseSettlement,
+    principal: ExecutionPrincipal,
+    mutationEpoch?: number,
+  ): Promise<RemoteCloseSettlementResult>;
 }
 
 export function createDoRunTopology<Id>(
   namespace: RunnerNamespaceLike<Id>,
   deploymentIdentitySecret: string,
 ): DoRunRemoteStepTopology &
+  Required<Pick<DoRunRemoteStepTopology, 'settleWorkflowRemoteStepClose'>> &
   ChildRunTopology &
   Required<Pick<ChildRunTopology, 'notifyChildSettled'>> &
   Required<Pick<DoRunLifecycleTopology, 'pause' | 'resumePaused'>> & {
@@ -329,6 +347,36 @@ export function createDoRunTopology<Id>(
         ),
         invocationId,
         runId,
+      );
+    },
+    settleWorkflowRemoteStepClose: async (
+      workflowId,
+      runId,
+      invocationId,
+      { digest, invocations },
+      principal,
+      mutationEpoch,
+    ) => {
+      if (![workflowId, runId, invocationId].every(isPathSafeId))
+        throw new RunRouteError(400, 'invalid remote step identity');
+      const headers = new Headers({
+        'content-type': 'application/json',
+        [EXECUTION_PRINCIPAL_HEADER]: encodeExecutionPrincipal(principal),
+      });
+      stampMutationEpoch(headers, mutationEpoch);
+      return doRemoteStepCloseSettlement(
+        await stub(workflowId, runId).fetch(
+          `http://do/runs/${workflowId}/${runId}/remote-step-close`,
+          {
+            method: 'POST',
+            headers: deploymentIdentityHeaders(
+              deploymentIdentitySecret,
+              headers,
+            ),
+            body: JSON.stringify({ invocationId, digest, invocations }),
+          },
+        ),
+        digest,
       );
     },
     startPrincipal: async (workflowId, runId) => {

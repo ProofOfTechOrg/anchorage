@@ -4,6 +4,8 @@
 
 The design below is a historical record. Automatic discovery of unjournaled suspensions, broker-managed executor cancellation, and automatic replay of uncertain Mastra resumes remain unimplemented. The [durable result gate](durable-result-gate.md) remains a separate proposal.
 
+> Note, 2026-12-23: Step 2 of the contract below allows a new permit only after the prior claim is closed or its executor has confirmed quiescence. For a workflow invocation, `RemoteStepJournal.fenceDispatchEpoch` is how a host closes that claim for dispatch. A fence stops neither the executor nor its result: results from fenced epochs stay acceptable until one is recorded or the invocation settles. The executor must still deduplicate the effect by `invocationId` across permit generations. See [Dispatch an invocation again](../do-runner-design.md#dispatch-an-invocation-again).
+
 ## Baseline and outcome
 
 Baseline: `plan/flowsafe-remote-step-broker` from `origin/dev` at `7d2ad352b0e4422811faf4ef4240a9172b360cce`, read 2026-10-11. Reconfirm the anchors below before editing. Use Node and pnpm versions from the root manifest. Work in a linked worktree with the shared pnpm store. The production Worker uses D1 and Durable Objects; in-memory Vitest results alone cannot prove restart behavior. The existing release is `@proofoftech/flowsafe@0.27.0` with `@mastra/core@1.73.0` as an exact peer.

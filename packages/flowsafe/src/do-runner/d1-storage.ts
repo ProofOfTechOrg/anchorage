@@ -173,6 +173,7 @@ function deadlineCandidateSql(column: string): string {
       SELECT 1 FROM json_each(${column}, '${DEADLINE_LIFECYCLE_PATH}.economicOperations') AS operation
       WHERE json_extract(operation.value, '$.settlementState') = 'disputed'
     )
+    AND json_type(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.closeHold') IS NULL
     AND (
       json_extract(${column}, '$.status') IN (${DEADLINE_LIVE_PLACEHOLDERS})
       OR (
@@ -186,10 +187,14 @@ function deadlineCandidateSql(column: string): string {
     )`;
 }
 
+/** A parent's cascade stores an expiry intent that names no expected revision. */
 function deadlineRevisionSql(column: string): string {
   return `CASE
     WHEN json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.status') = 'timed_out'
-    THEN json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.expectedRevision')
+    THEN coalesce(
+      json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.transitionIntent.expectedRevision'),
+      json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.revision')
+    )
     ELSE json_extract(${column}, '${DEADLINE_LIFECYCLE_PATH}.revision')
   END`;
 }

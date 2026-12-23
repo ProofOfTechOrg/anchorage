@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { RemoteStepInvocation } from './execution-admission.js';
+import type { RemoteClosePendingNotifier } from './remote-step-control.js';
 import type { RunSummary } from './runtime.js';
 
 /** A row is a settlement the host has not acknowledged. */
@@ -43,6 +44,8 @@ export interface RemoteStepCloseNotice {
    */
   runStatus?: RunSummary['status'];
   invocations: readonly RemoteStepClosedInvocation[];
+  /** The settlement that closed the run, when the host settled a held close. */
+  closeSettlementDigest?: string;
 }
 
 /**
@@ -58,6 +61,7 @@ export type RemoteStepCloseNotifier = (
 /** Host callbacks for workflow remote steps. Every member is optional. */
 export interface WorkflowRemoteStepHost {
   notifyClosed?: RemoteStepCloseNotifier;
+  notifyClosePending?: RemoteClosePendingNotifier;
 }
 
 /** Settles with `call`, or rejects when `signal` aborts first. */

@@ -63,6 +63,11 @@ import {
   RUN_OWNER_LOOKUP_CHUNK,
 } from './inventory.js';
 import {
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HELD_TRIGGER,
+  REMOTE_STEP_HOLD_TABLE,
+} from './remote-step-control.js';
+import {
   REMOTE_STEP_TABLE,
   RemoteStepJournal,
   WORKFLOW_REMOTE_STEP_MARKER,
@@ -446,6 +451,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
       outcome = null,
       result = null,
       consumedAt = null,
+      suspendedAt = NOW - 100,
     }: {
       runId?: string;
       prefix?: string;
@@ -453,6 +459,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
       outcome?: string | null;
       result?: string | null;
       consumedAt?: number | null;
+      suspendedAt?: number;
     } = {},
   ) => {
     sqlite
@@ -468,7 +475,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
         '{"kind":"human","id":"operator-1","role":"operator"}',
         prefix,
         runId,
-        NOW - 100,
+        suspendedAt,
         NOW,
         status,
         consumedAt,
@@ -492,6 +499,7 @@ async function remoteStepInventoryFixture(snapshotTable = true) {
     invocation,
     journal,
     snapshot,
+    sqlite,
     setNow: (value: number) => {
       now = value;
     },
@@ -579,6 +587,51 @@ describe('deployment drain inventory', () => {
       settlement_outcome: 'deadline-expired',
       settled_at: NOW,
     });
+  });
+
+  it('keeps held and previously dispatched invocations of a closed run in drain work', async () => {
+    const h = await remoteStepInventoryFixture();
+    h.snapshot('failed-run', 'failed');
+    for (const [index, id] of ['held', 'reissued', 'released'].entries())
+      h.invocation(id, {
+        runId: 'failed-run',
+        status: 'dispatched',
+        suspendedAt: NOW - 100 + index,
+      });
+    h.sqlite.exec(`INSERT INTO ${REMOTE_STEP_HOLD_TABLE} VALUES
+      ('held', 1, 'external', 'digest', 500, NULL, NULL, NULL),
+      ('released', 1, 'external', 'digest', 500, 'finalize', 'digest', 600)`);
+    h.sqlite.exec(`INSERT INTO ${REMOTE_STEP_EPOCH_TABLE} VALUES
+      ('reissued', 1, 1, 'permit', 400, 'digest', 500)`);
+
+    expect(await drain(h.inventory, 'remote-steps')).toEqual([
+      '["held"]',
+      '["reissued"]',
+    ]);
+    expect(await drain(h.inventory, 'expired-remote-steps')).toEqual([
+      '["released"]',
+    ]);
+    expect(await h.inventory.read('remote-step-holds')).toMatchObject({
+      class: 'work',
+      count: 1,
+      entries: [{ key: ['held', '1'], detail: { held_at: 500 } }],
+    });
+  });
+
+  it('reads a journal without the hold and epoch tables', async () => {
+    const h = await remoteStepInventoryFixture();
+    h.snapshot('live-run', 'suspended');
+    h.invocation('live', { runId: 'live-run' });
+    h.invocation('orphan');
+    h.sqlite.exec(`DROP TRIGGER ${REMOTE_STEP_HELD_TRIGGER};
+      DROP TABLE ${REMOTE_STEP_HOLD_TABLE};
+      DROP TABLE ${REMOTE_STEP_EPOCH_TABLE}`);
+
+    expect(await drain(h.inventory, 'remote-steps')).toEqual(['["live"]']);
+    expect(await drain(h.inventory, 'expired-remote-steps')).toEqual([
+      '["orphan"]',
+    ]);
+    expect(await drain(h.inventory, 'remote-step-holds')).toEqual([]);
   });
 
   it('reports expired invocations when the prefixed snapshot table is absent', async () => {

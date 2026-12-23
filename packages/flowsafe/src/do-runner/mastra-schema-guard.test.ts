@@ -546,6 +546,8 @@ describe('Mastra persistence guards (D1Store SQL over node:sqlite)', () => {
       tablePrefix: '',
       allowedToolIds: ['census-tool'],
       verifyCompletion: async () => undefined,
+      verifyWorkflowCompletion: async () => undefined,
+      hostHeldClose: true,
     });
     await journal.initialize();
     await journal.settleClosedRunInvocations('gated', 'absent', {

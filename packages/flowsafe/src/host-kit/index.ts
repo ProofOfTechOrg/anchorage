@@ -76,6 +76,13 @@ export type {
   RemoteStepCloseNotifier,
   WorkflowRemoteStepHost,
 } from '../do-runner/remote-step-close-notice.js';
+export type {
+  RemoteClosePendingNotice,
+  RemoteClosePendingNotifier,
+  RemoteCloseSettlement,
+  RemoteCloseSettlementResult,
+  RunClosePending,
+} from '../do-runner/remote-step-control.js';
 export { createRemoteStepExpirySweep } from '../do-runner/remote-step-expiry.js';
 export type { RunTerminalCleanup } from '../do-runner/run-lifecycle.js';
 export {

@@ -3,6 +3,7 @@
 import { isOwnedBy, samePrincipal } from '../approval-api/principal.js';
 import { doErrorResponse } from '../do-runner/do-error-response.js';
 import { isPathSafeId } from '../do-runner/path-safe-id.js';
+import type { RemoteStepHoldOutcome } from '../do-runner/remote-step-control.js';
 import type { RemoteStepPermit } from '../do-runner/remote-step-journal.js';
 import type {
   FlowsafeWorkerConfig,
@@ -16,6 +17,7 @@ import {
 import { readBoundedBody } from '../http-body.js';
 import type {
   AgentThreadDispatchTopology,
+  WorkflowRemoteStepControls,
   WorkflowRemoteStepDispatchReader,
 } from './thread-topology.js';
 
@@ -27,9 +29,21 @@ export type WorkflowDispatchPort = Pick<
   | 'issueWorkflowRemoteStepDispatch'
   | 'consumeWorkflowRemoteStepDispatch'
   | 'recordWorkflowRemoteStepResult'
->;
+> &
+  Partial<WorkflowRemoteStepControls>;
 
-type Operation = 'register' | 'ticket' | 'consume' | 'result' | 'resume';
+type Operation =
+  | 'register'
+  | 'ticket'
+  | 'consume'
+  | 'result'
+  | 'resume'
+  | 'fence'
+  | 'epochs'
+  | 'hold'
+  | 'resolve-hold'
+  | 'read-hold'
+  | 'settle-close';
 
 const fields: Record<Operation, readonly string[]> = {
   register: ['workflowId', 'runId', 'hostDeadlineAt'],
@@ -37,7 +51,21 @@ const fields: Record<Operation, readonly string[]> = {
   consume: ['permit'],
   result: ['invocationId', 'rawPermit', 'resultJson', 'evidenceJson'],
   resume: ['invocationId'],
+  fence: ['invocationId', 'dispatchEpoch', 'permitGeneration', 'fenceDigest'],
+  epochs: ['invocationId'],
+  hold: ['invocationId', 'permitGeneration', 'holdDigest'],
+  'resolve-hold': ['invocationId', 'permitGeneration', 'outcome', 'digest'],
+  'read-hold': ['invocationId', 'permitGeneration'],
+  'settle-close': ['invocationId', 'digest', 'invocations'],
 };
+
+const optionalFields: Partial<Record<Operation, readonly string[]>> = {
+  ticket: ['dispatchEpoch'],
+};
+
+const MAX_BODY_BYTES = 65_536;
+/** The run object's own limit: the list grows with the run's invocations. */
+const MAX_CLOSE_SETTLEMENT_BYTES = 1_048_576;
 
 function json(value: unknown, status = 200): Response {
   return Response.json(value, {
@@ -53,12 +81,22 @@ function exactBody(
   if (value === null || typeof value !== 'object' || Array.isArray(value))
     return undefined;
   const body = value as Record<string, unknown>;
-  const keys = Object.keys(body);
   const expected = fields[operation];
-  return keys.length === expected.length &&
-    keys.every((key) => expected.includes(key))
+  const optional = optionalFields[operation] ?? [];
+  return expected.every((key) => Object.hasOwn(body, key)) &&
+    Object.keys(body).every(
+      (key) => expected.includes(key) || optional.includes(key),
+    )
     ? body
     : undefined;
+}
+
+function positiveInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+function unavailable(): RunRouteError {
+  return new RunRouteError(503, 'remote steps are unavailable');
 }
 
 function permit(value: unknown): RemoteStepPermit | undefined {
@@ -94,7 +132,12 @@ export function createWorkflowRemoteStepPreRoute(
       return json({ error: 'method not allowed' }, 405);
     const unauthorized = await kit.authorizePrivateWorkflowDispatch(request);
     if (unauthorized) return unauthorized;
-    const raw = await readBoundedBody(request, 65_536);
+    const raw = await readBoundedBody(
+      request,
+      operation === 'settle-close'
+        ? MAX_CLOSE_SETTLEMENT_BYTES
+        : MAX_BODY_BYTES,
+    );
     if (!raw.ok)
       return json(
         { error: 'invalid request body' },
@@ -143,7 +186,7 @@ export function createWorkflowRemoteStepPreRoute(
         invocationId,
       );
       if (!context) return json({ error: 'invocation not found' }, 404);
-      if (operation === 'resume') {
+      if (operation === 'resume' || operation === 'settle-close') {
         const invocation = await journal.getWorkflow(invocationId);
         if (
           invocation?.targetKind !== 'workflow' ||
@@ -165,10 +208,32 @@ export function createWorkflowRemoteStepPreRoute(
             'run',
           );
         } else if (
-          invocation.status !== 'settled' ||
-          invocation.settlementOutcome !== 'applied'
+          // A settlement may be repeated after cleanup released the run. The
+          // run object then checks the principal recorded at the start.
+          operation === 'resume' &&
+          (invocation.status !== 'settled' ||
+            invocation.settlementOutcome !== 'applied')
         ) {
           return json({ error: 'run not found' }, 404);
+        }
+        if (operation === 'settle-close') {
+          if (
+            typeof body.digest !== 'string' ||
+            !Array.isArray(body.invocations)
+          )
+            return json({ error: 'invalid request body' }, 400);
+          if (!kit.topology.settleWorkflowRemoteStepClose) throw unavailable();
+          return json(
+            await kit.topology.settleWorkflowRemoteStepClose(
+              invocation.workflowId,
+              invocation.runId,
+              invocationId,
+              // The run object validates every entry of the list.
+              { digest: body.digest, invocations: body.invocations },
+              context.principal,
+              context.mutationEpoch,
+            ),
+          );
         }
         return json(
           await kit.topology.resumeWorkflowRemoteStep(
@@ -182,16 +247,88 @@ export function createWorkflowRemoteStepPreRoute(
       }
       if (operation === 'ticket') {
         if (
-          !Number.isSafeInteger(body.lifetimeMs) ||
-          (body.lifetimeMs as number) <= 0
+          !positiveInteger(body.lifetimeMs) ||
+          (Object.hasOwn(body, 'dispatchEpoch') &&
+            !positiveInteger(body.dispatchEpoch))
         )
           return json({ error: 'invalid request body' }, 400);
+        const options: [options?: { dispatchEpoch: number }] = positiveInteger(
+          body.dispatchEpoch,
+        )
+          ? [{ dispatchEpoch: body.dispatchEpoch }]
+          : [];
         return json(
           await dispatch.issueWorkflowRemoteStepDispatch(
             context,
             invocationId,
-            body.lifetimeMs as number,
+            body.lifetimeMs,
+            ...options,
           ),
+        );
+      }
+      if (operation === 'epochs') {
+        if (!dispatch.readWorkflowRemoteStepEpochs) throw unavailable();
+        return json(
+          await dispatch.readWorkflowRemoteStepEpochs(context, invocationId),
+        );
+      }
+      if (
+        operation === 'fence' ||
+        operation === 'hold' ||
+        operation === 'resolve-hold' ||
+        operation === 'read-hold'
+      ) {
+        const { permitGeneration } = body;
+        if (!positiveInteger(permitGeneration))
+          return json({ error: 'invalid request body' }, 400);
+        if (operation === 'read-hold') {
+          if (!dispatch.readWorkflowRemoteStepHold) throw unavailable();
+          const hold = await dispatch.readWorkflowRemoteStepHold(
+            context,
+            invocationId,
+            permitGeneration,
+          );
+          return json({ hold: hold ?? null });
+        }
+        if (operation === 'hold') {
+          if (typeof body.holdDigest !== 'string')
+            return json({ error: 'invalid request body' }, 400);
+          if (!dispatch.holdWorkflowRemoteStep) throw unavailable();
+          return json(
+            await dispatch.holdWorkflowRemoteStep(context, {
+              invocationId,
+              permitGeneration,
+              holdDigest: body.holdDigest,
+            }),
+          );
+        }
+        if (operation === 'fence') {
+          if (
+            !positiveInteger(body.dispatchEpoch) ||
+            typeof body.fenceDigest !== 'string'
+          )
+            return json({ error: 'invalid request body' }, 400);
+          if (!dispatch.fenceWorkflowRemoteStepEpoch) throw unavailable();
+          return json(
+            await dispatch.fenceWorkflowRemoteStepEpoch(context, {
+              invocationId,
+              dispatchEpoch: body.dispatchEpoch,
+              permitGeneration,
+              fenceDigest: body.fenceDigest,
+            }),
+          );
+        }
+        if (typeof body.outcome !== 'string' || typeof body.digest !== 'string')
+          return json({ error: 'invalid request body' }, 400);
+        if (!dispatch.resolveWorkflowRemoteStepHold) throw unavailable();
+        return json(
+          await dispatch.resolveWorkflowRemoteStepHold(context, {
+            invocationId,
+            permitGeneration,
+            // The journal refuses an outcome it does not know.
+            outcome: body.outcome as RemoteStepHoldOutcome,
+            digest: body.digest,
+          }),
         );
       }
       if (operation === 'consume') {
