@@ -833,14 +833,13 @@ export function createRunRouter(options: RunRouterOptions): RunRouter {
       }
 
       if (isTerminate && workflowId && runId && options.terminate) {
-        return json(
-          await options.terminate(
-            workflowId,
-            runId,
-            context.principal,
-            replayOnly,
-          ),
+        const summary = await options.terminate(
+          workflowId,
+          runId,
+          context.principal,
+          replayOnly,
         );
+        return json(summary, summary.closePending ? 202 : 200);
       }
 
       if (action === 'questions' && workflowId && runId && options.questions) {

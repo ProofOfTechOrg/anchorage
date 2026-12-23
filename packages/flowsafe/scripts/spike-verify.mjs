@@ -181,8 +181,15 @@ function startServer(generation, stateDir, logPath) {
       `GITHUB_WEBHOOK_SECRET:${GITHUB_WEBHOOK_SECRET}`,
       ...(generation.startsWith('gen-remote-') ||
       generation.startsWith('gen-workflow-remote-') ||
-      generation.startsWith('gen-private-remote-')
+      generation.startsWith('gen-private-remote-') ||
+      generation.startsWith('gen-held-close-')
         ? ['--var', 'SPIKE_REMOTE_STEP_PROOF:enabled']
+        : []),
+      ...(generation.startsWith('gen-held-close-')
+        ? [
+            '--var',
+            `SPIKE_HELD_CLOSE:${generation === 'gen-held-close-1' ? 'down' : 'up'}`,
+          ]
         : []),
     ],
     {
@@ -3223,8 +3230,9 @@ async function main() {
         .filter((entry) => entry.class === 'standing')
         .map((entry) => entry.category);
       assert(
-        work.length === 11 &&
+        work.length === 12 &&
           work.includes('remote-steps') &&
+          work.includes('remote-step-holds') &&
           work.includes('pending-remote-step-close-notices') &&
           work.includes('pending-human-notifications') &&
           work.includes('child-runs') &&
@@ -3972,6 +3980,169 @@ async function main() {
           ),
         'ambiguous workflow remains drain inventory',
         inventory,
+      );
+    },
+  );
+
+  const privateStep = (operation, body) =>
+    http('POST', `/_flowsafe/workflow-remote-step/${operation}`, {
+      headers: { authorization: `Bearer ${PRIVATE_REMOTE_SECRET}` },
+      body,
+    });
+  const consumedInvocation = async (query) => {
+    const started = await http('POST', '/runs', {
+      headers: AUTH.operator,
+      body: { workflowId: 'spike-private-remote', inputData: { query } },
+    });
+    assert(
+      started.status === 200 && started.body.status === 'suspended',
+      'the run waits on its remote step',
+      started,
+    );
+    const { runId } = started.body;
+    const registered = await privateStep('register', {
+      workflowId: 'spike-private-remote',
+      runId,
+      hostDeadlineAt: Date.now() + 600_000,
+    });
+    assert(registered.status === 200, 'the invocation registers', registered);
+    const { invocationId } = registered.body;
+    const issued = await privateStep('ticket', {
+      invocationId,
+      lifetimeMs: 60_000,
+    });
+    assert(issued.status === 200, 'epoch 1 is issued', issued);
+    const consumed = await privateStep('consume', {
+      permit: issued.body.permit,
+    });
+    assert(
+      consumed.status === 200 && consumed.body.kind === 'accepted',
+      'epoch 1 is consumed',
+      consumed,
+    );
+    return {
+      runId,
+      invocationId,
+      permitGeneration: issued.body.permit.generation,
+      rawPermit: consumed.body.rawPermit,
+    };
+  };
+
+  await step(
+    'HC1 held close: a cancelled run waits across process death until its host settles it',
+    async () => {
+      await killServer(currentServer);
+      await launchServer(
+        'gen-held-close-1',
+        stateDir,
+        join(tmpDir, 'gen-held-close-1.log'),
+      );
+      const { runId, invocationId, permitGeneration } =
+        await consumedInvocation('held');
+      const terminated = await http(
+        'POST',
+        `/runs/spike-private-remote/${encodeURIComponent(runId)}/terminate`,
+        { headers: AUTH.operator },
+      );
+      assert(
+        terminated.body.closePending?.status === 'cancelled' &&
+          terminated.body.closePending.invocations.length === 1 &&
+          terminated.body.closePending.invocations[0].invocationId ===
+            invocationId,
+        'terminate names the invocation the close waits for',
+        terminated,
+      );
+      assert(
+        terminated.status === 202,
+        'a held terminate answers 202',
+        terminated,
+      );
+
+      await killServer(currentServer);
+      await launchServer(
+        'gen-held-close-2',
+        stateDir,
+        join(tmpDir, 'gen-held-close-2.log'),
+      );
+      // The run object retries a failed notice after a minute.
+      const deadline = Date.now() + 150_000;
+      while (
+        (await executionCount('held-close-settled')) === 0 &&
+        Date.now() < deadline
+      )
+        await sleep(1_000);
+      assert(
+        (await executionCount('held-close-settled')) > 0,
+        'the notice reaches the restarted host, which settles inside its handler',
+      );
+      const digest = 'c'.repeat(64);
+      const replay = await privateStep('settle-close', {
+        invocationId,
+        digest,
+        invocations: [{ invocationId, permitGeneration, outcome: 'cancel' }],
+      });
+      assert(
+        replay.status === 200 &&
+          replay.body.kind === 'replay' &&
+          replay.body.status === 'cancelled' &&
+          replay.body.settlementDigest === digest,
+        'the cancelled run replays its settlement',
+        replay,
+      );
+    },
+  );
+
+  await step(
+    'HC2 dispatch epochs: the late result of a fenced epoch resumes the run',
+    async () => {
+      const { invocationId, permitGeneration, rawPermit } =
+        await consumedInvocation('epochs');
+      const continued = await executionCount('private-remote-continuation');
+      const fenced = await privateStep('fence', {
+        invocationId,
+        dispatchEpoch: 1,
+        permitGeneration,
+        fenceDigest: 'd'.repeat(64),
+      });
+      assert(
+        fenced.status === 200 && fenced.body.kind === 'fenced',
+        'epoch 1 is fenced',
+        fenced,
+      );
+      const second = await privateStep('ticket', {
+        invocationId,
+        lifetimeMs: 60_000,
+        dispatchEpoch: 2,
+      });
+      assert(
+        second.status === 200 &&
+          second.body.permit?.generation > permitGeneration,
+        'epoch 2 is issued under a new permit',
+        second,
+      );
+      const late = await privateStep('result', {
+        invocationId,
+        rawPermit,
+        resultJson: '{"answer":7}',
+        evidenceJson: '{"receipt":"complete"}',
+      });
+      assert(
+        late.status === 200 && late.body.kind === 'recorded',
+        "epoch 1's late result is retained",
+        late,
+      );
+      const resumed = await privateStep('resume', { invocationId });
+      assert(
+        resumed.status === 200 &&
+          resumed.body.kind === 'applied' &&
+          resumed.body.summary.status === 'success' &&
+          resumed.body.summary.result.answer === 7,
+        "the run resumes with epoch 1's result",
+        resumed,
+      );
+      assert(
+        (await executionCount('private-remote-continuation')) === continued + 1,
+        'the continuation executes once',
       );
     },
   );

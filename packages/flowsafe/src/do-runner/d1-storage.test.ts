@@ -464,6 +464,46 @@ describe('sweepExpiredRunDeadlines', () => {
     expect(transition).not.toHaveBeenCalled();
   });
 
+  it('leaves a close-pending run to its run object', async () => {
+    const db = openSqlite();
+    createSnapshotTable(db);
+    seedDeadlineRun(db, {
+      runId: 'close-pending',
+      status: 'waiting',
+      revision: 2,
+      deadlineAt: NOW - 1,
+      transitionIntent: 'timed_out',
+      snapshotText: (snapshot) => {
+        const context = snapshot.requestContext as Record<
+          string,
+          { version: number; transitionIntent: Record<string, unknown> }
+        >;
+        const lifecycle = context['flowsafe.runLifecycle'];
+        if (!lifecycle) throw new Error('lifecycle missing');
+        lifecycle.version = 2;
+        lifecycle.transitionIntent.closeHold = {
+          heldAt: NOW,
+          invocations: [
+            {
+              invocationId: 'invocation-1',
+              permitGeneration: 1,
+              dispatchEpoch: 1,
+              deadlineAt: NOW,
+              expired: true,
+            },
+          ],
+        };
+        return JSON.stringify(snapshot);
+      },
+    });
+    const transition = vi.fn(async () => {});
+
+    await expect(
+      sweepExpiredRunDeadlines(d1Like(db), { now: () => NOW, transition }),
+    ).resolves.toBe(0);
+    expect(transition).not.toHaveBeenCalled();
+  });
+
   it('logs a lifecycle SQLite cannot parse without failing the sweep', async () => {
     const db = openSqlite();
     createSnapshotTable(db);

@@ -380,6 +380,10 @@ import {
   DurableObjectRunner,
   type RunnerRuntime,
   type WorkflowRemoteStepContinuationReader,
+  type RemoteClosePendingNotice,
+  type RemoteCloseSettlement,
+  type RemoteStepCloseReader,
+  type WorkflowRemoteStepHost,
   type InitialRunAdmission,
   type InitialTerminalizationRequest,
   type InitialTerminalizationResult,
@@ -450,10 +454,21 @@ import {
 // @ts-expect-error internal context capture is not a schedules export
 import type { captureActorContext as ScheduleCapture } from '@proofoftech/flowsafe/schedules';
 
-declare const workflowContinuation: WorkflowRemoteStepContinuationReader;
+declare const workflowContinuation: WorkflowRemoteStepContinuationReader & RemoteStepCloseReader;
+declare const settleHeldClose: (notice: RemoteClosePendingNotice, settlement: RemoteCloseSettlement) => Promise<void>;
 abstract class PackedWorkflowRunner<Env> extends DurableObjectRunner<Env> {
   protected override async workflowRemoteSteps(_env: Env, _runtime: RunnerRuntime) {
     return workflowContinuation;
+  }
+  protected override workflowRemoteStepHost(_env: Env): WorkflowRemoteStepHost {
+    return {
+      notifyClosePending: (notice) => settleHeldClose(notice, {
+        digest: 'c'.repeat(64),
+        invocations: notice.invocations.map(({ invocationId, permitGeneration, expired }) => ({
+          invocationId, permitGeneration, outcome: expired ? 'expire-no-effect' : 'cancel',
+        })),
+      }),
+    };
   }
 }
 
@@ -749,7 +764,7 @@ import {
   type AgentStartAuthority, type FlowsafeDurableAgent,
 } from '@proofoftech/flowsafe/agent-runner';
 import {
-  createWorkflowRemoteStepPreRoute, type AgentThreadDispatchTopology,
+  createWorkflowRemoteStepPreRoute, type AgentThreadDispatchTopology, type WorkflowRemoteStepControls,
 } from '@proofoftech/flowsafe/agent-host';
 // @ts-expect-error internal context capture is not a root export
 import type { captureActorContext as RootCapture } from '@proofoftech/flowsafe';
@@ -862,7 +877,7 @@ createFlowsafeWorker(workerConfig);
 createFlowsafeWorker({ ...workerConfig, mutationEpoch: 0 });
 createFlowsafeWorker({ ...workerConfig, beforeStart: legacyWorkerHook });
 declare const remoteStepJournal: RemoteStepJournal;
-declare const remoteStepDispatch: AgentThreadDispatchTopology;
+declare const remoteStepDispatch: AgentThreadDispatchTopology & WorkflowRemoteStepControls;
 createFlowsafeWorker({ ...workerConfig, preRoutes: createWorkflowRemoteStepPreRoute(remoteStepJournal, remoteStepDispatch) });
 void [contextInput, doContextInput, legacyDoInput, legacyRouterHook, routerPolicyResult, workerPolicyResult];
 const onPrepared = (execution: RunExecutionIdentity): void => { void execution.startToken; };
@@ -1452,6 +1467,7 @@ const workflowJournal = new doRunner.RemoteStepJournal({
   deploymentId: 'packedremote', tablePrefix: '', allowedToolIds: ['unused'],
   verifyCompletion: async () => { throw new Error('agent completion unavailable'); },
   verifyWorkflowCompletion: async () => undefined,
+  maxDispatchEpochs: 2, hostHeldClose: true,
 });
 await workflowJournal.initialize();
 const workflowOwners = new approvals.D1ResourceOwnershipStore(workflowBinding);
@@ -1459,9 +1475,12 @@ class PackedRemoteRunner extends doRunner.DurableObjectRunner {
   build() { return workflowApp.runtime; }
   runOwnership() { return workflowOwners; }
   async workflowRemoteSteps() { return workflowJournal; }
+  runLifecycle() { return { abandonApprovals: async () => undefined }; }
+  workflowRemoteStepHost() { return { notifyClosePending: async () => undefined }; }
 }
-const workflowRunner = new PackedRemoteRunner({ ...durableKeyValueStorageFixture().state, id: { name: 'packed-remote:packed-run' } }, { DB: workflowBinding, DEPLOYMENT_TENANT: 'packedremote', DEPLOYMENT_IDENTITY_SECRET: 'packed-workflow-deployment-secret-0001' });
-const workflowTopology = hostKit.createDoRunTopology({ idFromName: name => name, get: () => ({ fetch: (url, init) => workflowRunner.fetch(new Request(url, init)) }) }, 'packed-workflow-deployment-secret-0001');
+const packedRemoteRunner = (runId) => new PackedRemoteRunner({ ...durableKeyValueStorageFixture().state, id: { name: 'packed-remote:' + runId } }, { DB: workflowBinding, DEPLOYMENT_TENANT: 'packedremote', DEPLOYMENT_IDENTITY_SECRET: 'packed-workflow-deployment-secret-0001' });
+const workflowRunners = new Map(['packed-run', 'packed-held-run'].map((runId) => ['packed-remote:' + runId, packedRemoteRunner(runId)]));
+const workflowTopology = hostKit.createDoRunTopology({ idFromName: name => name, get: (name) => ({ fetch: (url, init) => workflowRunners.get(name).fetch(new Request(url, init)) }) }, 'packed-workflow-deployment-secret-0001');
 const workflowPrincipal = { kind: 'human', id: 'packed-owner', role: 'operator' };
 const workflowStarted = await workflowTopology.start({ workflowId: 'packed-remote', runId: 'packed-run', inputData: {}, principal: workflowPrincipal });
 assert.equal(workflowStarted.status, 'suspended');
@@ -1475,6 +1494,17 @@ assert.equal(workflowApplied.kind, 'applied');
 assert.deepEqual(workflowApplied.summary.result, { answer: 42 });
 assert.equal((await workflowTopology.resumeWorkflowRemoteStep('packed-remote', 'packed-run', workflowInvocation.invocationId, workflowPrincipal)).kind, 'already-applied');
 assert.equal(workflowEffects, 1);
+await workflowTopology.start({ workflowId: 'packed-remote', runId: 'packed-held-run', inputData: {}, principal: workflowPrincipal });
+const heldInvocation = await workflowJournal.registerWorkflow({ targetKind: 'workflow', deploymentId: 'packedremote', tablePrefix: '', workflowId: 'packed-remote', runId: 'packed-held-run' }, Date.now() + 60_000, workflowPrincipal);
+const heldPermit = await workflowJournal.issuePermit(heldInvocation.invocationId, 30_000);
+assert.equal((await workflowJournal.consumePermit(heldPermit)).kind, 'accepted');
+assert.equal((await workflowJournal.fenceDispatchEpoch({ invocationId: heldInvocation.invocationId, dispatchEpoch: 1, permitGeneration: heldPermit.generation, fenceDigest: 'd'.repeat(64) })).kind, 'fenced');
+const heldTerminate = await workflowTopology.terminate('packed-remote', 'packed-held-run', workflowPrincipal);
+assert.deepEqual(heldTerminate.closePending.invocations.map(({ invocationId }) => invocationId), [heldInvocation.invocationId]);
+const heldSettlement = { digest: 'c'.repeat(64), invocations: [{ invocationId: heldInvocation.invocationId, permitGeneration: heldPermit.generation, outcome: 'cancel' }] };
+const settleHeld = () => workflowTopology.settleWorkflowRemoteStepClose('packed-remote', 'packed-held-run', heldInvocation.invocationId, heldSettlement, workflowPrincipal);
+assert.deepEqual(await settleHeld(), { kind: 'committed', status: 'cancelled', settlementDigest: heldSettlement.digest });
+assert.equal((await settleHeld()).kind, 'replay');
 observer.register(workflow);
 const initial = await observer.authoritativeStartState(workflow.id, repairExecution.runId);
 assert.equal(initial.kind, 'initial');

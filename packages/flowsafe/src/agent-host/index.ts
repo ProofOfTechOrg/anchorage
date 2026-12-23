@@ -65,6 +65,7 @@ export {
   type RemoteStepContinuationReader,
   type RemoteStepDispatchReader,
   type RemoteStepDispatchTicket,
+  type WorkflowRemoteStepControls,
   type WorkflowRemoteStepDispatchReader,
   type WorkflowRemoteStepDispatchTicket,
 } from './thread-topology.js';

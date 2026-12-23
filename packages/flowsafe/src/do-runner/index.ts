@@ -273,9 +273,31 @@ export {
   type RemoteStepCloseNotifier,
   type WorkflowRemoteStepHost,
 } from './remote-step-close-notice.js';
+export {
+  type HeldCloseInvocation,
+  MAX_REMOTE_STEP_DISPATCH_EPOCHS,
+  REMOTE_STEP_CONTROL_REFUSALS,
+  REMOTE_STEP_CUSTODY_TRIGGER,
+  REMOTE_STEP_EPOCH_TABLE,
+  REMOTE_STEP_HELD_WORKFLOW_TABLE,
+  REMOTE_STEP_HOLD_TABLE,
+  type RemoteClosePendingNotice,
+  type RemoteClosePendingNotifier,
+  type RemoteCloseSettlement,
+  type RemoteCloseSettlementResult,
+  type RemoteStepCloseBlocker,
+  type RemoteStepCloseReader,
+  type RemoteStepControlRefusalCode,
+  type RemoteStepDispatchEpoch,
+  type RemoteStepHold,
+  type RemoteStepHoldOutcome,
+  type RemoteStepSettlingOutcome,
+  type RunClosePending,
+} from './remote-step-control.js';
 export { createRemoteStepExpirySweep } from './remote-step-expiry.js';
 export {
   type RemoteStepAddress,
+  type RemoteStepAwaitingHostListener,
   type RemoteStepExpirySettlement,
   type RemoteStepExpirySweepResult,
   type RemoteStepInvocation,
@@ -289,6 +311,7 @@ export {
   type WorkflowRemoteStepResumeResult,
 } from './remote-step-journal.js';
 export type {
+  RunCloseHold,
   RunEconomicOperation,
   RunLifecyclePrincipal,
   RunLifecycleState,
@@ -297,6 +320,7 @@ export type {
   RunTerminalErrorEnvelope,
   RunTerminalStatus,
 } from './run-lifecycle.js';
+export { RunCloseRefusedError } from './run-lifecycle.js';
 export { RUN_LINEAGE_CONTEXT_KEY } from './run-lineage.js';
 export { RUN_REQUESTER_HEADER, type RunRequester } from './run-requester.js';
 export type {
@@ -307,6 +331,7 @@ export type {
   RecoveredStart,
   RequestContextProvider,
   ResumeRunOptions,
+  RunCloseGuard,
   RunLeg,
   RunLifecycleBlockedReason,
   RunLifecycleCas,
