@@ -204,6 +204,20 @@ features. The stored-cancel fix is a separate pull request and can ship alone.
   the sweep throws its first settlement failure.
   Rejected: returning the failure in the result, because the maintenance
   status records only a sweep that throws.
+- **D-14a. The sweep leaves out a run with any stored intent, not only one with
+  `closeHold`.** The two are separate writes. If a cancel accepted before the
+  invocation's deadline stops between them, a sweep after the deadline would
+  report the invocation, and the host would hold it and resolve it with an
+  `expire-*` outcome. The close would then list it with `expired: false`, and a
+  host that answers with `cancel` would get `RUN_CLOSE_SETTLEMENT_MISMATCH`
+  every time (D-23). The run object finishes a stored intent and names the
+  invocation itself.
+  The reverse order, a cancel accepted after the report, needs no new rule. A
+  hold resolved before the custody read leaves nothing for the close to wait
+  for. A hold that is open at that read is listed, and the close accepts the
+  outcome recorded on the hold whatever `expired` says. The host documentation
+  tells the host to send that outcome.
+  Rejected: accepting an outcome other than the hold's, because it breaks D-23.
 - **D-15. `awaitingHost` starts each page at a random invocation id and wraps
   around.** Ids are random UUIDs, so every row is reported in time and no
   cursor has to be stored. Rejected: always the oldest rows, because more than
@@ -1374,7 +1388,7 @@ settled that is not. Also:
   held rows fill every page and starve the others.
 - `awaitingHost` is a separate query: rows that await the host, without an
   unresolved hold, whose deadline has passed or whose run is terminal or
-  absent, and whose run has no `closeHold`. Order by invocation id from a
+  absent, and whose run has no `transitionIntent` (D-14a). Order by invocation id from a
   random UUID, wrapping around once, at most `limit`. The host holds and
   resolves each; after an earlier `finalize` it resolves directly. With
   effective `hostHeldClose`, `settleExpiredInvocations` runs this query even
@@ -1445,8 +1459,8 @@ A close-pending run stays in `runs`, and its invocations in `remote-steps`.
   runs, so an agent cancel that stopped after its intent still needs a repeated
   terminate.
 - **A cancel stored before the upgrade on a run without a deadline.** No sweep
-  selects it. A repeated terminate finishes it. It stays visible under `runs`
-  in the drain inventory.
+  selects it, and `awaitingHost` leaves it out (D-14a). A repeated terminate
+  finishes it. It stays visible under `runs` in the drain inventory.
 - **Holding runs that end as `failed` or `success`.** D-14.
 - **Cancelling children while the parent is close-pending.** It needs a cascade
   without a commit, and its retry record ends after 24 hours.
@@ -1489,7 +1503,7 @@ Files are under `packages/flowsafe/src/`. "Clock" means a controlled clock.
 | 8 | Late results | same file → epoch n before n + 1 is consumed, after it, and after n + 1's result, each with equal and different bytes; in the first case the result is readable and resumable |
 | 9 | Holds | same file → each blocked action refused; a result accepted and not resumable; every cell of the `resolveHold` table; a settling outcome refused while the run can use the recorded result, and accepted with `resultRecorded` once it cannot; a second resolution that contradicts a `close` row, and a close settlement that contradicts a settled hold, refused; replay and conflict; `readHold` by an earlier generation; `register` repeated for a held invocation returns the stored row; no hold after a `close` row |
 | 10 | Custody | same file → with the option, expiry and closed-run settlement leave a consumed invocation and settle its neighbors, and no close notice names it; an expiry sweep between a recorded `cancel` and the run's commit stores `terminal-not-success`; without it, today's result |
-| 11 | `awaitingHost` | same file → deadline passed on a run without one; run `failed` with a parallel step in custody; run closed by 0.39.0's SQL; close-pending runs left out; more than `limit` rows are all reported over repeated calls; another row that never settles: `onAwaitingHost` gets the list and the sweep throws that failure |
+| 11 | `awaitingHost` | same file → deadline passed on a run without one; run `failed` with a parallel step in custody; run closed by 0.39.0's SQL; close-pending runs and runs with an intent but no `closeHold` left out; more than `limit` rows are all reported over repeated calls; another row that never settles: `onAwaitingHost` gets the list and the sweep throws that failure |
 | 12 | Older and mixed writers | same file → 0.39.0's expiry SQL, run verbatim, aborts on a held row and on custody; a journal built without the option on a database with the custody trigger refuses a result on a closing run |
 | 13 | Sweep progress | same file → more than `limit` held expired rows do not hide later rows |
 | 14 | Inventory | `do-runner/inventory.test.ts` → a held row past its deadline is `work`; epoch 1 fenced and epoch 2 unconsumed on a `failed` run is `work`; a database without the new tables reads; `do-runner/mastra-schema-guard.test.ts` includes both tables |
