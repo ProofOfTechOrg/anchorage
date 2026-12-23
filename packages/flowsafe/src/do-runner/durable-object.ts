@@ -9,9 +9,10 @@
 // (idFromName(`${workflowId}:${runId}`)) makes those locks authoritative,
 // since all traffic for a run lands on one instance. The object's alarm is
 // reserved for settling a run whose execution leg stopped mid-step, for
-// recovering run-owner claims that outlive an interrupted start, and for the
-// per-suspension deadlines of this run (suspension-deadline.ts); the duties
-// share one wake, armed at the earliest due time.
+// recovering run-owner claims that outlive an interrupted start, for the
+// per-suspension deadlines of this run (suspension-deadline.ts), and for the
+// host's close notices (remote-step-close-notice.ts); the duties share one
+// wake, armed at the earliest due time.
 
 import { AnswersInvalidError } from '../answer-schema.js';
 import type {
@@ -105,6 +106,13 @@ import {
   supersedeOpenQuestions,
   supersedeQuestion,
 } from './questions.js';
+import {
+  REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS,
+  REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS,
+  type RemoteStepCloseNotifier,
+  type WorkflowRemoteStepHost,
+  waitForSignal,
+} from './remote-step-close-notice.js';
 import {
   RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_RESULT_KEY,
@@ -343,6 +351,15 @@ const QUESTION_RECOVERY_KEY = 'flowsafe:question-recovery:v1';
 const PARENT_NOTIFY_KEY = 'flowsafe:parent-notify:v1';
 const CHILD_CASCADE_KEY = 'flowsafe:child-cascade:v1';
 const CHILD_RUN_RETRY_LIMIT_MS = 86_400_000;
+const REMOTE_STEP_CLOSE_KEY = 'flowsafe:remote-step-close:v1';
+
+interface RemoteStepCloseDelivery {
+  workflowId: string;
+  runId: string;
+  startedAt: number;
+  nextAttemptAt: number;
+  attempts: number;
+}
 
 interface ParentNotice {
   workflowId: string;
@@ -628,6 +645,16 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     _env: TEnv,
     _runtime: RunnerRuntime,
   ): Promise<WorkflowRemoteStepContinuationReader | undefined> {
+    return undefined;
+  }
+
+  /**
+   * Callbacks into the host's record of remote work. With `notifyClosed`, the
+   * alarm reports each remote-step invocation that closing the run settled.
+   */
+  protected workflowRemoteStepHost(
+    _env: TEnv,
+  ): WorkflowRemoteStepHost | undefined {
     return undefined;
   }
 
@@ -1723,6 +1750,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     if (settling) {
       try {
+        await this.#stageRemoteStepClose(workflowId, runId);
         const failed = await runtime.failChildAwaitResume(
           workflowId,
           runId,
@@ -1875,6 +1903,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     summary: RunSummary,
   ): Promise<RunSummary> {
     if (!hasInvalidChildAwait(summary)) return summary;
+    await this.#stageRemoteStepClose(workflowId, summary.runId);
     const failed = await this.#ensureRuntime().failInvalidChildAwait(
       workflowId,
       summary.runId,
@@ -2717,15 +2746,136 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     return this.#workflowRemoteReader;
   }
 
+  #remoteStepCloseNotifier(): RemoteStepCloseNotifier | undefined {
+    const host = this.workflowRemoteStepHost(this.env);
+    return host?.notifyClosed?.bind(host);
+  }
+
+  async #stageRemoteStepClose(
+    workflowId: string,
+    runId: string,
+  ): Promise<void> {
+    const storage = this.state?.storage;
+    if (!storage || !this.#remoteStepCloseNotifier()) return;
+    if ((await storage.get(REMOTE_STEP_CLOSE_KEY)) !== undefined) return;
+    const now = Date.now();
+    const nextAttemptAt = now + SUSPENSION_DEADLINE_ARM_FLOOR_MS;
+    // The wake settles and delivers if the object stops after writing the record.
+    await this.#armNextAlarm(nextAttemptAt);
+    await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+      workflowId,
+      runId,
+      startedAt: now,
+      nextAttemptAt,
+      attempts: 0,
+    });
+  }
+
+  async #sendRemoteStepCloseNotice(): Promise<void> {
+    const storage = this.state?.storage;
+    const delivery = await storage?.get<RemoteStepCloseDelivery>(
+      REMOTE_STEP_CLOSE_KEY,
+    );
+    if (!storage || !delivery || delivery.nextAttemptAt > Date.now()) return;
+    const { workflowId, runId } = delivery;
+    this.#assertRunIdentity(workflowId, runId);
+    const abandon = async (error?: unknown) => {
+      await storage.delete(REMOTE_STEP_CLOSE_KEY);
+      console.error(
+        JSON.stringify({
+          type: 'remote-step-close-notice-abandoned',
+          workflowId,
+          runId,
+          ...(error === undefined ? {} : { error: errorMessageOf(error) }),
+        }),
+      );
+    };
+    let expiresAt = delivery.startedAt + REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+    try {
+      const reader = await this.#resolveWorkflowRemoteReader(
+        this.#ensureRuntime(),
+      );
+      if (!reader) {
+        await storage.delete(REMOTE_STEP_CLOSE_KEY);
+        return;
+      }
+      const notifyClosed = this.#remoteStepCloseNotifier();
+      if (!notifyClosed)
+        throw new Error('remote step close callback is not configured');
+      if (
+        !reader.settleClosedRunInvocations ||
+        !reader.readCloseNotice ||
+        !reader.acknowledgeCloseNotice
+      )
+        throw new Error('remote step reader cannot deliver close notices');
+      await reader.settleClosedRunInvocations(workflowId, runId, {
+        closeNotices: true,
+      });
+      const notice = await reader.readCloseNotice(workflowId, runId);
+      if (!notice) {
+        await storage.delete(REMOTE_STEP_CLOSE_KEY);
+        return;
+      }
+      expiresAt =
+        Math.max(...notice.invocations.map(({ settledAt }) => settledAt)) +
+        REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS;
+      const now = Date.now();
+      if (now >= expiresAt) {
+        await abandon();
+        return;
+      }
+      const signal = AbortSignal.timeout(
+        Math.min(REMOTE_STEP_CLOSE_CALL_TIMEOUT_MS, expiresAt - now),
+      );
+      await waitForSignal(notifyClosed(notice, signal), signal);
+      await reader.acknowledgeCloseNotice(notice);
+      if (await reader.readCloseNotice(workflowId, runId))
+        await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+          ...delivery,
+          attempts: 0,
+          nextAttemptAt: Date.now() + SUSPENSION_DEADLINE_ARM_FLOOR_MS,
+        });
+      else await storage.delete(REMOTE_STEP_CLOSE_KEY);
+    } catch (error) {
+      const now = Date.now();
+      if (
+        error instanceof RemoteStepSettlementFencedError ||
+        isExecutionFenceRefusal(error)
+      ) {
+        await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+          ...delivery,
+          nextAttemptAt: now + RUN_OWNER_RECOVERY_DELAY_MS,
+        });
+        return;
+      }
+      if (now >= expiresAt) {
+        await abandon(error);
+        return;
+      }
+      const attempts = delivery.attempts + 1;
+      await storage.put<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY, {
+        ...delivery,
+        attempts,
+        nextAttemptAt: childRunRetryAt(now, attempts, expiresAt),
+      });
+      console.error('remote step close notice failed', error);
+    }
+  }
+
   async #settleClosedRunInvocationsBestEffort(
     workflowId: string,
     runId: string,
   ): Promise<void> {
     try {
+      await this.#stageRemoteStepClose(workflowId, runId);
       const reader = await this.#resolveWorkflowRemoteReader(
         this.#ensureRuntime(),
       );
-      await reader?.settleClosedRunInvocations?.(workflowId, runId);
+      if (this.#remoteStepCloseNotifier())
+        await reader?.settleClosedRunInvocations?.(workflowId, runId, {
+          closeNotices: true,
+        });
+      else await reader?.settleClosedRunInvocations?.(workflowId, runId);
     } catch (error) {
       const log = JSON.stringify({
         type: 'remote-step-run-close-settlement-error',
@@ -2792,6 +2942,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
     }
     if (result.summary.parentRunId)
       await this.#stageParentNotice(workflowId, runId, result.cleanup.revision);
+    await this.#stageRemoteStepClose(workflowId, runId);
     const summary = await runtime.completeTerminalCleanup(
       workflowId,
       runId,
@@ -2938,9 +3089,15 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       ?.nextAttemptAt;
     const cascadeDue = (await storage.get<ChildCascade>(CHILD_CASCADE_KEY))
       ?.nextAttemptAt;
-    const recoveryTimes = [recoveryDue, noticeDue, cascadeDue].filter(
-      (time): time is number => time !== undefined,
-    );
+    const remoteCloseDue = (
+      await storage.get<RemoteStepCloseDelivery>(REMOTE_STEP_CLOSE_KEY)
+    )?.nextAttemptAt;
+    const recoveryTimes = [
+      recoveryDue,
+      noticeDue,
+      cascadeDue,
+      remoteCloseDue,
+    ].filter((time): time is number => time !== undefined);
     const due = nextDutyAlarmAt(
       suspensionDueAt,
       recoveryTimes.length === 0 ? undefined : Math.min(...recoveryTimes),
@@ -4744,6 +4901,11 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
       } catch (error) {
         console.error('child settlement notice recovery failed', error);
       }
+      try {
+        await this.#sendRemoteStepCloseNotice();
+      } catch (error) {
+        console.error('remote step close notice recovery failed', error);
+      }
       const converged = await this.#runDueSuspensionDeadline(Date.now());
       // A duty that converged nothing has no arm to compute: the watchdog set
       // at the top of this body IS the cadence it falls back to, and re-arming
@@ -6028,18 +6190,7 @@ async function waitForChildCall<T>(
   call: Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (!signal) return call;
-  let onAbort: () => void = () => {};
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([call, aborted]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
+  return signal ? waitForSignal(call, signal) : call;
 }
 
 /** The run-channel wire frame containing the authoritative RunSummary. */

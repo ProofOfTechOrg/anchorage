@@ -204,7 +204,7 @@ A refused request returns `503` with `reason.code: 'EXECUTION_FENCED'` and the c
 
 #### Draining a 0.31.0 runner
 
-Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps` or `abandoned-start-reservations` categories.
+Read categories and classes from the deployed runner's `GET /admin/inventory` index. Require `class === 'work'` categories to have no blocking rows. Standing and informational categories can remain. A 0.31.0 runner returns `400 unknown inventory category` if queried for the later `expired-remote-steps`, `pending-remote-step-close-notices`, `undelivered-remote-step-close-notices` or `abandoned-start-reservations` categories.
 
 For a 0.31.0 inventory, import `classifyLegacyDrainRow` from `@proofoftech/flowsafe/host-kit/maintenance-capability`. In each sweep, collect the run IDs from the second element of the `key` in every page of `runs`. Include every deployment whose storage prefix shares the database. Pass `{ runIds, coversEveryPrefix: true }` as `liveRuns` only when that sweep covers them all. Pass the observed version, category, entry, and current time in milliseconds to the classifier. Keep every `blocking` row in the drain proof.
 
@@ -438,6 +438,37 @@ The resume lease permits one engine admission. If a process stops after admissio
 
 After termination or timeout cleanup, including cleanup during recovery, the Durable Object calls the reader’s optional `settleClosedRunInvocations` hook. A hook failure leaves the run closed. The `remoteStepExpiry` duty can settle invocations without a result once their deadlines elapse. It can settle a retained workflow result as soon as the run is terminal or its snapshot is absent, preserving the result for audit.
 
+#### Notify the host when an invocation closes
+
+A host that keeps its own record of remote work can receive each settlement. Override `workflowRemoteStepHost` on the runner and return an object with `notifyClosed(notice, signal)`. Pass the same object as `host` to `createRemoteStepExpirySweep`. A host without the callback stores no notice, creates no notice table and arms no extra alarm.
+
+Closing a run proceeds in this order:
+
+1. The Durable Object arms its alarm and stores a delivery record.
+2. The terminal state commits, then cleanup completes. A child wait that fails has no cleanup step.
+3. The journal settles the run’s open invocations and stores one notice row for each, in one D1 transaction.
+4. The alarm repeats step 3, which covers a settlement that never ran, then calls `notifyClosed`.
+5. When the callback resolves, the acknowledgement deletes the rows.
+
+The terminate or deadline request never waits for the callback. Losing any response repeats a later step without losing the notice:
+
+| Lost after | Result |
+| --- | --- |
+| Terminal commit or cleanup | The alarm settles the invocations and delivers the notice. |
+| Settlement transaction | The rows are stored, so the alarm delivers them with the original prior status. |
+| Callback accepted by the host | The alarm delivers the same notice again. |
+| Acknowledgement | If the rows were deleted, nothing is delivered again. Otherwise the alarm delivers the same notice again. |
+
+Delivery is at least once. Make the callback idempotent on `invocationId` and `writeGeneration`, and keep those keys for at least `REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS`, which is 24 hours. The run’s Durable Object holds its operation lock during the call, so the callback must not wait for a request to the same run. The call is abandoned after 25 seconds and retried with a delay that starts at one minute and grows to eight.
+
+The expiry sweep also stores a notice with each settlement it commits, then delivers pending notices. A run that ends through its own leg, by success or failure, does not settle its invocations from the Durable Object, so the sweep is what reports them. That notice arrives after the invocation’s own deadline plus up to one `remoteStepExpiryIntervalMs`; a retained workflow result needs only the next sweep. Without a configured sweep, those invocations produce no notice. The sweep and the alarm can both deliver one notice.
+
+`runStatus` is the run’s status at settlement. It is nonterminal when an invocation passed its own deadline in a run that is still open, and absent when the run’s snapshot is gone. `permitConsumed` states whether an executor may have run the effect.
+
+Retries stop 24 hours after the settlement. The row then stays in D1 and moves from `pending-remote-step-close-notices` to `undelivered-remote-step-close-notices` in the drain inventory. A Durable Object that gives up logs `remote-step-close-notice-abandoned`. No notice is delivered while the execution fence refuses settlement, and that refusal does not extend the 24 hours for a row already stored.
+
+An invocation with an unresolved notification operation is not settled by either path and produces no notice.
+
 ### Snapshot provenance
 
 Flowsafe stores trusted run provenance under reserved request-context keys in the same authoritative snapshot as the workflow state. Provenance records the initiating actor, a per-leg attempt token, and a monotonic ordinal per run and step:
@@ -453,7 +484,7 @@ The optional `flowsafe.runLifecycle` record stores deadlines, trusted economic-s
 
 Economic settlement projections enter through internal `StartRunOptions.economicOperations` or `ResumeRunOptions.economicOperations`. The host fixes them at the execution-leg boundary before the leg becomes cancellable. Public HTTP bodies cannot supply them. The runtime exposes no dynamic mid-leg mutation because an external snapshot update could race Mastra's own snapshot writes and lose a disputed marker.
 
-The run's Durable Object alarm wakes at the earliest pending recovery, suspension deadline or child-run retry. It can resume a suspended run to deliver a deadline, a stored question answer or child outcomes.
+The run's Durable Object alarm wakes at the earliest pending recovery, suspension deadline, child-run retry or close notice. It can resume a suspended run to deliver a deadline, a stored question answer or child outcomes.
 
 ### Per-suspension deadlines
 
@@ -703,6 +734,8 @@ A valid conditional miss returns `409` with `reason.code: 'FENCE_CAS_CONFLICT'`,
 `expired-remote-steps` reports failed invocations with a `deadline-expired` or `terminal-not-success` outcome, including those with retained results. It also shows open, unconsumed invocations without a result whose deadline has elapsed and whose run is terminal or absent in the inventory’s table prefix. An expired invocation with a consumed permit or a live run remains `remote-steps` work until settlement. Invocations with an unresolved notification operation and outcomes of `advanced-without-proof` remain work.
 
 When expiry settles an invocation for a suspended workflow with no run deadline, the maintenance log records `remote-step-expired-run-suspended`. The workflow still appears under `runs`. Terminate it to clear that remaining work.
+
+`pending-remote-step-close-notices` lists settlements that the host has not acknowledged and that are still retried. A callback that keeps failing can hold a drain open for up to 24 hours. After that the rows appear under `undelivered-remote-step-close-notices`, which does not block a drain; reconcile them with the host’s record.
 
 `pending-notifications` lists every pending notification, due or not yet due, and reports the not-yet-due count as `notDue`. A notification scheduled for later keeps a drain unproven until it leaves the pending status (delivered or discarded) or is deleted; rescheduling alone does not clear it. A pending row carrying neither `deliverAt` nor `summaryAt` leaves through a direct write or deletion because no dispatch pass selects it and retention does not remove pending rows.
 

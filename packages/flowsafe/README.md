@@ -212,6 +212,19 @@ Use `RemoteStepJournal.settleExpiredInvocation(invocationId)` for one invocation
 
 Configure the `remoteStepExpiry` maintenance duty to sweep the journal. See the [maintenance configuration](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/deployment-reference.md#alarm-driven-maintenance) and [drain inventory](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#http-surface-inside-the-object).
 
+To hear about each invocation that a closing run or the sweep settles, override `workflowRemoteStepHost` on the runner and pass the same object to the sweep:
+
+```typescript
+const remoteStepHost: WorkflowRemoteStepHost = {
+  async notifyClosed(notice, signal) {
+    await releaseRemoteWork(notice.runId, notice.invocations, { signal });
+  },
+};
+const tick = createRemoteStepExpirySweep({ journal, host: remoteStepHost });
+```
+
+Delivery is at least once for 24 hours, so make the callback idempotent on `invocationId` and `writeGeneration`. A call to `settleExpiredInvocation` or `settleExpiredInvocations` of your own stores a notice only with `closeNotices: true`. See [the delivery order and its delays](https://github.com/ProofOfTechOrg/anchorage/blob/main/docs/do-runner-design.md#notify-the-host-when-an-invocation-closes).
+
 ### Time out one suspension
 
 A suspended step can carry its own deadline. It arms one by adding the reserved `SUSPENSION_DEADLINE_PAYLOAD_KEY` to the payload it passes to Mastra's `suspend()`. When the deadline elapses before the awaited signal arrives, the run's own Durable Object resumes that step with a payload the step can tell apart from a real signal. `createStep` below is the import-swapped factory `init()` returns:
