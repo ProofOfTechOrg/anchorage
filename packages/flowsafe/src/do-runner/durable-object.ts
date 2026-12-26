@@ -5605,6 +5605,7 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
           trigger: marker.trigger,
         }),
       );
+      await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
     } else if (settled.kind === 'transition') {
       const owner = await this.runOwnership(this.env).owner('run', runId);
       summary = await this.#finalizeTerminal(
@@ -5638,6 +5639,8 @@ export abstract class DurableObjectRunner<TEnv = unknown> {
         runId,
       );
       if (current) {
+        if (isTerminalRunStatus(current.status))
+          await this.#settleClosedRunInvocationsBestEffort(workflowId, runId);
         await this.#reconcileQuestions(workflowId, current);
         if (marker.trigger !== 'start')
           await this.#recordRunEnd(workflowId, current);
