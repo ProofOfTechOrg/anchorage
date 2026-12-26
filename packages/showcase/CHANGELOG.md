@@ -1,5 +1,12 @@
 # showcase
 
+## 0.0.47
+
+### Patch Changes
+
+- Updated dependencies [fd322ed]
+  - @proofoftech/flowsafe@0.42.0
+
 ## 0.0.46
 
 ### Patch Changes
