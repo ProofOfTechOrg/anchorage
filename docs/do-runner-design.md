@@ -438,9 +438,31 @@ After the private result operation retains verified bytes, call `POST /_flowsafe
 
 Ordinary `/resume` refuses the reserved envelope. A successful private resume returns `{kind:'applied', invocationId, summary}`. A later call returns `{kind:'already-applied', invocationId}` without executing again, including after terminal ownership cleanup when retained start authority still verifies. A present conflicting owner refuses the request.
 
-The resume lease permits one engine admission. If a process stops after admission without a matching persisted outcome witness, the invocation stays `resuming` and remains in drain inventory until its lease has expired and its run has ended. It then settles as `applied` if the run succeeded, or as `failed` with `terminal-not-success` otherwise. While the run is open, terminate it to clear the invocation. An invocation whose run snapshot is gone stays `resuming`, because nothing shows whether its result was applied. Neither an expired lease, a fresh isolate nor an unchanged suspension authorizes replay. The private route returns an error while the invocation is unresolved. General automatic Mastra continuation recovery is unsupported.
+The resume lease permits one engine admission. If a process stops after admission without a matching persisted outcome witness, the invocation stays `resuming` and remains in drain inventory until its lease has expired and its run has ended. It then settles by what the run’s snapshot shows about its result, as described below. Neither an expired lease, a fresh isolate nor an unchanged suspension authorizes replay. The private route returns an error while the invocation is unresolved. General automatic Mastra continuation recovery is unsupported.
 
-After termination or timeout cleanup, including cleanup during recovery, and when recovery finds that a run ended with an interrupted leg, the Durable Object calls the reader’s optional `settleClosedRunInvocations` hook. A hook failure leaves the run closed. The `remoteStepExpiry` duty can settle invocations without a result once their deadlines elapse. It can settle a retained workflow result as soon as the run is terminal or its snapshot is absent, preserving the result for audit. The duty also settles each `resuming` workflow invocation whose lease has expired and whose run is terminal, including those left by an earlier version. A lease that has not expired belongs to a resume that can still record its own outcome, so the invocation waits for a later pass.
+The snapshot keeps the last resume data of each step. A `resuming` invocation whose lease has expired and whose run has ended settles by that evidence, not by the run’s status:
+
+| Evidence in the ended run’s snapshot | Record |
+| --- | --- |
+| The step’s resume data names this invocation | `settled` with `applied`, also when the run ended without success |
+| The step never left the suspension that the invocation belongs to | `failed` with `terminal-not-success` |
+| The step’s own suspension deadline was the next resume of that suspension | `failed` with `terminal-not-success`, also when the run succeeded |
+| Anything else | None: the invocation stays `resuming` |
+
+`applied` means that the engine started the step with the result. It does not mean that the step completed. `terminal-not-success` on a `resuming` invocation means that the run’s stored state never took the result. A workflow whose `shouldPersistSnapshot` filters out running snapshots does not store the start of a step, so a step that was interrupted with the result can also appear never to have left its suspension.
+
+An invocation stays `resuming`, and stays in the `remote-steps` drain inventory, when the evidence is missing or can be read either way:
+
+- The step was resumed again, or a loop started it again, after this result could have been applied. The later execution replaces the earlier resume data.
+- An ordinary `/resume` continued the step, or the step’s `resumeSchema` drops the invocation id. The two look the same in the snapshot. Keep `invocationId` in the schema for the reserved envelope.
+- The engine canceled the step before it executed.
+- The run’s snapshot is gone, or belongs to another start of the same run id.
+
+While the run is open, terminate it so that the invocation can settle. After the run has ended, the snapshot no longer changes and nothing in Flowsafe clears an undecided invocation.
+
+If the object survives the resume, it records the outcome from the resumed leg instead: `applied` when the run succeeded or suspended again, and `terminal-not-success` when the run ended without success in that leg, even if the step took the result.
+
+After termination or timeout cleanup, including cleanup during recovery, and when recovery finds that a run ended with an interrupted leg, the Durable Object calls the reader’s optional `settleClosedRunInvocations` hook. A hook failure leaves the run closed. The `remoteStepExpiry` duty can settle invocations without a result once their deadlines elapse. It can settle a retained workflow result as soon as the run is terminal or its snapshot is absent, preserving the result for audit. The duty also settles each `resuming` workflow invocation whose lease has expired, whose run is terminal and whose evidence decides the outcome, including those left by an earlier version. A lease that has not expired belongs to a resume that can still record its own outcome, so the invocation waits for a later pass.
 
 #### Notify the host when an invocation closes
 
@@ -467,7 +489,7 @@ The terminate or deadline request never waits for the callback. If the object st
 
 Delivery is at least once. Make the callback idempotent on `invocationId` and `writeGeneration`, and keep those keys for at least `REMOTE_STEP_CLOSE_NOTICE_WINDOW_MS`, which is 24 hours. The run’s Durable Object holds its operation lock during the call, so the callback must not wait for a request to the same run. The call is abandoned after 25 seconds and retried with a delay that starts at one minute and grows to eight.
 
-The expiry sweep also stores a notice with each settlement it commits, then delivers pending notices. A run that ends through its own leg, by success or failure, does not settle its invocations from the Durable Object, so the sweep is what reports them. A run that recovery finds ended after its leg was interrupted settles them from the Durable Object. The sweep’s notice arrives after the invocation’s own deadline plus up to one `remoteStepExpiryIntervalMs`; a retained workflow result needs only the next sweep, and a `resuming` one the first sweep after its lease expires. A `resuming` invocation that settles as `applied` produces no notice. Without a configured sweep, those invocations produce no notice. The sweep and the alarm can both deliver one notice.
+The expiry sweep also stores a notice with each settlement it commits, then delivers pending notices. A run that ends through its own leg, by success or failure, does not settle its invocations from the Durable Object, so the sweep is what reports them. A run that recovery finds ended after its leg was interrupted settles them from the Durable Object. The sweep’s notice arrives after the invocation’s own deadline plus up to one `remoteStepExpiryIntervalMs`; a retained workflow result needs only the next sweep, and a `resuming` one the first sweep after its lease expires. A `resuming` invocation that settles as `applied`, or stays `resuming`, produces no notice. Without a configured sweep, those invocations produce no notice. The sweep and the alarm can both deliver one notice.
 
 `runStatus` is the run’s status at settlement. It is nonterminal when an invocation passed its own deadline in a run that is still open, and absent when the run’s snapshot is gone. `permitConsumed` states whether an executor may have run the effect.
 

@@ -481,12 +481,15 @@ class TestRunner extends DurableObjectRunner<TestEnv> {
 async function workflowRemoteFixture({
   retainResult = true,
   completes = false,
+  repeats = false,
   deadlineMs,
   host,
 }: {
   retainResult?: boolean;
   /** Whether the run ends once the remote step resumes. */
   completes?: boolean;
+  /** Whether a loop runs the remote step until it has taken two results. */
+  repeats?: boolean;
   deadlineMs?: number;
   host?: () => WorkflowRemoteStepHost;
 } = {}) {
@@ -503,52 +506,57 @@ async function workflowRemoteFixture({
     },
   );
   const result = z.object({ answer: z.number() });
-  app
-    .createWorkflow({
-      id: 'remote',
-      inputSchema: z.object({}),
-      outputSchema: result,
-    })
-    .then(
-      app.createStep({
-        id: 'execute',
-        inputSchema: z.object({}),
-        outputSchema: result,
-        resumeSchema: z.object({
-          [WORKFLOW_REMOTE_STEP_RESULT_KEY]: z.object({
-            version: z.literal(1),
-            invocationId: z.string(),
-            requestDigest: z.string(),
-            resultJson: z.string(),
-            resultDigest: z.string(),
-          }),
+  const execute = app.createStep({
+    id: 'execute',
+    inputSchema: z.object({}),
+    outputSchema: result,
+    resumeSchema: z.union([
+      z.object({
+        [WORKFLOW_REMOTE_STEP_RESULT_KEY]: z.object({
+          version: z.literal(1),
+          invocationId: z.string(),
+          requestDigest: z.string(),
+          resultJson: z.string(),
+          resultDigest: z.string(),
         }),
-        execute: async ({ resumeData, suspend }) => {
-          if (!resumeData)
-            return suspend({
-              type: 'suspension',
-              remoteStep: {
-                marker: WORKFLOW_REMOTE_STEP_MARKER,
-                request: { input: 'trusted' },
-              },
-            });
-          effects += 1;
-          return result.parse(
-            JSON.parse(resumeData[WORKFLOW_REMOTE_STEP_RESULT_KEY].resultJson),
-          );
-        },
       }),
-    )
-    .then(
-      app.createStep({
-        id: 'next',
-        inputSchema: result,
-        outputSchema: result,
-        execute: async ({ inputData, suspend }) =>
-          completes ? inputData : suspend({ answer: inputData.answer }),
+      z.object({
+        [SUSPENSION_TIMEOUT_RESUME_KEY]: z.object({ step: z.string() }),
       }),
-    )
-    .commit();
+    ]),
+    execute: async ({ resumeData, suspend }) => {
+      if (!resumeData)
+        return suspend({
+          type: 'suspension',
+          remoteStep: {
+            marker: WORKFLOW_REMOTE_STEP_MARKER,
+            request: { input: 'trusted' },
+          },
+        });
+      if (!(WORKFLOW_REMOTE_STEP_RESULT_KEY in resumeData))
+        return { answer: 0 };
+      effects += 1;
+      return result.parse(
+        JSON.parse(resumeData[WORKFLOW_REMOTE_STEP_RESULT_KEY].resultJson),
+      );
+    },
+  });
+  const next = app.createStep({
+    id: 'next',
+    inputSchema: result,
+    outputSchema: result,
+    execute: async ({ inputData, suspend }) =>
+      completes ? inputData : suspend({ answer: inputData.answer }),
+  });
+  const started = app.createWorkflow({
+    id: 'remote',
+    inputSchema: z.object({}),
+    outputSchema: result,
+  });
+  const remote = repeats
+    ? started.dountil(execute, async () => effects >= 2)
+    : started.then(execute);
+  remote.then(next).commit();
   env.runtime = app.runtime;
   const buildJournal = (runtime: RunnerRuntime) =>
     new RemoteStepJournal({
@@ -591,7 +599,7 @@ async function workflowRemoteFixture({
     storage,
   } as unknown as DurableObjectState;
   const runner = new RemoteRunner(state, env);
-  const started = await runner.fetch(
+  const response = await runner.fetch(
     post('/runs', {
       workflowId: 'remote',
       runId: 'remote-run',
@@ -601,34 +609,38 @@ async function workflowRemoteFixture({
   );
   const startWrites = writes.mock.calls.slice();
   writes.mockRestore();
-  expect(started.status).toBe(200);
+  expect(response.status).toBe(200);
   await journal.initialize();
-  const invocation = await journal.registerWorkflow(
-    {
-      targetKind: 'workflow',
-      deploymentId: 'acme',
-      tablePrefix: '',
-      workflowId: 'remote',
-      runId: 'remote-run',
-    },
-    Date.now() + 60_000,
-    OWNER_PRINCIPAL,
-  );
-  const permit = await journal.issuePermit(invocation.invocationId, 30_000);
-  const consumed = await journal.consumePermit(permit);
-  if (consumed.kind !== 'accepted') throw new Error('permit was not won');
-  if (retainResult) {
-    await journal.recordResult(
-      invocation.invocationId,
-      consumed.rawPermit,
-      '{"answer":42}',
-      '{"complete":true}',
+  const invokeRemote = async () => {
+    const invocation = await journal.registerWorkflow(
+      {
+        targetKind: 'workflow',
+        deploymentId: 'acme',
+        tablePrefix: '',
+        workflowId: 'remote',
+        runId: 'remote-run',
+      },
+      Date.now() + 60_000,
+      OWNER_PRINCIPAL,
     );
-  }
+    const permit = await journal.issuePermit(invocation.invocationId, 30_000);
+    const consumed = await journal.consumePermit(permit);
+    if (consumed.kind !== 'accepted') throw new Error('permit was not won');
+    if (retainResult) {
+      await journal.recordResult(
+        invocation.invocationId,
+        consumed.rawPermit,
+        '{"answer":42}',
+        '{"complete":true}',
+      );
+    }
+    return invocation;
+  };
   return {
     runner,
     journal,
-    invocation,
+    invocation: await invokeRemote(),
+    invokeRemote,
     env,
     fence,
     initializeReader,
@@ -639,6 +651,22 @@ async function workflowRemoteFixture({
     effects: () => effects,
     reopen: () => new RemoteRunner(state, env),
   };
+}
+
+/** Resumes with the first result and fails before its settlement is stored. */
+async function resumeAndLoseObject(
+  h: Awaited<ReturnType<typeof workflowRemoteFixture>>,
+) {
+  vi.spyOn(
+    RemoteStepJournal.prototype,
+    'settleWorkflowAfterResume',
+  ).mockRejectedValueOnce(new Error('object lost'));
+  const { invocationId } = h.invocation;
+  const lost = await h.runner.fetch(
+    post('/runs/remote/remote-run/remote-step-resume', { invocationId }),
+  );
+  expect(lost.ok).toBe(false);
+  expect(h.effects()).toBe(1);
 }
 
 async function workflowRemoteDeadline(
@@ -1295,6 +1323,86 @@ describe('workflow remote result continuation', () => {
       invocationId,
     });
     expect(h.effects()).toBe(1);
+  });
+
+  it('settles a result as not applied when the run succeeded by a timeout instead', async () => {
+    const h = await workflowRemoteFixture({ completes: true });
+    const { invocationId } = h.invocation;
+    await h.journal.claimWorkflowResume(invocationId, 60_000);
+    const ended = await h.runtime.resume('remote', 'remote-run', {
+      step: ['execute'],
+      resumeData: { [SUSPENSION_TIMEOUT_RESUME_KEY]: { step: 'execute' } },
+    });
+    expect(ended).toMatchObject({ status: 'success', result: { answer: 0 } });
+
+    await afterLegSilence(() =>
+      h.journal.settleExpiredInvocations({ limit: 1, closeNotices: true }),
+    );
+
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
+    expect(
+      await h.journal.readCloseNotice('remote', 'remote-run'),
+    ).toMatchObject({
+      runStatus: 'success',
+      invocations: [{ invocationId, priorStatus: 'resuming' }],
+    });
+    expect(h.effects()).toBe(0);
+  });
+
+  it('settles a result as applied when the run used it and was terminated later', async () => {
+    const h = await workflowRemoteFixture();
+    const { invocationId } = h.invocation;
+    await resumeAndLoseObject(h);
+    expect(await h.runtime.status('remote', 'remote-run')).toMatchObject({
+      status: 'suspended',
+      suspended: [['next']],
+    });
+    const terminated = await h.runner.fetch(
+      post('/runs/remote/remote-run/terminate', {}),
+    );
+    expect(terminated.status).toBe(200);
+
+    await afterLegSilence(() =>
+      h.journal.settleExpiredInvocations({ limit: 1, closeNotices: true }),
+    );
+
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'settled',
+      settlementOutcome: 'applied',
+    });
+    expect(
+      await h.journal.readCloseNotice('remote', 'remote-run'),
+    ).toBeUndefined();
+  });
+
+  it('keeps a result open when a later iteration of its step replaced the evidence', async () => {
+    const h = await workflowRemoteFixture({ completes: true, repeats: true });
+    const { invocationId } = h.invocation;
+    await resumeAndLoseObject(h);
+    const later = await h.invokeRemote();
+    const resumed = await h.reopen().fetch(
+      post('/runs/remote/remote-run/remote-step-resume', {
+        invocationId: later.invocationId,
+      }),
+    );
+    expect(await resumed.json()).toMatchObject({
+      kind: 'applied',
+      summary: { status: 'success' },
+    });
+
+    await afterLegSilence(() =>
+      h.journal.settleExpiredInvocations({ limit: 1 }),
+    );
+
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'resuming',
+    });
+    const inventory = new DeploymentInventory(testDatabase(h.env.storage));
+    const { entries } = await inventory.read('remote-steps');
+    expect(entries.map(({ key }) => key)).toEqual([[invocationId]]);
   });
 
   it('settles a claimed result when the alarm fails the run whose resume leg was lost', async () => {

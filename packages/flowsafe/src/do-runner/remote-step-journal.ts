@@ -32,6 +32,7 @@ export type {
   RemoteStepInvocation,
 } from './execution-admission.js';
 
+import { RUN_PROVENANCE_CONTEXT_KEY } from './execution-context.js';
 import {
   admitsDrainableExecution,
   admitsExistingRun,
@@ -79,7 +80,10 @@ import {
   RUN_LIFECYCLE_CONTEXT_KEY,
 } from './run-lifecycle.js';
 import type { RunnerRuntime, RunSummary } from './runtime.js';
-import { MASTRA_WORKFLOW_META_KEY } from './suspension-deadline.js';
+import {
+  MASTRA_WORKFLOW_META_KEY,
+  SUSPENSION_TIMEOUT_RESUME_KEY,
+} from './suspension-deadline.js';
 import { validateTablePrefix } from './table-prefix.js';
 
 export { REMOTE_STEP_TABLE } from './notification-predicate.js';
@@ -207,6 +211,7 @@ const SNAPSHOT_STATUS_SQL =
   "CASE WHEN json_valid(snapshot) THEN json_extract(snapshot, '$.status') END";
 
 const SNAPSHOT_LIFECYCLE_PATH = `$.requestContext."${RUN_LIFECYCLE_CONTEXT_KEY}"`;
+const SNAPSHOT_PROVENANCE_PATH = `$.requestContext."${RUN_PROVENANCE_CONTEXT_KEY}"`;
 const SNAPSHOT_DEADLINE_PATH = `${SNAPSHOT_LIFECYCLE_PATH}.deadlineAt`;
 // SQLite and the runtime can read different values from duplicate JSON keys.
 const AGENT_RUN_CAN_USE_RESULT_SQL = `CASE WHEN json_valid(snapshot) THEN
@@ -357,13 +362,35 @@ function closeNoticeInsertSql(
     FROM closing`;
 }
 
-/** Whether the run of a claimed row succeeded, which it cannot do without the row's result. */
-function resumeAppliedSql(snapshotTable: string): string {
-  return `(${REMOTE_STEP_TABLE}.status = 'resuming' AND EXISTS (
-    SELECT 1 FROM ${snapshotTable}
-    WHERE workflow_name = ${REMOTE_STEP_TABLE}.workflow_id
-      AND run_id = ${REMOTE_STEP_TABLE}.run_id
-      AND ${SNAPSHOT_STATUS_SQL} = 'success'))`;
+/**
+ * What the snapshot of a claimed row's run proves about the row's result:
+ * `applied`, `terminal-not-success` when the run did not take it, or NULL.
+ * The engine keeps only the last payload a step resumed with, as the step's
+ * `resumeSchema` parsed it, so a payload without the invocation id is no proof
+ * that the result was left out.
+ */
+function resumeEvidenceSql(snapshotTable: string, row: string): string {
+  // A step the engine cancels before it executes also keeps the payload.
+  return `(SELECT CASE
+      WHEN json_extract(step.value, '$.resumePayload."${WORKFLOW_REMOTE_STEP_RESULT_KEY}".invocationId') = ${row}.invocation_id
+        THEN CASE WHEN json_extract(step.value, '$.status') = 'canceled' THEN NULL ELSE 'applied' END
+      WHEN json_extract(step.value, '$.status') = 'suspended'
+        AND json_extract(step.value, '$.suspendedAt') = ${row}.suspended_at
+        THEN 'terminal-not-success'
+      WHEN json_type(step.value, '$.resumePayload."${SUSPENSION_TIMEOUT_RESUME_KEY}"') IS NOT NULL
+        AND (SELECT json_extract(resumes.value, '$[1]')
+          FROM json_each(run.snapshot, '${SNAPSHOT_PROVENANCE_PATH}.resumeCounts') AS resumes
+          WHERE CASE resumes.type WHEN 'array' THEN json_extract(resumes.value, '$[0]') END = step.key
+        ) = MAX(${row}.resume_count, 0) + 1
+        THEN 'terminal-not-success'
+    END
+    FROM (
+      SELECT CASE WHEN json_valid(snapshot) THEN snapshot ELSE '{}' END AS snapshot
+      FROM ${snapshotTable}
+      WHERE workflow_name = ${row}.workflow_id AND run_id = ${row}.run_id
+    ) AS run, json_each(run.snapshot, '$.context') AS step
+    WHERE step.type = 'object' AND step.key = json_extract(${row}.step_path, '$[0]')
+      AND json_extract(run.snapshot, '${SNAPSHOT_PROVENANCE_PATH}.startToken') = ${row}.start_token)`;
 }
 
 function settledResumeOutcome(
@@ -2483,7 +2510,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
    * `closeNotices` stores a notice with each settlement it commits that did not
    * apply the invocation's result, and throws when invocations can remain open
    * because the run's cleanup is incomplete or the fence moved. A claimed
-   * invocation settles once its lease has expired, by the outcome of the run.
+   * invocation settles once its lease has expired, by what the run's snapshot
+   * proves about its result, and stays open when that proves nothing.
    */
   async settleClosedRunInvocations(
     workflowId: string,
@@ -2540,7 +2568,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       }
       runStatus = status;
     }
-    const applied = resumeAppliedSql(snapshotTable);
+    const evidence = resumeEvidenceSql(snapshotTable, REMOTE_STEP_TABLE);
+    const applied = `(status = 'resuming' AND ${evidence} = 'applied')`;
     // A host can settle a close after the deadline of an invocation that was
     // cancelled in time, so its recorded outcome stands over the clock.
     const outcome = `CASE WHEN ${applied} THEN 'applied'
@@ -2553,7 +2582,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     const values = [...bindings, ...gate.values];
     const inserts: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
     const updates: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
-    const resuming = `${RESUMING_WORKFLOW_INVOCATION_SQL} AND resume_lease_expires_at <= ?1`;
+    const resuming = `${RESUMING_WORKFLOW_INVOCATION_SQL} AND resume_lease_expires_at <= ?1
+            AND ${evidence} IS NOT NULL`;
     const settlements =
       resumingInvocationId === undefined
         ? ([
@@ -2988,7 +3018,8 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
                   SELECT 1 FROM ${snapshotTable}
                   WHERE workflow_name = i.workflow_id AND run_id = i.run_id
                     AND (${TERMINAL_SNAPSHOT_SQL})
-                ))
+                )
+                AND ${resumeEvidenceSql(snapshotTable, 'i')} IS NOT NULL)
             )
             ${keyset}
           ORDER BY deadline_at, invocation_id LIMIT ?`)

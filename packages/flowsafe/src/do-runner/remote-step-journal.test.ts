@@ -26,6 +26,7 @@ import {
   credentialsMatch,
   DEPLOYMENT_IDENTITY_HEADER,
 } from './deployment-identity.js';
+import { RUN_PROVENANCE_CONTEXT_KEY } from './execution-context.js';
 import { ExecutionFenceStore } from './execution-fence.js';
 import { EXECUTION_PRINCIPAL_HEADER } from './execution-principal-header.js';
 import { init } from './init.js';
@@ -50,6 +51,7 @@ import {
   RemoteStepJournal,
   RemoteStepSettlementFencedError,
   WORKFLOW_REMOTE_STEP_MARKER,
+  WORKFLOW_REMOTE_STEP_RESULT_KEY,
 } from './remote-step-journal.js';
 import {
   type RunnerRuntime,
@@ -60,6 +62,7 @@ import {
   START_IDEMPOTENCY_TABLE,
   StartIdempotencyStore,
 } from './start-idempotency.js';
+import { SUSPENSION_TIMEOUT_RESUME_KEY } from './suspension-deadline.js';
 
 const ADDRESS = {
   deploymentId: 'tenant-1',
@@ -1217,19 +1220,43 @@ describe('remote step journal dispatch admission', () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 
+  function endedSnapshot(
+    status: string,
+    startToken: string,
+    resumes: number,
+    execute: Record<string, unknown>,
+  ): string {
+    return JSON.stringify({
+      status,
+      context: { execute },
+      requestContext: {
+        [RUN_PROVENANCE_CONTEXT_KEY]: {
+          startToken,
+          resumeCounts: [['execute', resumes]],
+        },
+      },
+    });
+  }
+
   it.each([
-    { run: 'success', status: 'settled', outcome: 'applied' },
-    { run: 'failed', status: 'failed', outcome: 'terminal-not-success' },
-    { run: 'suspended', status: 'resuming', outcome: undefined },
-    { run: 'absent', status: 'resuming', outcome: undefined },
-  ])('sweeps a claim left behind by a lost object as $status when its run is $run', async ({
+    { run: 'success', step: 'resumed', outcome: 'applied' },
+    { run: 'failed', step: 'resumed', outcome: 'applied' },
+    { run: 'failed', step: 'waiting', outcome: 'terminal-not-success' },
+    { run: 'success', step: 'timedOut', outcome: 'terminal-not-success' },
+    { run: 'success', step: 'timedOutLater', outcome: undefined },
+    { run: 'success', step: 'reshaped', outcome: undefined },
+    { run: 'canceled', step: 'notExecuted', outcome: undefined },
+    { run: 'success', step: 'otherStart', outcome: undefined },
+    { run: 'suspended', step: 'resumed', outcome: undefined },
+    { run: 'absent', step: 'resumed', outcome: undefined },
+  ] as const)('sweeps a claim left behind by a lost object as $outcome when its run is $run and its step is $step', async ({
     run,
-    status,
+    step,
     outcome,
   }) => {
     const h = await workflowFixture();
     const { workflowId, runId } = h.address;
-    const { invocationId } = await h.retainWorkflowResult();
+    const { invocationId, startToken } = await h.retainWorkflowResult();
     await h.journal().claimWorkflowResume(invocationId, 100);
     h.setSummary({
       ...h.summary({ query: 'neighbor' }),
@@ -1238,12 +1265,29 @@ describe('remote step journal dispatch admission', () => {
     const neighbor = await h
       .journal()
       .registerWorkflow(h.address, 9_000, PRINCIPAL);
-    if (run === 'absent')
-      h.sqlite.exec('DELETE FROM mastra_workflow_snapshot');
+    const result = { [WORKFLOW_REMOTE_STEP_RESULT_KEY]: { invocationId } };
+    const timeout = { [SUSPENSION_TIMEOUT_RESUME_KEY]: { step: 'execute' } };
+    const steps = {
+      resumed: { status: 'success', resumePayload: result },
+      waiting: { status: 'suspended', suspendedAt: 500 },
+      timedOut: { status: 'success', resumePayload: timeout },
+      timedOutLater: { status: 'success', resumePayload: timeout },
+      reshaped: { status: 'success', resumePayload: { answer: 42 } },
+      notExecuted: { status: 'canceled', resumePayload: result },
+      otherStart: { status: 'success', resumePayload: timeout },
+    };
+    const resumes = step === 'waiting' ? 0 : step === 'timedOutLater' ? 2 : 1;
+    const snapshot = endedSnapshot(
+      run,
+      step === 'otherStart' ? 'other-start' : startToken,
+      resumes,
+      steps[step],
+    );
+    if (run === 'absent') h.sqlite.exec('DELETE FROM mastra_workflow_snapshot');
     else
       h.sqlite
         .prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?')
-        .run(JSON.stringify({ status: run }));
+        .run(snapshot);
     const journal = h.journal();
     const sweep = () =>
       journal.settleExpiredInvocations({ limit: 5, closeNotices: true });
@@ -1254,7 +1298,13 @@ describe('remote step journal dispatch admission', () => {
     expect(await sweep()).toMatchObject({ settled: outcome ? 1 : 0 });
 
     const settled = await journal.getWorkflow(invocationId);
-    expect(settled?.status).toBe(status);
+    expect(settled?.status).toBe(
+      outcome === undefined
+        ? 'resuming'
+        : outcome === 'applied'
+          ? 'settled'
+          : 'failed',
+    );
     expect(settled?.settlementOutcome).toBe(outcome);
     expect(await journal.getWorkflow(neighbor.invocationId)).toEqual(neighbor);
     const { entries } = await new DeploymentInventory(h.db).read(
@@ -1264,7 +1314,7 @@ describe('remote step journal dispatch admission', () => {
     const notice = await journal.readCloseNotice(workflowId, runId);
     if (outcome === 'terminal-not-success')
       expect(notice).toMatchObject({
-        runStatus: 'failed',
+        runStatus: run,
         invocations: [{ invocationId, priorStatus: 'resuming' }],
       });
     else expect(notice).toBeUndefined();
@@ -1273,12 +1323,18 @@ describe('remote step journal dispatch admission', () => {
   it('reports the recorded outcome to a claimant that outlived its lease', async () => {
     const h = await workflowFixture();
     const journal = h.journal();
-    const { invocationId } = await h.retainWorkflowResult();
+    const { invocationId, startToken } = await h.retainWorkflowResult();
     const owner = await journal.claimWorkflowResume(invocationId, 100);
     const ended: RunSummary = { runId: ADDRESS.runId, status: 'success' };
-    h.sqlite.exec(
-      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
-    );
+    const snapshot = endedSnapshot('success', startToken, 1, {
+      status: 'success',
+      resumePayload: {
+        [WORKFLOW_REMOTE_STEP_RESULT_KEY]: { invocationId },
+      },
+    });
+    h.sqlite
+      .prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?')
+      .run(snapshot);
     h.setSummary(ended);
     h.setWorkflowNow(1_100);
     expect(
