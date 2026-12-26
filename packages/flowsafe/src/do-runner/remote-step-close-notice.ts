@@ -20,7 +20,7 @@ export interface RemoteStepClosedInvocation {
   /** The status the settlement replaced. */
   priorStatus: Extract<
     RemoteStepInvocation['status'],
-    'pending' | 'dispatched' | 'result-retained'
+    'pending' | 'dispatched' | 'result-retained' | 'resuming'
   >;
   permitGeneration: number;
   /** Whether an executor consumed the permit and may have run the effect. */

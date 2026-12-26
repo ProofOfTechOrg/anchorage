@@ -199,6 +199,8 @@ const RESULTLESS_OPEN_INVOCATION_SQL =
   "status IN ('pending', 'dispatched') AND result_json IS NULL";
 const RETAINED_WORKFLOW_INVOCATION_SQL =
   "target_kind = 'workflow' AND status = 'result-retained' AND result_json IS NOT NULL";
+const RESUMING_WORKFLOW_INVOCATION_SQL =
+  "target_kind = 'workflow' AND status = 'resuming' AND result_json IS NOT NULL";
 const TERMINAL_SNAPSHOT_SQL = `CASE WHEN json_valid(snapshot)
   THEN (${RUN_TERMINAL_SNAPSHOT_SQL}) IS TRUE ELSE 0 END`;
 const SNAPSHOT_STATUS_SQL =
@@ -353,6 +355,24 @@ function closeNoticeInsertSql(
       workflow_id, run_id, target_kind, prior_status, permit_generation,
       permit_consumed, settlement_outcome, settled_at, ${runStatus}
     FROM closing`;
+}
+
+/** Whether the run of a claimed row succeeded, which it cannot do without the row's result. */
+function resumeAppliedSql(snapshotTable: string): string {
+  return `(${REMOTE_STEP_TABLE}.status = 'resuming' AND EXISTS (
+    SELECT 1 FROM ${snapshotTable}
+    WHERE workflow_name = ${REMOTE_STEP_TABLE}.workflow_id
+      AND run_id = ${REMOTE_STEP_TABLE}.run_id
+      AND ${SNAPSHOT_STATUS_SQL} = 'success'))`;
+}
+
+function settledResumeOutcome(
+  row: JournalRow | undefined,
+): 'applied' | 'terminal-not-success' | undefined {
+  const outcome = row?.settlement_outcome;
+  return outcome === 'applied' || outcome === 'terminal-not-success'
+    ? outcome
+    : undefined;
 }
 
 type CloseNoticeRow = {
@@ -2460,17 +2480,29 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
   }
 
   /**
-   * `closeNotices` stores a notice with each settlement it commits, and throws
-   * when invocations can remain open because the run's cleanup is incomplete or
-   * the fence moved.
+   * `closeNotices` stores a notice with each settlement it commits that did not
+   * apply the invocation's result, and throws when invocations can remain open
+   * because the run's cleanup is incomplete or the fence moved. A claimed
+   * invocation settles once its lease has expired, by the outcome of the run.
    */
   async settleClosedRunInvocations(
     workflowId: string,
     runId: string,
     { closeNotices = false }: { closeNotices?: boolean } = {},
   ): Promise<{ settled: number }> {
+    return this.#settleClosedRun(workflowId, runId, closeNotices);
+  }
+
+  /** `resumingInvocationId` limits the settlement to that claimed invocation. */
+  async #settleClosedRun(
+    workflowId: string,
+    runId: string,
+    closeNotices: boolean,
+    resumingInvocationId?: string,
+  ): Promise<{ settled: number }> {
     await this.#ensureControl();
     const now = this.#now();
+    const snapshotTable = `"${this.#tablePrefix}mastra_workflow_snapshot"`;
     const bindings = [
       now,
       this.#deploymentId,
@@ -2481,6 +2513,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       runId,
       ...RUN_TERMINAL_STATUSES,
     ];
+    if (resumingInvocationId !== undefined) bindings.push(resumingInvocationId);
+    const onlyInvocation =
+      resumingInvocationId === undefined
+        ? ''
+        : `AND invocation_id = ?${bindings.length}`;
     const gate = await this.#settlementAdmission(bindings.length);
     let runStatus: RunSummary['status'] | undefined;
     if (closeNotices) {
@@ -2488,7 +2525,7 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       // The runtime cannot read a run whose workflow is no longer registered.
       const { results: snapshots } = await this.#db
         .prepare(`SELECT ${SNAPSHOT_STATUS_SQL} AS status, ${TERMINAL_SNAPSHOT_SQL} AS terminal
-          FROM "${this.#tablePrefix}mastra_workflow_snapshot"
+          FROM ${snapshotTable}
           WHERE workflow_name = ? AND run_id = ? LIMIT 1`)
         .bind(...RUN_TERMINAL_STATUSES, workflowId, runId)
         .all<{ status: RunSummary['status'] | null; terminal: number }>();
@@ -2503,9 +2540,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
       }
       runStatus = status;
     }
+    const applied = resumeAppliedSql(snapshotTable);
     // A host can settle a close after the deadline of an invocation that was
     // cancelled in time, so its recorded outcome stands over the clock.
-    const outcome = `CASE WHEN result_json IS NOT NULL THEN 'terminal-not-success'
+    const outcome = `CASE WHEN ${applied} THEN 'applied'
+              WHEN result_json IS NOT NULL THEN 'terminal-not-success'
               ELSE ${closeOutcomeSql(
                 REMOTE_STEP_TABLE,
                 `CASE WHEN deadline_at <= ?1
@@ -2514,32 +2553,46 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     const values = [...bindings, ...gate.values];
     const inserts: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
     const updates: ReturnType<ExecutionFenceDatabase['prepare']>[] = [];
-    for (const targetKind of ['workflow', 'agent'] as const) {
-      const invocationPredicate =
-        targetKind === 'workflow'
-          ? `(${RESULTLESS_OPEN_INVOCATION_SQL}) OR (${RETAINED_WORKFLOW_INVOCATION_SQL})`
-          : RESULTLESS_OPEN_INVOCATION_SQL;
+    const resuming = `${RESUMING_WORKFLOW_INVOCATION_SQL} AND resume_lease_expires_at <= ?1`;
+    const settlements =
+      resumingInvocationId === undefined
+        ? ([
+            [
+              'workflow',
+              `(${RESULTLESS_OPEN_INVOCATION_SQL}) OR (${RETAINED_WORKFLOW_INVOCATION_SQL})
+            OR (${resuming})`,
+            ],
+            ['agent', RESULTLESS_OPEN_INVOCATION_SQL],
+          ] as const)
+        : ([['workflow', resuming]] as const);
+    for (const [targetKind, invocationPredicate] of settlements) {
       const where = `deployment_id = ? AND table_prefix = ? AND workflow_id = ? AND run_id = ?
           AND target_kind = '${targetKind}'
           AND (${invocationPredicate}) AND operation_state IS NULL
           AND ${this.#settleableSql(REMOTE_STEP_TABLE)}
           AND EXISTS (
-            SELECT 1 FROM "${this.#tablePrefix}mastra_workflow_snapshot"
+            SELECT 1 FROM ${snapshotTable}
             WHERE workflow_name = ? AND run_id = ? AND (${TERMINAL_SNAPSHOT_SQL}))
+          ${onlyInvocation}
           AND ${gate.predicate}`;
       if (closeNotices)
         inserts.push(
           this.#db
             .prepare(
-              closeNoticeInsertSql(where, outcome, `?${values.length + 1}`),
+              closeNoticeInsertSql(
+                `(${where}) AND NOT ${applied}`,
+                outcome,
+                `?${values.length + 1}`,
+              ),
             )
             .bind(...values, runStatus),
         );
       updates.push(
         this.#db
           .prepare(`UPDATE ${REMOTE_STEP_TABLE}
-        SET status = 'failed',
+        SET status = CASE WHEN ${applied} THEN 'settled' ELSE 'failed' END,
             settlement_outcome = ${outcome},
+            resume_lease_owner = NULL, resume_lease_expires_at = NULL,
             settled_at = ?1, write_revision = write_revision + 1, write_generation = write_generation + 1
         WHERE ${where}
         RETURNING invocation_id`)
@@ -2909,11 +2962,13 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
         ...RUN_TERMINAL_STATUSES,
         now,
         ...RUN_TERMINAL_STATUSES,
+        now,
+        ...RUN_TERMINAL_STATUSES,
       ];
       const keyset = after ? 'AND (deadline_at, invocation_id) > (?, ?)' : '';
       if (after) bindings.push(after.deadline_at, after.invocation_id);
       const { results: candidates } = await this.#db
-        .prepare(`SELECT deadline_at, invocation_id, status FROM ${REMOTE_STEP_TABLE} AS i
+        .prepare(`SELECT deadline_at, invocation_id, status, workflow_id, run_id FROM ${REMOTE_STEP_TABLE} AS i
           WHERE deployment_id = ? AND table_prefix = ? AND operation_state IS NULL
             AND ${this.#settleableSql('i')}
             AND (
@@ -2928,11 +2983,23 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
                 WHERE workflow_name = i.workflow_id AND run_id = i.run_id
                   AND NOT (${TERMINAL_SNAPSHOT_SQL})
               ))
+              OR (${RESUMING_WORKFLOW_INVOCATION_SQL} AND resume_lease_expires_at <= ?
+                AND EXISTS (
+                  SELECT 1 FROM ${snapshotTable}
+                  WHERE workflow_name = i.workflow_id AND run_id = i.run_id
+                    AND (${TERMINAL_SNAPSHOT_SQL})
+                ))
             )
             ${keyset}
           ORDER BY deadline_at, invocation_id LIMIT ?`)
         .bind(...bindings, limit)
-        .all<{ deadline_at: number; invocation_id: string; status: string }>()
+        .all<{
+          deadline_at: number;
+          invocation_id: string;
+          status: string;
+          workflow_id: string;
+          run_id: string;
+        }>()
         .catch((error: unknown) => {
           if (missingTableReadsEmpty(error, REMOTE_STEP_TABLE))
             return { results: [] };
@@ -2940,6 +3007,18 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
         });
       for (const candidate of candidates) {
         try {
+          if (candidate.status === 'resuming') {
+            const { settled } = await this.#settleClosedRun(
+              candidate.workflow_id,
+              candidate.run_id,
+              closeNotices,
+              candidate.invocation_id,
+            );
+            if (settled === 0) result.refused += 1;
+            else result.settled += 1;
+            if (result.settled === limit) break;
+            continue;
+          }
           const settlement = await this.#settleExpiredInvocation(
             candidate.invocation_id,
             candidate.status === 'result-retained',
@@ -4462,6 +4541,10 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
     if (stored?.target_kind !== 'workflow')
       throw new RemoteStepRefusal(404, 'invocation not found');
     const invocation = decodeWorkflow(stored);
+    // An invocation is claimed at most once, so a settlement made after the
+    // lease expired is the outcome of this claim.
+    const recorded = settledResumeOutcome(stored);
+    if (recorded) return recorded;
     if (
       invocation.status !== 'resuming' ||
       stored.resume_lease_owner !== leaseOwner
@@ -4534,8 +4617,11 @@ export class RemoteStepJournal implements RemoteStepCloseReader {
         stored.write_generation,
       )
       .all();
-    if (!rowResult(result))
+    if (!rowResult(result)) {
+      const settled = settledResumeOutcome(await this.#getRow(invocationId));
+      if (settled) return settled;
       throw new RemoteStepRefusal(409, 'remote step resume claim changed');
+    }
     return outcome;
   }
 

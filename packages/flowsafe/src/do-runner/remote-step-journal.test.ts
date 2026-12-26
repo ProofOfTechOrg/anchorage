@@ -1217,6 +1217,82 @@ describe('remote step journal dispatch admission', () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 
+  it.each([
+    { run: 'success', status: 'settled', outcome: 'applied' },
+    { run: 'failed', status: 'failed', outcome: 'terminal-not-success' },
+    { run: 'suspended', status: 'resuming', outcome: undefined },
+    { run: 'absent', status: 'resuming', outcome: undefined },
+  ])('sweeps a claim left behind by a lost object as $status when its run is $run', async ({
+    run,
+    status,
+    outcome,
+  }) => {
+    const h = await workflowFixture();
+    const { workflowId, runId } = h.address;
+    const { invocationId } = await h.retainWorkflowResult();
+    await h.journal().claimWorkflowResume(invocationId, 100);
+    h.setSummary({
+      ...h.summary({ query: 'neighbor' }),
+      suspendedAt: { execute: 600 },
+    });
+    const neighbor = await h
+      .journal()
+      .registerWorkflow(h.address, 9_000, PRINCIPAL);
+    if (run === 'absent')
+      h.sqlite.exec('DELETE FROM mastra_workflow_snapshot');
+    else
+      h.sqlite
+        .prepare('UPDATE mastra_workflow_snapshot SET snapshot = ?')
+        .run(JSON.stringify({ status: run }));
+    const journal = h.journal();
+    const sweep = () =>
+      journal.settleExpiredInvocations({ limit: 5, closeNotices: true });
+
+    h.setWorkflowNow(1_099);
+    expect(await sweep()).toMatchObject({ settled: 0 });
+    h.setWorkflowNow(1_100);
+    expect(await sweep()).toMatchObject({ settled: outcome ? 1 : 0 });
+
+    const settled = await journal.getWorkflow(invocationId);
+    expect(settled?.status).toBe(status);
+    expect(settled?.settlementOutcome).toBe(outcome);
+    expect(await journal.getWorkflow(neighbor.invocationId)).toEqual(neighbor);
+    const { entries } = await new DeploymentInventory(h.db).read(
+      'remote-steps',
+    );
+    expect(entries.some(({ key }) => key[0] === invocationId)).toBe(!outcome);
+    const notice = await journal.readCloseNotice(workflowId, runId);
+    if (outcome === 'terminal-not-success')
+      expect(notice).toMatchObject({
+        runStatus: 'failed',
+        invocations: [{ invocationId, priorStatus: 'resuming' }],
+      });
+    else expect(notice).toBeUndefined();
+  });
+
+  it('reports the recorded outcome to a claimant that outlived its lease', async () => {
+    const h = await workflowFixture();
+    const journal = h.journal();
+    const { invocationId } = await h.retainWorkflowResult();
+    const owner = await journal.claimWorkflowResume(invocationId, 100);
+    const ended: RunSummary = { runId: ADDRESS.runId, status: 'success' };
+    h.sqlite.exec(
+      `UPDATE mastra_workflow_snapshot SET snapshot = '{"status":"success"}'`,
+    );
+    h.setSummary(ended);
+    h.setWorkflowNow(1_100);
+    expect(
+      await journal.settleClosedRunInvocations(
+        h.address.workflowId,
+        h.address.runId,
+      ),
+    ).toEqual({ settled: 1 });
+
+    expect(
+      await journal.settleWorkflowAfterResume(invocationId, owner, ended),
+    ).toBe('applied');
+  });
+
   it('refuses displaced or nested workflow suspensions and expired result admission', async () => {
     const h = await workflowFixture();
     const invocation = await h.retainWorkflowResult();

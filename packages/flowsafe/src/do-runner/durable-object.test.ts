@@ -480,10 +480,13 @@ class TestRunner extends DurableObjectRunner<TestEnv> {
 
 async function workflowRemoteFixture({
   retainResult = true,
+  completes = false,
   deadlineMs,
   host,
 }: {
   retainResult?: boolean;
+  /** Whether the run ends once the remote step resumes. */
+  completes?: boolean;
   deadlineMs?: number;
   host?: () => WorkflowRemoteStepHost;
 } = {}) {
@@ -542,7 +545,7 @@ async function workflowRemoteFixture({
         inputSchema: result,
         outputSchema: result,
         execute: async ({ inputData, suspend }) =>
-          suspend({ answer: inputData.answer }),
+          completes ? inputData : suspend({ answer: inputData.answer }),
       }),
     )
     .commit();
@@ -1240,6 +1243,91 @@ describe('workflow remote result continuation', () => {
     expect(
       await h.journal.getWorkflow(h.invocation.invocationId),
     ).toMatchObject({ status: 'resuming' });
+  });
+
+  it.each([
+    'expiry sweep',
+    'alarm',
+  ] as const)('settles an applied result by the %s when the object is lost between the resume and its settlement', async (recovery) => {
+    const h = await workflowRemoteFixture({ completes: true });
+    const { invocationId } = h.invocation;
+    const resume = '/runs/remote/remote-run/remote-step-resume';
+    const inventory = new DeploymentInventory(testDatabase(h.env.storage));
+    vi.spyOn(
+      RemoteStepJournal.prototype,
+      'settleWorkflowAfterResume',
+    ).mockRejectedValueOnce(new Error('object lost'));
+    const lost = await h.runner.fetch(post(resume, { invocationId }));
+    expect(lost.ok).toBe(false);
+    expect(await h.runtime.status('remote', 'remote-run')).toMatchObject({
+      status: 'success',
+    });
+    expect(
+      await h.journal.settleExpiredInvocations({ limit: 1 }),
+    ).toMatchObject({ settled: 0 });
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'resuming',
+    });
+    expect((await inventory.read('remote-steps')).count).toBe(1);
+
+    if (recovery === 'alarm')
+      await h.storage.put('flowsafe:run-leg:v1', {
+        version: 1,
+        workflowId: 'remote',
+        runId: 'remote-run',
+        token: 'lost-leg',
+        trigger: 'resume',
+        startedAt: Date.now(),
+      });
+    await afterLegSilence(async () => {
+      if (recovery === 'alarm') await h.reopen().alarm();
+      else await h.journal.settleExpiredInvocations({ limit: 1 });
+    });
+
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'settled',
+      settlementOutcome: 'applied',
+    });
+    expect((await inventory.read('remote-steps')).count).toBe(0);
+    const replay = await h.reopen().fetch(post(resume, { invocationId }));
+    expect(await replay.json()).toEqual({
+      kind: 'already-applied',
+      invocationId,
+    });
+    expect(h.effects()).toBe(1);
+  });
+
+  it('settles a claimed result when the alarm fails the run whose resume leg was lost', async () => {
+    const h = await workflowRemoteFixture();
+    const { invocationId } = h.invocation;
+    await h.journal.claimWorkflowResume(invocationId, 60_000);
+    const workflows = await h.env.storage.getStore('workflows');
+    const address = { workflowName: 'remote', runId: 'remote-run' };
+    const snapshot = await workflows?.loadWorkflowSnapshot(address);
+    if (!workflows || !snapshot) throw new Error('missing suspended row');
+    await workflows.persistWorkflowSnapshot({
+      ...address,
+      snapshot: { ...snapshot, status: 'running' },
+    });
+    await h.storage.put('flowsafe:run-leg:v1', {
+      version: 1,
+      workflowId: 'remote',
+      runId: 'remote-run',
+      token: 'lost-leg',
+      trigger: 'resume',
+      startedAt: Date.now(),
+    });
+
+    await afterLegSilence(() => h.reopen().alarm());
+
+    expect(await h.runtime.status('remote', 'remote-run')).toMatchObject({
+      status: 'failed',
+      errorEnvelope: { code: 'INTERRUPTED' },
+    });
+    expect(await h.journal.getWorkflow(invocationId)).toMatchObject({
+      status: 'failed',
+      settlementOutcome: 'terminal-not-success',
+    });
   });
 
   it('refuses workflow continuation while deployment execution is locked', async () => {
